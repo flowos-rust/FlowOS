@@ -856,30 +856,44 @@ fn raw_close(body: &[u8], mut at: usize, name: &[u8]) -> Option<(usize, usize)> 
     None
 }
 
-fn inert_body(name: &[u8]) -> bool {
-    [b"script".as_slice(), b"noscript", b"svg", b"template", b"iframe",
-        b"title", b"textarea", b"xmp", b"noembed", b"noframes"]
-        .iter().any(|tag| name.eq_ignore_ascii_case(tag))
+// Flow does not run scripts. Show authored noscript fallback in the page
+// body, but keep noscript in an explicit head out of the text view and out
+// of the stylesheet scan. Head metadata handling is not a full HTML DOM.
+fn track_head(in_head: &mut bool, name: &[u8], closing: bool) {
+    if name.eq_ignore_ascii_case(b"head") {
+        *in_head = !closing;
+    } else if name.eq_ignore_ascii_case(b"body") && !closing {
+        *in_head = false;
+    }
+}
+
+fn inert_body(name: &[u8], in_head: bool) -> bool {
+    (in_head && name.eq_ignore_ascii_case(b"noscript"))
+        || [b"script".as_slice(), b"svg", b"template", b"iframe", b"title",
+            b"textarea", b"xmp", b"noembed", b"noframes"]
+            .iter().any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
 // A CSS prepass must not turn apparent tags inside comments, quoted
 // attributes, or script text into stylesheet rules. Scan markup once.
 fn page_styles(body: &[u8], rules: &mut [CssRule; MAX_CSS_RULES], count: &mut usize) {
     let mut at = 0;
+    let mut in_head = false;
     while let Some(n) = body[at..].iter().position(|&b| b == b'<') {
         at += n;
-        let (start, end) = match markup(body, at) {
+        let (start, end, closing) = match markup(body, at) {
             Markup::Literal => { at += 1; continue; }
             Markup::Skip(next) => { at = next; continue; }
-            Markup::Element { end, closing: true, .. } => { at = end + 1; continue; }
-            Markup::Element { start, end, closing: false } => (start, end),
+            Markup::Element { start, end, closing } => (start, end, closing),
             Markup::Incomplete => break,
         };
         let inside = &body[start..end];
         let name = &inside[..tag_name_len(inside)];
         at = end + 1;
+        track_head(&mut in_head, name, closing);
+        if closing { continue; }
         let style = name.eq_ignore_ascii_case(b"style");
-        if style || inert_body(name) {
+        if style || inert_body(name, in_head) {
             let Some((close, next)) = raw_close(body, at, name) else { break };
             if style { parse_stylesheet(&body[at..close], rules, count); }
             at = next;
@@ -1377,6 +1391,7 @@ fn html_text(
     parse_stylesheet(external_css, &mut rules, &mut rule_count);
     page_styles(body, &mut rules, &mut rule_count);
     let mut scripts_skipped = 0;
+    let mut in_head = false;
     let mut styles = [NO_STYLE; MAX_STYLE_SPANS];
     let mut style_count = 0usize;
     let mut page_bg = 0u32;
@@ -1423,7 +1438,8 @@ fn html_text(
                 // The element stack and its CSS, before the text
                 // handling below.  Skipped elements (script, style
                 // and kin) are the chain's own business.
-                let special = inert_body(name) || is(b"style");
+                track_head(&mut in_head, name, closing);
+                let special = inert_body(name, in_head) || is(b"style");
                 if !special && !name.is_empty() {
                     let was_hidden = stack[..depth_el].iter().any(|o| o.eff.hidden);
                     if closing {
@@ -3914,5 +3930,25 @@ mod inert_script_tests {
             let doc = html_text(html, &url, b"", &mut text, &mut links);
             assert_eq!(doc.form.is_some(), usable);
         }
+    }
+
+    #[test]
+    fn body_noscript_is_readable_when_scripts_do_not_run() {
+        let html = br#"<head><title>Fallback</title>
+            <noscript><style>p { display:none }</style></noscript></head>
+            <body><p>Page</p><script>ignored</script>
+            <noscript><style>p { color:blue }</style>
+            <p>Use the <a href='/guide'>static guide</a>.</p></noscript></body>"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"Page\n\nUse the static guide.");
+        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (1, 1, 1));
+        assert_eq!(&links[0].url[..links[0].url_len], b"http://example.invalid/guide");
+        assert_eq!(&text_buf[links[0].start..links[0].end], b"static guide");
     }
 }

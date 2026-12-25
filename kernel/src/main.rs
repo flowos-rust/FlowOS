@@ -3044,7 +3044,8 @@ mod procs {
             .then_some(process - PE_PROCESS)
     }
     pub fn is_pe(process: usize) -> bool { pe_slot(process).is_some() }
-    // Far above a 64 MiB image, so no image can reach its stacks.
+    // Leave an unmapped gap after the largest supported image.
+    const _: () = assert!(pe::MAX_EXE_IMAGE < 0x1000_0000 - PE_STACK_PAGES * PAGE);
     const PE_STACK_TOP: u64 = pe::BASE + 0x1000_0000;
     const PE_STACK_PAGES: u64 = 256; // 1 MiB
     /// Extra Win32 threads one EXE may hold at once, main thread not
@@ -3927,7 +3928,7 @@ mod procs {
     /// Load and launch one EXE by name, now.  The whole operation
     /// holds interrupts off: storage has one DMA buffer, and the dead
     /// slot's frames are being reclaimed and rebuilt as new page
-    /// tables.  It is bounded work (32 MiB file, 64 MiB image), and
+    /// tables. It is bounded by the PE size checks and slot budget, and
     /// the desktop already does its disk commands the same way.
     /// The slot the program was loaded into, so the desktop can
     /// put its window on the right virtual desktop and report
@@ -3993,12 +3994,12 @@ mod procs {
         if size == 0 {
             return Err(named_error("empty EXE: ", path, ""));
         }
-        if size as usize > pe::MAX_FILE {
+        if size as usize > pe::MAX_EXE_FILE {
             let mut error = named_error("EXE too large: ", path, " is ");
             error.add_num(size as u64);
             error.add(b" bytes; limit is ");
-            error.add_num(pe::MAX_FILE as u64);
-            error.add(b" bytes (32 MiB)");
+            error.add_num(pe::MAX_EXE_FILE as u64);
+            error.add(b" bytes (112 MiB)");
             return Err(error);
         }
 

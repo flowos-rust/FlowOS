@@ -10,8 +10,9 @@
 //! `user32.dll`, `gdi32.dll` and `d3d11.dll` -- plus up to four real DLLs of the
 //! program's own from FLOWDATA, which may import each other.  Every
 //! DLL is read at load time from the EXE's folder or the root, under
-//! a plain 8.3 `.DLL` name and the same 32 MiB file, 64 MiB mapped,
-//! 1-16 section, W^X and DIR64 rules as the EXE, mapped away from its
+//! a plain safe `.DLL` name, a 32 MiB file limit and a 64 MiB mapped limit;
+//! the main EXE may use up to 112 MiB on disk and 112 MiB mapped. The
+//! 1-16 section, W^X and DIR64 rules are shared. A DLL is mapped away from its
 //! preferred base at its own fixed slot, with named exports only
 //! (256 per image, 512 together; no ordinals or forwarders).  The PE
 //! headers are mapped read-only too, as ordinary startup code expects.  The
@@ -77,7 +78,7 @@ pub const BASE: u64 = 0x0000_5000_0000_0000;
 /// The DLLs a program may bring: four at most, each at its own
 /// fixed slot likewise away from wherever it was linked, and far
 /// enough apart (and from the EXE and the compat page) that no
-/// 64 MiB image can reach another.  Four is the whole promise:
+/// supported image can reach another. The bounded slot count also sizes
 /// regions, executable sections, the PEB module list and the
 /// DllMain trampoline table are all sized for exactly these slots.
 pub const MAX_DLLS: usize = 20;
@@ -193,10 +194,14 @@ pub const HEAP_ARENA: u64 = 0x0000_6200_0000_0000;
 /// ceilings.
 pub const VIRTUAL_PAGES: u64 = 18432; // 72 MiB ceiling
 pub const HEAP_PAGES: u64 = 18432; // 72 MiB ceiling
-/// One EXE or DLL file on FLOWDATA, streamed in chunks.
-pub const MAX_FILE: usize = 32 * 1024 * 1024;
-/// One image mapped (headers plus sections, BSS included).
-pub const MAX_IMAGE: u64 = 64 * 1024 * 1024;
+/// Bound the primary PE independently from its dependencies. RustyFiles
+/// v1.3.4 x64 is about 94 MiB both on disk and in memory. This ceiling
+/// stays below the fixed 256 MiB stack offset and the slot still charges
+/// all committed frames to its actual, RAM-dependent budget.
+pub const MAX_EXE_FILE: usize = 112 * 1024 * 1024;
+pub const MAX_EXE_IMAGE: u64 = 112 * 1024 * 1024;
+const MAX_DLL_FILE: usize = 32 * 1024 * 1024;
+const MAX_DLL_IMAGE: u64 = 64 * 1024 * 1024;
 const MAX_SECTIONS: usize = 16;
 pub const MAX_EXPORTS: usize = 1024;
 /// Headers plus sections for the EXE and four DLLs, plus compat.
@@ -486,8 +491,11 @@ fn parse(b: &[u8], file_len: usize, want_dll: bool) -> Result<Pe, &'static str> 
     if !file_alignment.is_power_of_two() || !(512..=65536).contains(&file_alignment) {
         return bad("corrupt PE: bad file alignment");
     }
-    if size_of_image > MAX_IMAGE {
-        return bad("unsupported image: larger than 64 MiB when mapped");
+    if want_dll && size_of_image > MAX_DLL_IMAGE {
+        return bad("unsupported DLL image: larger than 64 MiB when mapped");
+    }
+    if !want_dll && size_of_image > MAX_EXE_IMAGE {
+        return bad("unsupported EXE image: larger than 112 MiB when mapped");
     }
     if size_of_headers > b.len() as u64 && b.len() < file_len {
         return bad("unsupported image: headers larger than 64 KiB");
@@ -3556,9 +3564,7 @@ struct Places {
 /// 64 KiB (headers and section table) are read and checked, then
 /// every section's raw bytes are read from disk in bounded
 /// chunks straight into the frames they will run from.  No
-/// whole-file buffer ever sits beside the mapped image, so a
-/// 32 MiB file costs its image and nothing like its file size
-/// again -- the duplicate copy was half the old size limit.
+/// whole-file buffer ever sits beside the mapped image.
 fn map_image(
     frames: &mut Frames,
     space: &mut paging::AddressSpace,
@@ -3606,18 +3612,16 @@ fn map_image(
         // interrupts-off load should already prevent) refuses the
         // whole image rather than running a torn section.
         let copy = (raw_size as u64).min(virtual_size) as usize;
-        let mut done = 0usize;
-        while done < copy {
-            let want = (copy - done).min(64 * 1024);
-            let out = unsafe {
-                core::slice::from_raw_parts_mut((frame as usize + done) as *mut u8, want)
-            };
-            if storage::read_file_at(path, raw_at + done, out) != Some(want) {
+        if copy != 0 {
+            // FAT walks to raw_at once per section, rather than once
+            // per 64 KiB. The storage layer still bounds each DMA
+            // request to 64 KiB, and `copy` fits the owned extent.
+            let out = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, copy) };
+            if storage::read_file_at(path, raw_at, out) != Some(copy) {
                 return Err(Error::new(
                     "disk read was short or the image changed while loading",
                 ));
             }
-            done += want;
         }
         for offset in (0..mapped).step_by(PAGE as usize) {
             space
@@ -4006,11 +4010,11 @@ fn read_dll(
     if directory {
         return Err(Error::named("DLL is a directory, not a DLL: ", name, ""));
     }
-    if size == 0 || size as usize > MAX_FILE {
+    if size == 0 || size as usize > MAX_DLL_FILE {
         let mut error = Error::named("DLL too large or empty: ", name, " is ");
         error.add_num(size as u64);
         error.add(b" bytes; limit is ");
-        error.add_num(MAX_FILE as u64);
+        error.add_num(MAX_DLL_FILE as u64);
         error.add(b" bytes (32 MiB)");
         return Err(error);
     }
@@ -4327,7 +4331,7 @@ fn graph_places() -> &'static mut Places {
 /// first.  Delay imports are checked and recorded, not loaded.
 /// TLS templates/callbacks and exception directories are checked
 /// and recorded for the runtime.  The caller has already checked
-/// the safe path, existence and 32 MiB file limit and holds
+/// the safe path, existence and EXE file limit and holds
 /// interrupts off; every frame comes from the reusable PE slot
 /// pool, so a refusal halfway through still cannot leak into the
 /// next run.

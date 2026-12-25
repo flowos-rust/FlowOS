@@ -16,6 +16,7 @@ use z264::{
 
 // Use the same bounded MP4 sample index as the built-in player. The
 // decoder and its allocations remain in a separate ring-3 PE process.
+mod embedded;
 mod sound;
 #[path = "../../kernel/src/video.rs"]
 #[allow(dead_code)]
@@ -426,7 +427,7 @@ unsafe fn log(msg: &str) {
     }
 }
 
-unsafe fn read_clip() -> Result<Vec<u8>, &'static str> {
+unsafe fn read_clip() -> Result<(Vec<u8>, bool), &'static str> {
     let mut line = [0u8; 129];
     let command = GetCommandLineA();
     if command.is_null() {
@@ -451,6 +452,11 @@ unsafe fn read_clip() -> Result<Vec<u8>, &'static str> {
         .and_then(|p| args.get(p..))
         .unwrap_or(&[])
         .trim_ascii();
+    let embedded = path.strip_prefix(b"--flow-video ");
+    if embedded.is_some() && !embedded::attached() {
+        return Err("built-in Video did not launch this worker");
+    }
+    let path = embedded.unwrap_or(path);
     let path = path
         .strip_prefix(b"\"")
         .and_then(|p| p.strip_suffix(b"\""))
@@ -477,7 +483,7 @@ unsafe fn read_clip() -> Result<Vec<u8>, &'static str> {
     if ok == 0 || read as usize != size {
         return Err("could not read the complete clip");
     }
-    Ok(bytes)
+    Ok((bytes, embedded.is_some()))
 }
 
 unsafe extern "system" fn wndproc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
@@ -609,7 +615,9 @@ unsafe extern "system" fn wndproc(hwnd: Handle, msg: u32, w: usize, l: isize) ->
 
 #[no_mangle]
 unsafe extern "system" fn flow_entry() -> ! {
-    let mut player = match read_clip().and_then(Player::new) {
+    let (mut player, embedded) = match read_clip()
+        .and_then(|(bytes, embedded)| Player::new(bytes).map(|player| (player, embedded)))
+    {
         Ok(p) => p,
         Err(why) => {
             log(why);
@@ -621,6 +629,15 @@ unsafe extern "system" fn flow_entry() -> ! {
         ExitProcess(3);
     }
     player.load_sound();
+    if embedded {
+        match embedded::run(player) {
+            Ok(()) => ExitProcess(0),
+            Err(why) => {
+                log(why);
+                ExitProcess(3);
+            }
+        }
+    }
     let title = player.title();
     ptr::addr_of_mut!(PLAYER).write(Some(player));
     let instance = GetModuleHandleA(ptr::null());

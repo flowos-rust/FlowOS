@@ -34,7 +34,7 @@ def clips(directory):
     return clip, broken
 
 
-def video_pixels(path):
+def video_pixels(path, native=False):
     # Compare the rendered picture, not a clock/notification behind the player.
     with path.open("rb") as f:
         if f.readline().strip() != b"P6":
@@ -43,11 +43,13 @@ def video_pixels(path):
         if f.readline().strip() != b"255" or width < 810 or height < 530:
             raise RuntimeError("unexpected QEMU screendump dimensions")
         rgb = f.read()
-    return b"".join(rgb[3 * (width * y + 355):3 * (width * y + 805)] for y in range(195, 520))
+    x1, x2, y1, y2 = (500, 755, 240, 400) if native else (355, 805, 195, 520)
+    return b"".join(rgb[3 * (width * y + x1):3 * (width * y + x2)] for y in range(y1, y2))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--native", action="store_true", help="open the built-in Video window")
     p.add_argument("--qemu", default="qemu-system-x86_64")
     p.add_argument("--firmware", type=Path)
     p.add_argument("--kernel", type=Path, default=DEFAULT_KERNEL)
@@ -100,48 +102,73 @@ def main():
                     wait_text(serial, "invalid MP4 AVC configuration", 20)
                     wait_text(serial, "flowavc.exe exited, code 2 ", 10)
                     q.key("meta_l", "r")
-                    q.text("flowavc.exe clip.mp4")
-                    wait_text(serial, "win32 gui: SetTimer id=1 ms=10", 15)
-                    wait_text(serial, "win32 gui: EXE painted", 12)
+                    if args.native:
+                        for _ in range(4):
+                            q.key("backspace") # remove Win+R's prefilled "run "
+                        q.text("video clip.mp4")
+                        wait_text(serial, "video: opened clip.mp4", 12)
+                        time.sleep(.7)
+                        q.key("spc")
+                        wait_text(serial, "video: displaying native AVC frame 0", 15)
+                    else:
+                        q.text("flowavc.exe clip.mp4")
+                        wait_text(serial, "win32 gui: SetTimer id=1 ms=10", 15)
+                        wait_text(serial, "win32 gui: EXE painted", 12)
                     wait_text(serial, "AUDIO preview start rate=48000 frame=0", 10)
                     time.sleep(0.9)
                     q.shot(out / "playing-a.ppm")
-                    # Focus the playback window at the screen's center.
-                    for down in (True, False):
-                        q.call("input-send-event", events=[
-                            {"type": "btn", "data": {"button": "left", "down": down}},
-                        ])
-                        time.sleep(.15)
+                    if not args.native:
+                        # Focus the preview window at the screen center.
+                        for down in (True, False):
+                            q.call("input-send-event", events=[
+                                {"type": "btn", "data": {"button": "left", "down": down}},
+                            ])
+                            time.sleep(.15)
                     q.key("spc")
-                    wait_text(serial, "Flow AVC: paused", 4)
+                    wait_text(serial, "Flow AVC worker: paused" if args.native else "Flow AVC: paused", 4)
                     time.sleep(1.45)
                     q.shot(out / "paused-a.ppm")
                     time.sleep(1)
                     q.shot(out / "paused-b.ppm")
-                    if video_pixels(out / "paused-a.ppm") != video_pixels(out / "paused-b.ppm"):
+                    if video_pixels(out / "paused-a.ppm", args.native) != video_pixels(out / "paused-b.ppm", args.native):
                         raise RuntimeError("paused player did not hold the same frame")
                     q.key("spc")
-                    wait_text(serial, "Flow AVC: resumed", 4)
-                    time.sleep(.9)
+                    if args.native:
+                        deadline = time.monotonic() + 5
+                        while serial.read_text(errors="replace").count("Flow AVC worker: playing") < 2:
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError("native worker did not resume")
+                            time.sleep(.15)
+                    else:
+                        wait_text(serial, "Flow AVC: resumed", 4)
+                    time.sleep(1.5 if args.native else .9)
                     q.shot(out / "playing-b.ppm")
-                    wait_text(serial, "Flow AVC: playback ended", 15)
-                    time.sleep(.6)
+                    wait_text(serial, "video: native AVC ended" if args.native else "Flow AVC: playback ended", 15)
+                    time.sleep(1.8 if args.native else .6)
                     q.shot(out / "ended.ppm")
-                    # From the initial centered cursor, move in bounded
-                    # PS/2 steps to the player window's red close control.
-                    for _ in range(5):
-                        q.call("input-send-event", events=[
-                            {"type": "rel", "data": {"axis": "x", "value": -67}},
-                            {"type": "rel", "data": {"axis": "y", "value": -47}},
-                        ])
-                        time.sleep(.1)
-                    for down in (True, False):
-                        q.call("input-send-event", events=[
-                            {"type": "btn", "data": {"button": "left", "down": down}},
-                        ])
-                        time.sleep(.15)
+                    if args.native:
+                        wait_text(serial, "user P4 exited, code=0", 10)
+                        if "win32 gui: CreateWindowEx" in serial.read_text(errors="replace"):
+                            raise RuntimeError("the native Video window used a separate Win32 window")
+                        q.key("alt", "f4")
+                        wait_text(serial, "shortcut: Alt+F4 closed Video", 5)
+                    else:
+                        # From the initial centered cursor, move in bounded
+                        # PS/2 steps to the player window's red close control.
+                        for _ in range(5):
+                            q.call("input-send-event", events=[
+                                {"type": "rel", "data": {"axis": "x", "value": -67}},
+                                {"type": "rel", "data": {"axis": "y", "value": -47}},
+                            ])
+                            time.sleep(.1)
+                        for down in (True, False):
+                            q.call("input-send-event", events=[
+                                {"type": "btn", "data": {"button": "left", "down": down}},
+                            ])
+                            time.sleep(.15)
                     q.shot(out / "close.ppm")
-                    wait_text(serial, "flowavc.exe exited, code 0 ", 10)
+                    if not args.native:
+                        wait_text(serial, "flowavc.exe exited, code 0 ", 10)
                 finally:
                     if proc.poll() is None:
                         try:
@@ -158,7 +185,7 @@ def main():
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             proc.kill()
-    if video_pixels(out / "playing-a.ppm") == video_pixels(out / "playing-b.ppm"):
+    if video_pixels(out / "playing-a.ppm", args.native) == video_pixels(out / "playing-b.ppm", args.native):
         raise RuntimeError("the playing screenshots show the same frame")
     starts = re.findall(r"AUDIO preview start rate=48000 frame=(\d+)",
                         serial.read_text(errors="replace"))

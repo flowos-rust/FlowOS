@@ -2,14 +2,16 @@
 //!
 //! This is not a general unzipper and does not pretend to be one.
 //! It accepts only a single-disk ZIP of at most 512 KiB, with at
-//! most sixteen plain files, every one stored or DEFLATE-compressed
+//! most sixteen file or folder records, every file stored or DEFLATE-compressed
 //! (methods 0 and 8, through browser.rs's one checked DEFLATE
 //! decoder), not encrypted, without ZIP64, data descriptors,
-//! folders, paths or duplicate names.  An archive or entry comment
+//! symlinks, unsafe paths or duplicate names.  An archive or entry comment
 //! and ordinary extra fields are read for what they are; a ZIP64
-//! extra field is a refusal.  A name must be one new FAT 8.3
-//! component; `.`, `..`, `/`, `\`, drive letters and control
-//! bytes therefore have no spelling here at all.  Local and central
+//! extra field is a refusal. A relative path has up to eight components,
+//! each a safe UTF-8 FAT name of at most 128 bytes, and a bounded
+//! total length. Dot traversal, backslashes and drive names are refused.
+//! The extraction plan also includes missing directory records and
+//! catches file/directory conflicts before anything is written. Local and central
 //! headers must agree, ranges may not overlap the central directory,
 //! every entry is decompressed whole and its size and CRC-32 are
 //! checked before the caller is even told the archive is usable,
@@ -28,24 +30,31 @@ pub const MAX_ARCHIVE: usize = 512 * 1024;
 pub const MAX_ENTRY: usize = 2 * 1024 * 1024;
 const MAX_TOTAL: usize = 8 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 16;
+pub const MAX_PATH: usize = 256;
+pub const MAX_DEPTH: usize = 8;
+pub const MAX_PLAN: usize = 32;
 
 #[derive(Clone, Copy)]
 pub struct Entry {
-    pub name: [u8; 12],
+    pub name: [u8; MAX_PATH],
     pub name_len: usize,
+    pub directory: bool,
     pub size: usize,
     /// Offset of the entry's bytes inside the archive buffer.
     pub at: usize,
+    local: usize,
     pub method: u16,
     pub stored: usize,
     crc: u32,
 }
 
 pub const NO_ENTRY: Entry = Entry {
-    name: [0; 12],
+    name: [0; MAX_PATH],
     name_len: 0,
+    directory: false,
     size: 0,
     at: 0,
+    local: 0,
     method: 0,
     stored: 0,
     crc: 0,
@@ -71,33 +80,106 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// One new 8.3 component, spelled the way the FLOWDATA writer
-/// accepts it.  The writer checks again; this check is what makes a
-/// path or a traversal name a refusal of the whole archive before
-/// anything is listed as extractable.
-fn plain_83(name: &[u8]) -> bool {
-    let (stem, ext) = match name.iter().position(|&b| b == b'.') {
-        Some(i) if i + 1 < name.len() => (&name[..i], &name[i + 1..]),
-        Some(_) => return false,
-        None => (name, &[][..]),
-    };
-    if stem.is_empty() || stem.len() > 8 || ext.len() > 3 || ext.contains(&b'.') {
-        return false;
+/// A single FAT-safe component. Keep names as UTF-8 instead of
+/// interpreting a legacy ZIP code page or silently shortening a
+/// name. Device names and invisible bidi controls are refused.
+fn component_ok(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > 128 || name.iter().all(|&b| b == b'.')
+        || name.first() == Some(&b' ') || name.last().is_some_and(|&b| b == b'.' || b == b' ')
+    { return false; }
+    let Ok(text) = core::str::from_utf8(name) else { return false; };
+    if text.chars().any(|c| c.is_control() || matches!(c,
+        '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|'
+        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    { return false; }
+    let stem = name.split(|&b| b == b'.').next().unwrap_or(&[]);
+    let mut stem = stem;
+    while stem.last() == Some(&b' ') { stem = &stem[..stem.len()-1]; }
+    if [b"CON".as_slice(), b"PRN", b"AUX", b"NUL", b"CLOCK$"].iter()
+        .any(|s| s.eq_ignore_ascii_case(stem)) { return false; }
+    if stem.len() == 4 && (stem[..3].eq_ignore_ascii_case(b"COM")
+        || stem[..3].eq_ignore_ascii_case(b"LPT")) && stem[3].is_ascii_digit()
+    { return false; }
+    // Win32 also reserves COM/LPT followed by these superscript digits.
+    if stem.len() == 5 && (stem[..3].eq_ignore_ascii_case(b"COM")
+        || stem[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(&stem[3..], b"\xc2\xb2" | b"\xc2\xb3" | b"\xc2\xb9")
+    { return false; }
+    true
+}
+
+fn canonical_path(name: &[u8], directory: bool) -> &[u8] {
+    if directory { name.strip_suffix(b"/").unwrap_or(name) } else { name }
+}
+
+/// Paths always use ZIP's forward slash, never OS-dependent path
+/// separators. The slash after a directory is part of its ZIP name.
+fn valid_path(name: &[u8], directory: bool) -> bool {
+    if name.len() > MAX_PATH || name.ends_with(b"/") != directory { return false; }
+    let path = canonical_path(name, directory);
+    let mut depth = 0;
+    for part in path.split(|&b| b == b'/') {
+        depth += 1;
+        if depth > MAX_DEPTH || !component_ok(part) { return false; }
     }
-    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"$%'-_@~`!(){}^#&".contains(&b);
-    if !stem.iter().chain(ext).all(|&b| allowed(b)) {
-        return false;
+    true
+}
+
+fn path_prefix(parent: &[u8], child: &[u8]) -> bool {
+    child.len() > parent.len() && child[parent.len()] == b'/'
+        && child[..parent.len()].eq_ignore_ascii_case(parent)
+}
+
+/// Identical names (including a file and directory with the same
+/// spelling), and any file that is also an ancestor directory, are
+/// not a tree Flow can safely create. Explicit parents may arrive
+/// after their children in external ZIPs, which is perfectly valid.
+fn conflicts(a: &[u8], a_dir: bool, c: &[u8], c_dir: bool) -> bool {
+    let (a, c) = (canonical_path(a, a_dir), canonical_path(c, c_dir));
+    a.eq_ignore_ascii_case(c) || (!a_dir && path_prefix(a, c)) || (!c_dir && path_prefix(c, a))
+}
+
+/// Bounded extraction plan: one item per real path including
+/// implicit directories, no trailing slash in disk names. Directories
+/// always precede their descendants; a file names its checked entry.
+#[derive(Clone, Copy)]
+pub struct PlanStep {
+    pub name: [u8; MAX_PATH],
+    pub name_len: usize,
+    pub entry: Option<usize>,
+}
+
+pub const NO_STEP: PlanStep = PlanStep { name: [0; MAX_PATH], name_len: 0, entry: None };
+
+pub fn plan(entries: &[Entry], steps: &mut [PlanStep; MAX_PLAN]) -> Result<usize, &'static str> {
+    fn insert(steps: &mut [PlanStep; MAX_PLAN], count: &mut usize, name: &[u8],
+              entry: Option<usize>) -> Result<(), &'static str> {
+        if let Some(old) = steps[..*count].iter().find(|s|
+            s.name[..s.name_len].eq_ignore_ascii_case(name))
+        {
+            if entry.is_none() && old.entry.is_none() { return Ok(()); }
+            return Err("ZIP refused: file and folder paths conflict");
+        }
+        if *count == MAX_PLAN { return Err("ZIP refused: more than 32 extraction paths"); }
+        let mut step = NO_STEP;
+        step.name[..name.len()].copy_from_slice(name);
+        step.name_len = name.len();
+        step.entry = entry;
+        steps[*count] = step;
+        *count += 1;
+        Ok(())
     }
-    let mut upper = [b' '; 8];
-    for (i, &b) in stem.iter().enumerate() {
-        upper[i] = b.to_ascii_uppercase();
+    let mut count = 0;
+    for (i, e) in entries.iter().enumerate() {
+        let name = &e.name[..e.name_len];
+        // All internal slashes denote parent folders; terminal slash
+        // denoting the entry itself is handled exactly once as well.
+        for (end, &b) in name.iter().enumerate() {
+            if b == b'/' { insert(steps, &mut count, &name[..end], None)?; }
+        }
+        if !e.directory { insert(steps, &mut count, name, Some(i))?; }
     }
-    !matches!(
-        &upper,
-        b"CON     " | b"PRN     " | b"AUX     " | b"NUL     " | b"CLOCK$  "
-    ) && !((upper.starts_with(b"COM") || upper.starts_with(b"LPT"))
-        && upper[3].is_ascii_digit()
-        && upper[4] == b' ')
+    Ok(count)
 }
 
 /// Ordinary extra fields, walked and bounded; ZIP64 (0x0001) or a
@@ -174,13 +256,14 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
         return Err("ZIP refused: multi-disk archives are not supported");
     }
     if total == 0 || total > MAX_ENTRIES {
-        return Err("ZIP refused: 1 to 16 files only");
+        return Err("ZIP refused: 1 to 16 records only");
     }
     if central_at.checked_add(central_size) != Some(end) {
         return Err("ZIP refused: central directory is out of place");
     }
 
     let mut at = central_at;
+    let mut expanded = 0usize;
     for slot in out[..total].iter_mut() {
         if b.get(at..at + 4) != Some(b"PK\x01\x02".as_slice()) || at + 46 > end {
             return Err("ZIP refused: damaged central directory");
@@ -218,11 +301,9 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
         if start_disk != 0 {
             return Err("ZIP refused: multi-disk archives are not supported");
         }
-        // A DOS directory attribute, or a Unix file type that is not
-        // a plain file, is not something to invent a file from.
         let unix_kind = (external >> 16) & 0o170000;
-        if external & 0x10 != 0 || (unix_kind != 0 && unix_kind != 0o100000) {
-            return Err("ZIP refused: folders and special files are not supported");
+        if !matches!(unix_kind, 0 | 0o100000 | 0o040000) {
+            return Err("ZIP refused: links and special files are not supported");
         }
         let name_at = at + 46;
         let record_end = name_at
@@ -230,8 +311,18 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
             .filter(|&e| e <= end)
             .ok_or("ZIP refused: central record is out of bounds")?;
         let name = &b[name_at..name_at + name_len];
-        if !plain_83(name) {
-            return Err("ZIP refused: every name must be one plain 8.3 file, no paths");
+        let directory = name.ends_with(b"/");
+        if !valid_path(name, directory) {
+            return Err("ZIP refused: unsafe, invalid or overlong UTF-8 path");
+        }
+        // No guessing CP437 encodings: non-ASCII names are explicitly UTF-8.
+        if !name.is_ascii() && flags & 0x0800 == 0 {
+            return Err("ZIP refused: non-ASCII name is not marked UTF-8");
+        }
+        if (!directory && (external & 0x10 != 0 || unix_kind == 0o040000))
+            || (directory && (unix_kind == 0o100000 || size != 0 || crc != 0))
+        {
+            return Err("ZIP refused: directory name, attributes or size disagree");
         }
         // ZIP64 lives in extra fields and 0xffffffff sizes; sizes
         // were bounded above, and the extra fields are walked, not
@@ -272,13 +363,19 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
         let mut entry = NO_ENTRY;
         entry.name[..name_len].copy_from_slice(name);
         entry.name_len = name_len;
+        entry.directory = directory;
         entry.size = size as usize;
         entry.at = data_at;
+        entry.local = local;
         entry.method = method;
         entry.stored = stored as usize;
         entry.crc = crc;
-        // Decompressed whole, size and CRC proved, before this
-        // archive is called usable at all.
+        // Stop an aggregate zip bomb before spending time inflating
+        // its next entry. Every accepted entry is still CRC-checked.
+        if entry.size > MAX_TOTAL - expanded {
+            return Err("ZIP refused: over 8 MiB decompressed together");
+        }
+        expanded += entry.size;
         extract(b, &entry, scratch)?;
         *slot = entry;
         at = record_end;
@@ -289,16 +386,15 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
     for i in 0..total {
         for j in i + 1..total {
             let (a, c) = (out[i], out[j]);
-            if a.name[..a.name_len].eq_ignore_ascii_case(&c.name[..c.name_len]) {
-                return Err("ZIP refused: duplicate names");
+            if conflicts(&a.name[..a.name_len], a.directory, &c.name[..c.name_len], c.directory) {
+                return Err("ZIP refused: duplicate or conflicting paths");
             }
-            if a.stored > 0 && c.stored > 0 && a.at < c.at + c.stored && c.at < a.at + a.stored {
-                return Err("ZIP refused: entry bytes overlap each other");
+            // Include each local header and its name/extra fields, not
+            // only the compressed payload; even empty files occupy bytes.
+            if a.local < c.at + c.stored && c.local < a.at + a.stored {
+                return Err("ZIP refused: entry records overlap each other");
             }
         }
-    }
-    if out[..total].iter().map(|e| e.size).sum::<usize>() > MAX_TOTAL {
-        return Err("ZIP refused: over 8 MiB decompressed together");
     }
     Ok(total)
 }
@@ -457,15 +553,25 @@ impl<'a> ZipBuilder<'a> {
 
     pub fn add_file(&mut self, name: &[u8], data: &[u8],
                     slots: &mut [u32; ZIP_HASH_SLOTS]) -> Result<(), &'static str> {
+        self.add_record(name, data, false, slots)
+    }
+
+    pub fn add_directory(&mut self, name: &[u8],
+                         slots: &mut [u32; ZIP_HASH_SLOTS]) -> Result<(), &'static str> {
+        self.add_record(name, &[], true, slots)
+    }
+
+    fn add_record(&mut self, name: &[u8], data: &[u8], directory: bool,
+                  slots: &mut [u32; ZIP_HASH_SLOTS]) -> Result<(), &'static str> {
         if self.count == MAX_ENTRIES {
-            return Err("ZIP refused: 1 to 16 files only");
+            return Err("ZIP refused: 1 to 16 records only");
         }
-        if !plain_83(name) {
-            return Err("ZIP refused: every name must be one plain 8.3 file, no paths");
+        if !valid_path(name, directory) {
+            return Err("ZIP refused: unsafe, invalid or overlong UTF-8 path");
         }
         if self.entries[..self.count].iter().any(|e|
-            e.name[..e.name_len].eq_ignore_ascii_case(name)) {
-            return Err("ZIP refused: duplicate names");
+            conflicts(&e.name[..e.name_len], e.directory, name, directory)) {
+            return Err("ZIP refused: duplicate or conflicting paths");
         }
         if data.len() > MAX_ENTRY {
             return Err("ZIP refused: entry larger than 2 MiB");
@@ -497,6 +603,7 @@ impl<'a> ZipBuilder<'a> {
         header.fill(0);
         header[..4].copy_from_slice(b"PK\x03\x04");
         set16(header, 4, 20); // extract version
+        set16(header, 6, 0x0800); // exact UTF-8 names
         set16(header, 8, method);
         set16(header, 12, 33); // Jan 1, 1980 (no source clock claim)
         set32(header, 14, crc);
@@ -507,8 +614,10 @@ impl<'a> ZipBuilder<'a> {
         let mut entry = NO_ENTRY;
         entry.name[..name.len()].copy_from_slice(name);
         entry.name_len = name.len();
+        entry.directory = directory;
         entry.size = data.len();
         entry.at = start;
+        entry.local = self.at;
         entry.method = method;
         entry.stored = stored;
         entry.crc = crc;
@@ -522,7 +631,7 @@ impl<'a> ZipBuilder<'a> {
 
     pub fn finish(mut self) -> Result<usize, &'static str> {
         if self.count == 0 {
-            return Err("ZIP refused: 1 to 16 files only");
+            return Err("ZIP refused: 1 to 16 records only");
         }
         let central_at = self.at;
         for entry in &self.entries[..self.count] {
@@ -532,13 +641,15 @@ impl<'a> ZipBuilder<'a> {
             header[..4].copy_from_slice(b"PK\x01\x02");
             set16(header, 4, 20); // DOS creator, ZIP 2.0
             set16(header, 6, 20);
+            set16(header, 8, 0x0800);
             set16(header, 10, entry.method);
             set16(header, 14, 33);
             set32(header, 16, entry.crc);
             set32(header, 20, entry.stored as u32);
             set32(header, 24, entry.size as u32);
             set16(header, 28, entry.name_len as u16);
-            set32(header, 42, (entry.at - 30 - entry.name_len) as u32);
+            if entry.directory { set32(header, 38, 0x10); }
+            set32(header, 42, entry.local as u32);
             header[46..].copy_from_slice(&entry.name[..entry.name_len]);
             self.at = end;
         }

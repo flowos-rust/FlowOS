@@ -1977,6 +1977,78 @@ pub fn read_archive_source(path: &[u8], expected: usize, out: &mut [u8])
     Ok(got)
 }
 
+/// A checked folder tree item, relative to the selected folder.
+/// The first item has an empty relative path and represents the
+/// selected folder itself (including an empty folder).
+#[derive(Clone, Copy)]
+pub struct ArchiveSource {
+    pub rel: [u8; 256],
+    pub rel_len: usize,
+    pub directory: bool,
+    pub size: u32,
+}
+
+pub const NO_ARCHIVE_SOURCE: ArchiveSource = ArchiveSource {
+    rel: [0; 256], rel_len: 0, directory: false, size: 0,
+};
+
+/// Read/validate the whole source tree through the existing copy
+/// planner, including file/dir cluster chains, protected names and
+/// aliases, directory cycles and bounds. No writes; a caller with
+/// a smaller ZIP record budget gets a refusal, not a truncated tree.
+pub fn archive_folder_entries(path: &[u8], out: &mut [ArchiveSource])
+    -> Result<usize, &'static str>
+{
+    let state = state()?;
+    let (root, _) = state.folder_root(path, false)?;
+    let (count, _, _) = state.plan_tree(root.cluster, TreeUse::Copy)?;
+    if count + 1 > out.len() {
+        return Err("ZIP refused: folder exceeds the archive record limit");
+    }
+    out[0] = ArchiveSource { directory: true, ..NO_ARCHIVE_SOURCE };
+    for (i, slot) in out[1..count + 1].iter_mut().enumerate() {
+        let item = tree_item(i);
+        *slot = ArchiveSource { rel: item.rel, rel_len: item.len,
+            directory: item.directory, size: item.size };
+    }
+    Ok(count + 1)
+}
+
+/// Verify the selected extraction base itself is an existing,
+/// writable, non-protected directory. Root is a valid base too.
+pub fn archive_destination(path: &[u8]) -> Done {
+    let state = state()?;
+    if !state.fat.writable { return Err("this disk is read-only (not FLOWDATA)"); }
+    if !path.is_empty() { state.folder_root(path, false)?; }
+    Ok(())
+}
+
+/// Check every planned new path before any directory or file is
+/// created. Parents may be absent because the ZIP creates them.
+/// This uses the writer's own accepted component/depth rules and
+/// real lookup (including aliases, not the filtered Files view).
+/// At execution create_dir and write_new_file check again.
+pub fn archive_target_free(path: &[u8]) -> Done {
+    let state = state()?;
+    if !state.fat.writable { return Err("this disk is read-only (not FLOWDATA)"); }
+    guard_root_places(path, Door::Normal)?;
+    if is_roots_path(path) || is_trash_path(path) || is_account_path(path) {
+        return Err("ZIP refused: destination is protected; nothing written");
+    }
+    let (parts, count) = split_path(path)?;
+    for &(start, end) in &parts[..count] {
+        let name = &path[start..end];
+        validate_new_name(name)?;
+        if protected(name, None) || name.eq_ignore_ascii_case(ACCOUNT_FILE) {
+            return Err("ZIP refused: code and the account file are never extracted; nothing written");
+        }
+    }
+    if state.lookup(path).is_some() {
+        return Err("ZIP refused: a name already exists in the other pane; nothing written");
+    }
+    Ok(())
+}
+
 /// One chunk at an offset into an existing file, up to
 /// MAX_STREAM_FILE bytes whole.  The caller created/truncated
 /// the file through the guarded writer first; every guard is
@@ -2378,13 +2450,13 @@ impl State {
             }; MAX_TREE + 1];
             let here = unsafe { &mut *ptr::addr_of_mut!(HERE) };
             let mut found = 0usize;
-            self.scan(cluster, &mut |entry| {
-                if found < here.len() {
-                    here[found] = entry;
-                }
+            if !self.scan_checked(cluster, &mut |entry| {
+                if found < here.len() { here[found] = entry; }
                 found += 1;
-                true
-            });
+                found <= MAX_TREE
+            }) {
+                return Err("folder could not be read whole; nothing changed");
+            }
             if found > MAX_TREE || count + found > MAX_TREE {
                 return Err("that folder holds more than 128 entries; nothing changed");
             }

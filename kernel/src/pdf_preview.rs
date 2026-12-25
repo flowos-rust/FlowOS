@@ -1,4 +1,4 @@
-//! A bounded, read-only first-page text-operator preview, not a PDF renderer.
+//! A bounded, read-only multi-page text-operator preview, not a PDF renderer.
 //! Classic single-revision xref tables, ordinary page trees, direct or indirect
 //! stream lengths, unfiltered or zlib /FlateDecode page content. ASCII strings
 //! in BT/ET Tj, TJ, ' and " are extracted in stream order; font encodings,
@@ -9,10 +9,13 @@ use super::browser;
 pub const MAX_PDF: usize = 256 * 1024;
 pub const MAX_CONTENT: usize = 64 * 1024;
 const MAX_OBJS: usize = 1024;
+pub const MAX_PAGES: usize = 256;
 const BAD: &str = "PDF preview refused: damaged or unsupported PDF structure.";
 const UNSUPPORTED: &str = "PDF preview: xref streams, encryption or incremental revisions are unsupported.";
 const STREAM: &str = "PDF preview: unsupported or damaged page content stream.";
-const LIMIT: &str = "PDF preview: first-page content or extracted text exceeds its limit.";
+const LIMIT: &str = "PDF preview: page content or extracted text exceeds its limit.";
+const TREE_LIMIT: &str = "PDF preview: page tree exceeds 256 pages or 16 levels.";
+const PAGE_RANGE: &str = "PDF preview: page number is outside the document.";
 type R<T> = Result<T, &'static str>;
 
 fn white(b: u8) -> bool { matches!(b, 0 | 9 | 10 | 12 | 13 | 32) }
@@ -188,22 +191,57 @@ impl<'a> Pdf<'a> {
     fn plain(&self,r:Ref)->R<&'a [u8]>{
         let (obj,mut p)=self.object(r)?;p.expect(b"endobj")?;Ok(obj)
     }
-    fn first_page(&self)->R<&'a [u8]>{
+    /// Follow and validate the whole ordered page tree. The /Count values
+    /// are checked against actual leaves, not trusted to skip subtrees.
+    /// The seen bitmap also rejects duplicate leaves and cycles. A malformed
+    /// later branch must not make the displayed page count misleading.
+    fn walk_pages(
+        &self, node:Ref, parent:Option<Ref>, depth:usize, seen:&mut [bool; MAX_OBJS],
+        wanted:usize, total:&mut usize, selected:&mut Option<Ref>,
+    )->R<()> {
+        if depth>=16{return Err(TREE_LIMIT)}
+        let seen_slot=seen.get_mut(node.0).ok_or(BAD)?;
+        if *seen_slot{return Err(BAD)}
+        *seen_slot=true;
+        let dict=self.plain(node)?;
+        let actual_parent=dict_get(dict,b"/Parent")?.map(reference).transpose()?;
+        if actual_parent!=parent{return Err(BAD)}
+        match field(dict,b"/Type")? {
+            b"/Page"=>{
+                if parent.is_none() || dict_get(dict,b"/Kids")?.is_some(){return Err(BAD)}
+                if *total>=MAX_PAGES{return Err(TREE_LIMIT)}
+                if *total==wanted{*selected=Some(node)}
+                *total+=1;
+            }
+            b"/Pages"=>{
+                let count=number(field(dict,b"/Count")?)?;
+                if count>MAX_PAGES{return Err(TREE_LIMIT)}
+                let mut kids=Lex::new(field(dict,b"/Kids")?);
+                kids.expect(b"[")?;
+                let before=*total;
+                loop {
+                    let mut look=kids;
+                    if look.next()?==b"]" {kids=look;break}
+                    let child=reference(kids.value(0)?)?;
+                    self.walk_pages(child,Some(node),depth+1,seen,wanted,total,selected)?;
+                }
+                kids.skip();
+                if kids.at!=kids.b.len() || *total-before!=count{return Err(BAD)}
+            }
+            _=>return Err(BAD)
+        }
+        Ok(())
+    }
+    fn page(&self,wanted:usize)->R<(&'a[u8],usize)>{
         let root=self.plain(self.root)?;
         if field(root,b"/Type")?!=b"/Catalog"{return Err(BAD)}
-        let mut page=reference(field(root,b"/Pages")?)?;
-        for _ in 0..16 {
-            let dict=self.plain(page)?;
-            match field(dict,b"/Type")? {
-                b"/Page"=>return Ok(dict),
-                b"/Pages"=>{
-                    let mut kids=Lex::new(field(dict,b"/Kids")?); kids.expect(b"[")?;
-                    page=reference(kids.value(0)?)?;
-                }
-                _=>return Err(BAD)
-            }
-        }
-        Err(BAD)
+        let pages=reference(field(root,b"/Pages")?)?;
+        let mut seen=[false;MAX_OBJS];
+        let mut selected=None;
+        let mut total=0;
+        self.walk_pages(pages,None,0,&mut seen,wanted,&mut total,&mut selected)?;
+        let selected=selected.ok_or(PAGE_RANGE)?;
+        Ok((self.plain(selected)?,total))
     }
     fn content(&self,r:Ref)->R<(&'a [u8],bool)>{
         let (dict,mut p)=self.object(r)?;
@@ -312,29 +350,58 @@ impl<'a> Text<'a>{
     }
 }
 
-/// Only on success may the caller show bytes. Errors are deliberately
-/// fail-closed, including a damaged zlib checksum or partial extraction.
-pub fn first_page_text(data:&[u8],scratch:&mut [u8],out:&mut [u8])->R<usize>{
+/// The page tree was verified even if the chosen page's content cannot be
+/// interpreted. Return its count separately so a blank, scanned or malformed
+/// content stream on one page does not prevent navigation to another page.
+pub struct PagePreview {
+    pub count:usize,
+    pub text_len:R<usize>,
+}
+/// The page index is zero-based. Only text_len=Ok(_) permits showing output.
+/// A top-level failure means the ordered page tree itself is unsupported or
+/// damaged; never show an invented page count.
+pub fn page_text(data:&[u8],page_index:usize,scratch:&mut [u8],out:&mut [u8])->R<PagePreview>{
     if scratch.len()<MAX_CONTENT{return Err(LIMIT)}
     let pdf=Pdf::parse(data)?;
-    let page=pdf.first_page()?;
-    let mut text=Text{out,len:0};
+    let (page,count)=pdf.page(page_index)?;
+    let text_len=page_content(&pdf,page,&mut scratch[..MAX_CONTENT],out);
+    Ok(PagePreview{count,text_len})
+}
+fn page_content(pdf:&Pdf<'_>,page:&[u8],scratch:&mut [u8],out:&mut[u8])->R<usize>{
     let Some(contents)=dict_get(page,b"/Contents")? else{return Ok(0)};
     let mut total=0usize;
+    // Concatenate all bounded streams before lexing, as one page content
+    // program. BT/ET, graphics state and operands may span adjacent streams.
     let mut extract=|r|->R<()> {
         let (stream,compressed)=pdf.content(r)?;
-        let bytes=if compressed{let n=zlib_decode(stream,&mut scratch[..MAX_CONTENT])?;&scratch[..n]}else{stream};
-        total=total.checked_add(bytes.len()).filter(|&n|n<=MAX_CONTENT).ok_or(LIMIT)?;
-        text.stream(bytes)
+        if total>0{
+            *scratch.get_mut(total).ok_or(LIMIT)?=b'\n';
+            total+=1;
+        }
+        let dst=&mut scratch[total..];
+        let n=if compressed {zlib_decode(stream,dst)?} else {
+            dst.get_mut(..stream.len()).ok_or(LIMIT)?.copy_from_slice(stream);stream.len()
+        };
+        total+=n;
+        Ok(())
     };
     if contents.starts_with(b"["){
         let mut p=Lex::new(contents);p.expect(b"[")?;
-        for _ in 0..16{
+        let mut streams=0;
+        loop{
             let mut peek=p;
-            if peek.next()?==b"]" {return Ok(text.len)}
+            if peek.next()?==b"]"{break}
+            if streams==16{return Err(LIMIT)}
             extract(reference(p.value(0)?)?)?;
+            streams+=1;
         }
-        if p.next()?!=b"]"{return Err(LIMIT)}
     } else {extract(reference(contents)?)?;}
+    let mut text=Text{out,len:0};
+    text.stream(&scratch[..total])?;
     Ok(text.len)
+}
+/// Preserve the host-level first-page API for previous regression tests.
+#[allow(dead_code)]
+pub fn first_page_text(data:&[u8],scratch:&mut[u8],out:&mut[u8])->R<usize>{
+    page_text(data,0,scratch,out)?.text_len
 }

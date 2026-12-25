@@ -1154,6 +1154,9 @@ pub struct Desktop {
     /// Drive the previewed row lives on (0 C:, 1 D: read-only).
     fx_preview_drive: u8,
     fx_preview_note: &'static str,
+    /// Verified PDF page count; zero means the preview is not navigable.
+    fx_pdf_count: usize,
+    fx_pdf_at: usize,
     /// (pane, entry, tick) of the last row click, for a real
     /// double click; a single click only selects.
     fx_last_click: Option<(usize, usize, u64)>,
@@ -1720,6 +1723,8 @@ impl Desktop {
             fx_preview_dir: false,
             fx_preview_drive: 0,
             fx_preview_note: "",
+            fx_pdf_count: 0,
+            fx_pdf_at: 0,
             fx_last_click: None,
             preview: [0; 4096],
             preview_len: 0,

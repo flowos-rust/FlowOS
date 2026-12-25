@@ -41,7 +41,8 @@ mod write;
 pub use write::{
     copy_file, copy_folder, create_dir, delete_account, delete_file, delete_folder, file_size,
     flush_writes, folder_copy_check, folder_delete_check, folder_move_check, free_space, rename,
-    read_archive_source, write_new_file,
+    archive_destination, archive_folder_entries, archive_target_free, ArchiveSource,
+    NO_ARCHIVE_SOURCE, read_archive_source, write_new_file,
     store_install, store_remove, validate_new_name, trash_check, trash_delete, trash_empty, trash_file, trash_list,
     trash_restore, writable, write_account, write_at, write_file, write_screenshot, TrashItem,
     MAX_STREAM_FILE, MAX_TRASH, NO_TRASH_ITEM,
@@ -917,7 +918,13 @@ impl State {
     /// root entry must still be found by name (the DXRT round proved
     /// the old shape lost exactly that file).
     fn scan(&self, first: u32, visit: &mut dyn FnMut(Entry) -> bool) {
-        let mut cluster = Some(first);
+        let _ = self.scan_checked(first, visit);
+    }
+
+    /// Same directory decoder, with an explicit failure signal for
+    /// operations which promise an entire tree (not a partial listing).
+    fn scan_checked(&self, first: u32, visit: &mut dyn FnMut(Entry) -> bool) -> bool {
+        let mut cluster = first;
         // A long name in UTF-16 units, gathered last-piece-first
         // as FAT stores it and proved whole -- sequence order,
         // the last-piece flag, one checksum, the short entry's
@@ -929,10 +936,8 @@ impl State {
         let mut long_ok = false;
         // Bounded chain: a corrupt FAT must not spin the kernel.
         for _ in 0..4096 {
-            let Some(current) = cluster else { break };
-            if !self.read_cluster(current) {
-                break;
-            }
+            let current = cluster;
+            if !self.read_cluster(current) { return false; }
             let bytes = (self.fat.sectors_per_cluster * SECTOR) as usize;
             let mut ended = false;
             for at in (0..bytes).step_by(32) {
@@ -1059,14 +1064,16 @@ impl State {
                     cluster: ((le16(e, 20) as u32) << 16) | le16(e, 26) as u32,
                     short,
                 }) {
-                    return;
+                    return true; // visitor requested an early stop
                 }
             }
-            if ended {
-                break;
-            }
-            cluster = self.next_cluster(current);
+            if ended { return true; }
+            let Some(next) = self.fat_value(current) else { return false; };
+            if next >= 0x0fff_fff8 { return true; }
+            if next < 2 || next >= self.fat.clusters + 2 { return false; }
+            cluster = next;
         }
+        false // chain exceeded the directory scan bound
     }
 
     fn lookup(&self, path: &[u8]) -> Option<Entry> {

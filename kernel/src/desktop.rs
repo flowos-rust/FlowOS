@@ -1482,6 +1482,12 @@ pub struct Desktop {
     snip_active: bool,
     snip_start: Option<(i32, i32)>,
     screenshot_region: Option<(i32, i32, i32, i32)>,
+    /// Bounded, explicit desktop-only recording. Pixels live in one
+    /// supervisor-owned static buffer, never on the desktop stack.
+    record_active: bool,
+    record_started_tick: u64,
+    record_next_tick: u64,
+    record_frames: usize,
     /// The open delete confirmation is Shift+Delete's permanent
     /// one, and says so in as many words.
     permanent_delete: bool,
@@ -1493,6 +1499,11 @@ pub struct Desktop {
 }
 
 const NO_FILE: storage::FileInfo = storage::NO_FILE;
+
+// Only the desktop task can access this buffer. Captured data is
+// cleared after saving or cancelling, including a privacy cancellation.
+// Neither a Win32 syscall nor any media playback worker can reach it.
+static mut RECORD_BUFFER: [u8; screen_record::CAPACITY] = [0; screen_record::CAPACITY];
 
 impl Desktop {
     pub fn new(width: i32, height: i32) -> Self {
@@ -1918,6 +1929,10 @@ impl Desktop {
             snip_active: false,
             snip_start: None,
             screenshot_region: None,
+            record_active: false,
+            record_started_tick: 0,
+            record_next_tick: 0,
+            record_frames: 0,
             permanent_delete: false,
             notifications: [NO_NOTIFICATION; 8],
             notification_count: 0,
@@ -3151,9 +3166,12 @@ impl Desktop {
             self.push_line(
                 b"PrintScreen / Win+Shift+S: BMP saved + picture copied, paste it anywhere",
             );
+            self.push_line(b"record [start|stop|cancel|status]: short silent desktop AVI, 320x200");
             self.push_line(
                 b"shell: $n = 42  Get-ChildItem | Where-Object Size -gt 1000  (help shell)",
             );
+        } else if is(b"record") {
+            self.record_command(arg);
         } else if is(b"clear") {
             self.line_count = 0;
             self.term_back = 0;
@@ -6980,6 +6998,191 @@ impl Desktop {
         true
     }
 
+    /// Account setup/change must not be captured either, even though
+    /// its password fields are masked. The lock also clears all prior
+    /// unsaved frames immediately; no partial private recording escapes.
+    fn screen_record_forbidden(&self) -> bool {
+        let settings = self.windows[SETTINGS];
+        self.locked_screen
+            || (self.settings_page == 6 && settings.open && !settings.minimized
+                && settings.desktop == self.vdesk_current)
+            || gpu::program_owns_scanout()
+    }
+
+    fn record_command(&mut self, arg: &[u8]) {
+        if arg.eq_ignore_ascii_case(b"status") {
+            let mut b = Buf::new();
+            b.s(if self.record_active { "record: active, captured " } else { "record: idle, captured " })
+                .n(self.record_frames as u64).s("/10 frames");
+            self.push_line(b.as_str().as_bytes());
+        } else if arg.eq_ignore_ascii_case(b"cancel") {
+            if self.record_active {
+                self.cancel_screen_record(b"user cancelled");
+            } else {
+                self.push_line(b"record: idle");
+            }
+        } else if arg.eq_ignore_ascii_case(b"stop") {
+            if self.record_active {
+                if self.screen_record_forbidden() {
+                    self.cancel_screen_record(b"protected or unavailable screen");
+                } else {
+                    self.finish_screen_record();
+                }
+            } else {
+                self.push_line(b"record: idle");
+            }
+        } else if arg.is_empty() || arg.eq_ignore_ascii_case(b"start") {
+            if self.record_active {
+                self.push_line(b"record: already active; record stop or record cancel");
+            } else if self.screen_record_forbidden() {
+                self.push_line(b"record refused: locked, account settings or exclusive scanout");
+            } else if !disk(storage::writable) {
+                self.push_line(b"record refused: FLOWDATA is not writable");
+            } else {
+                let now = TICKS.load(Ordering::SeqCst);
+                self.record_active = true;
+                self.record_started_tick = now;
+                self.record_next_tick = now;
+                self.record_frames = 0;
+                self.push_line(b"Recording desktop only, silent AVI; up to 10 frames");
+                self.notify(0, b"Recording: silent 320x200 AVI, up to 5s playback");
+                serial::write(b"record: started desktop-only video, nominal 2 fps\n");
+            }
+        } else {
+            self.push_line(b"usage: record [start|stop|cancel|status]");
+        }
+    }
+
+    fn cancel_screen_record(&mut self, why: &[u8]) {
+        if !self.record_active {
+            return;
+        }
+        self.record_active = false;
+        self.record_frames = 0;
+        unsafe { (&mut *ptr::addr_of_mut!(RECORD_BUFFER)).fill(0) };
+        let mut line = [0u8; 96];
+        let mut n = 0;
+        append_bytes(&mut line, &mut n, b"record: discarded, ");
+        append_bytes(&mut line, &mut n, why);
+        serial::write(&line[..n]);
+        serial::write(b"\n");
+        self.push_line(&line[..n]);
+    }
+
+    fn finish_screen_record(&mut self) {
+        self.record_active = false;
+        let frames = core::mem::take(&mut self.record_frames);
+        // One desktop task owns this static. The disk door copies bytes
+        // synchronously and never modifies the buffer; no other caller
+        // can interleave or retain a reference after the write.
+        let buffer = unsafe { &mut *ptr::addr_of_mut!(RECORD_BUFFER) };
+        let result = screen_record::finish(buffer, frames).ok_or("record: no valid frames")
+            .and_then(|length| {
+                disk(|| {
+                    for n in 1..=999u32 {
+                        let mut name = *b"REC00000.AVI";
+                        name[5] = b'0' + (n / 100) as u8;
+                        name[6] = b'0' + (n / 10 % 10) as u8;
+                        name[7] = b'0' + (n % 10) as u8;
+                        if storage::path_info(&name).is_some() {
+                            continue;
+                        }
+                        // Even a stale or failed lookup cannot replace
+                        // existing data: the writer independently refuses.
+                        storage::write_new_file(&name, &buffer[..length])?;
+                        return Ok((name, length));
+                    }
+                    Err("record: no free REC00001 to REC00999 name")
+                })
+            });
+        buffer.fill(0);
+        match result {
+            Ok((name, length)) => {
+                serial::write(b"record: saved ");
+                serial::write(&name);
+                serial::write(b" frames=");
+                serial::num(frames as u64);
+                serial::write(b" bytes=");
+                serial::num(length as u64);
+                serial::write(b"\n");
+                let mut line = [0u8; 96];
+                let mut n = 0;
+                append_bytes(&mut line, &mut n, b"Saved silent AVI: ");
+                append_bytes(&mut line, &mut n, &name);
+                append_bytes(&mut line, &mut n, b" (");
+                append_num(&mut line, &mut n, frames as u64);
+                append_bytes(&mut line, &mut n, b" frames)");
+                self.push_line(&line[..n]);
+                self.refresh_files();
+                self.notify(1, &line[..n]);
+            }
+            Err(why) => {
+                self.push_line(why.as_bytes());
+                self.notify(2, why.as_bytes());
+                serial::write(b"record: save refused: ");
+                serial::write(why.as_bytes());
+                serial::write(b"\n");
+            }
+        }
+    }
+
+    /// Requests repaint on the native main loop even if nothing
+    /// moved. Slow drawing may miss nominal 2-fps intervals; do not
+    /// fabricate frames, and stop after a bounded 10 seconds of ticks.
+    pub fn screen_record_due(&mut self) -> bool {
+        if !self.record_active {
+            return false;
+        }
+        if self.screen_record_forbidden() {
+            self.cancel_screen_record(b"protected or unavailable screen");
+            return true;
+        }
+        let now = TICKS.load(Ordering::SeqCst);
+        if now.wrapping_sub(self.record_started_tick) >= screen_record::CAPTURE_TICKS * 2 {
+            self.finish_screen_record();
+            return true;
+        }
+        now >= self.record_next_tick
+    }
+
+    /// Called immediately after the frame is presented, never from a
+    /// host screenshot or synthetic mock desktop. At most one sample
+    /// per interval and only while the native canvas owns the display.
+    pub fn take_screen_record_frame(&mut self, canvas: &Canvas) -> bool {
+        if !self.record_active {
+            return false;
+        }
+        if self.screen_record_forbidden() {
+            self.cancel_screen_record(b"protected or unavailable screen");
+            return true;
+        }
+        let now = TICKS.load(Ordering::SeqCst);
+        if now < self.record_next_tick {
+            return false;
+        }
+        let (w, h) = (canvas.width.max(0) as usize, canvas.height.max(0) as usize);
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            self.cancel_screen_record(b"screen geometry refused");
+            return true;
+        }
+        let pixels = unsafe { core::slice::from_raw_parts(canvas.pixels, w * h) };
+        let buffer = unsafe { &mut *ptr::addr_of_mut!(RECORD_BUFFER) };
+        if !screen_record::capture(buffer, self.record_frames, w, h, pixels) {
+            self.cancel_screen_record(b"frame geometry or buffer refused");
+            return true;
+        }
+        self.record_frames += 1;
+        self.record_next_tick = now.saturating_add(screen_record::SAMPLE_TICKS);
+        serial::write(b"record: captured presented frame ");
+        serial::num(self.record_frames as u64);
+        serial::write(b"\n");
+        if self.record_frames == screen_record::MAX_FRAMES {
+            self.finish_screen_record();
+            return true;
+        }
+        false
+    }
+
     fn clip_rect(&self) -> (i32, i32, i32, i32) {
         let n = self.clip_match_count.max(1);
         (self.width - 444, 52, 420, 122 + n as i32 * 54)
@@ -8405,6 +8608,15 @@ impl Desktop {
         self.draw_snap(c);
         self.draw_toast(c);
         self.draw_snip(c);
+        // The recording indicator is intentionally above every native
+        // panel and the cached backdrop; it also works in native Video
+        // fullscreen. Foreign exclusive scanout is never recorded.
+        if self.record_active {
+            let x = (self.width - 124).max(0);
+            c.rounded_rect(x, 42, 112, 30, 10, Color::hex(0x7e1728), 255);
+            c.circle(x + 14, 57, 6, Color::hex(0xff6767), 255);
+            draw_text(c, Style::SmallBold, x + 27, 49, "REC  •  2 fps", WHITE, false);
+        }
         // A queued region is captured from this very frame, so the
         // pointer does not ride into the picture's corner.
         if self.screenshot_region.is_none() {
@@ -15037,6 +15249,7 @@ impl Desktop {
         if self.account.is_none() && !self.account_invalid {
             return;
         }
+        self.cancel_screen_record(b"screen locked");
         self.wipe_account_fields();
         self.wipe_lock_password();
         self.menu_open = None;
@@ -17606,8 +17819,13 @@ impl Desktop {
         let span = video_index().frames[frame];
         let bytes = video_bytes();
         let body = &mut bytes[span.offset as usize..(span.offset + span.len) as usize];
-        let scratch = unsafe { &mut *ptr::addr_of_mut!(BR_PNG) };
-        match browser::decode_picture_fit(body, scratch, video_pixels(), 640, 480, 1) {
+        let decoded = if info.kind == 1 && &info.codec == b"DIB " {
+            video::decode_dib24(body, video_pixels(), info.width, info.height)
+        } else {
+            let scratch = unsafe { &mut *ptr::addr_of_mut!(BR_PNG) };
+            browser::decode_picture_fit(body, scratch, video_pixels(), 640, 480, 1)
+        };
+        match decoded {
             Ok((w, h, dw, dh)) => {
                 debug_assert_eq!((w, h), (dw, dh));
                 self.video_dims = (dw as u32, dh as u32);
@@ -18119,8 +18337,8 @@ impl Desktop {
                     Style::Small,
                     vx + 24,
                     vy + 60,
-                    "Motion JPEG AVI or MP4 plays, up to 640x480 and 30 fps.",
-                    "بيشتغل Motion JPEG بصيغة AVI أو MP4، لحد 640x480 و30 إطار.",
+                    "Motion JPEG AVI/MP4 and raw DIB AVI, up to 640x480 and 30 fps.",
+                    "بيشتغل Motion JPEG وAVI DIB، لحد 640x480 و30 إطار.",
                     MUTED,
                 );
                 label(

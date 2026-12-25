@@ -757,6 +757,90 @@ fn refresh_file(state: &mut State, slot: usize) -> bool {
     }
 }
 
+/// GetFinalPathNameByHandleW: the real visible path of a live process-local
+/// file slot. Flow's handles are path-backed (no stable inode handle after a
+/// move/delete), so missing paths fail just like the other file-handle APIs.
+/// On FAT, normalized names are read back from the directory entries rather
+/// than echoing input case or a short alias. NTFS opened names are supported,
+/// but its normalized hardlink identity and NT/GUID namespaces are not.
+fn get_final_path_name_by_handle_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const FILE_NAME_OPENED: u32 = 8;
+    const VOLUME_NAME_NONE: u32 = 4;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let flags = a[3] as u32;
+    let volume = flags & !FILE_NAME_OPENED;
+    match volume {
+        0 | VOLUME_NAME_NONE => {}
+        1 | 2 => return fail(state, ERROR_NOT_SUPPORTED, 0), // GUID / NT device
+        _ => return fail(state, ERROR_INVALID_PARAMETER, 0),
+    }
+    if !refresh_file(state, slot) {
+        return fail(state, ERROR_ACCESS_DENIED, 0);
+    }
+    let file = &state.files[slot];
+    let opened = &file.path[..file.path_len];
+    let mut canonical = [0u8; PATH_MAX];
+    let path = if flags & FILE_NAME_OPENED != 0 {
+        opened
+    } else {
+        if file.drive != DRIVE_C {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        let (mut end, mut total) = (0usize, 0usize);
+        for component in opened.split(|&b| b == b'/') {
+            end += component.len();
+            let Some(entry) = storage::path_entry_info(&opened[..end]) else {
+                return fail(state, ERROR_ACCESS_DENIED, 0);
+            };
+            if entry.name_len == 0 || total + entry.name_len + usize::from(total != 0) >= PATH_MAX {
+                return fail(state, ERROR_FILENAME_EXCED_RANGE, 0);
+            }
+            if total != 0 {
+                canonical[total] = b'/';
+                total += 1;
+            }
+            canonical[total..total + entry.name_len].copy_from_slice(&entry.name[..entry.name_len]);
+            total += entry.name_len;
+            end += 1; // skip the separator before the next component
+        }
+        &canonical[..total]
+    };
+
+    let Ok(text) = core::str::from_utf8(path) else {
+        return fail(state, ERROR_NO_UNICODE_TRANSLATION, 0);
+    };
+    // Capacity and return values are WCHAR counts, NOT bytes. In the
+    // insufficient-buffer case return the required count including the
+    // terminating NUL without touching the caller's output.
+    let prefix = if volume == VOLUME_NAME_NONE {
+        &b"\\"[..]
+    } else if file.drive == DRIVE_C {
+        &b"\\\\?\\C:\\"[..]
+    } else {
+        &b"\\\\?\\D:\\"[..]
+    };
+    let mut wide = [0u8; (PATH_INPUT_MAX + 1) * 2];
+    let mut units = prefix.len();
+    for (i, &ch) in prefix.iter().enumerate() {
+        wide[2 * i] = ch;
+    }
+    for unit in text.encode_utf16() {
+        let unit = if unit == b'/' as u16 { b'\\' as u16 } else { unit };
+        wide[2 * units..2 * units + 2].copy_from_slice(&unit.to_le_bytes());
+        units += 1;
+    }
+    if (a[2] as u32 as usize) <= units {
+        return (units + 1) as u64;
+    }
+    if !copy_to_user(process, a[1], &wide[..2 * (units + 1)]) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    units as u64
+}
+
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if a[4] != 0 {
         return fail(state, ERROR_NOT_SUPPORTED, 0);
@@ -19779,6 +19863,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         470 => nt_query_information_process(process, &a),
         471 => get_module_file_name_w(process, state, &a),
         472 => query_full_process_image_name_w(process, state, &a),
+        477 => get_final_path_name_by_handle_w(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

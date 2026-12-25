@@ -1243,11 +1243,17 @@ pub fn flowdata_mounted() -> bool {
 /// Used by the Win32 layer to return a real Windows error instead of
 /// guessing from a failed read.
 pub fn path_info(path: &[u8]) -> Option<(bool, u32)> {
+    let info = path_entry_info(path)?;
+    Some((info.directory, info.size))
+}
+
+/// The visible FAT name for a path looked up by either spelling.  This
+/// uses the same protected-root checks as every ordinary file read.
+pub fn path_entry_info(path: &[u8]) -> Option<FileInfo> {
     if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
         return None;
     }
-    let entry = unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?;
-    Some((entry.info.directory, entry.info.size))
+    Some(unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?.info)
 }
 
 /// List the root (empty path) or one subdirectory, straight off the

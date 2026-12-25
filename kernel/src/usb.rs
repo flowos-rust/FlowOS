@@ -1554,11 +1554,11 @@ impl fat::Reader for UsbReader<'_> {
     }
 }
 
-/// Only a runtime Terminal call with IF on may enter this path. PIT
+/// Only a runtime Terminal/Files call with IF on may enter this path. PIT
 /// ticks remain live (also while the scheduler switches tasks), so
 /// the operation deadline is real. The other disk abstraction is not
 /// involved; neither its IRQ-off lock nor write paths are entered.
-fn with_storage<T>(f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) -> Result<T, fat::Error>) -> Result<T, fat::Error> {
+fn with_storage<T>(copy: bool, f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) -> Result<T, fat::Error>) -> Result<T, fat::Error> {
     let flags: u64;
     unsafe { core::arch::asm!("pushfq; pop {}", out(reg) flags, options(preserves_flags)); }
     if flags & (1 << 9) == 0 { return Err("USB read requires interrupts on"); }
@@ -1568,9 +1568,10 @@ fn with_storage<T>(f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) -> Result<T,
     let mut storage = x.storage.take().ok_or("no read-only USB disk available")?;
     let (result, failed) = {
         let mut reader = UsbReader {
-            x, storage: &mut storage, deadline: TICKS.load(Ordering::SeqCst) + 400, failed: false,
+            x, storage: &mut storage, deadline: TICKS.load(Ordering::SeqCst) + if copy { 1200 } else { 400 }, failed: false,
         };
-        let result = f(&mut fat::Bounded::new(&mut reader));
+        let result = if copy { f(&mut fat::Bounded::for_copy(&mut reader)) }
+            else { f(&mut fat::Bounded::new(&mut reader)) };
         (result, reader.failed)
     };
     if failed {
@@ -1584,7 +1585,7 @@ fn with_storage<T>(f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) -> Result<T,
 pub fn list_storage() -> Result<fat::Listing, fat::Error> { list_storage_path(b"") }
 
 pub fn list_storage_path(path:&[u8]) -> Result<fat::Listing, fat::Error> {
-    with_storage(|r| {
+    with_storage(false, |r| {
         let volume = fat::Volume::open(r)?;
         let listing = volume.list_path(r,path)?;
         serial::write(if path.is_empty() {b"USB FAT root listing passed (read only), entries="} else {b"USB FAT folder listing passed (read only), entries="});
@@ -1595,12 +1596,26 @@ pub fn list_storage_path(path:&[u8]) -> Result<fat::Listing, fat::Error> {
 }
 
 pub fn preview_storage(name: &[u8]) -> Result<fat::Preview, fat::Error> {
-    with_storage(|r| {
+    with_storage(false, |r| {
         let volume = fat::Volume::open(r)?;
         let data = volume.preview(r, name)?;
         serial::write(b"USB FAT file preview read passed, bytes=");
         serial::num(data.count as u64);
         serial::write(b"\n");
         Ok(data)
+    })
+}
+
+/// Explicit Files Copy >; unlike preview, allows one validated binary
+/// file up to 64 KiB. A failed read never reaches the destination writer.
+pub fn copy_storage(name:&[u8], expected:usize, out:&mut [u8])->Result<usize,fat::Error>{
+    if expected>fat::MAX_COPY || expected>out.len(){return Err("USB copy exceeds 64 KiB bound");}
+    with_storage(true, |r|{
+        let volume=fat::Volume::open(r)?;
+        let count=volume.copy_file(r,name,expected,out)?;
+        serial::write(b"USB FAT whole file read passed, bytes=");
+        serial::num(count as u64);
+        serial::write(b"\n");
+        Ok(count)
     })
 }

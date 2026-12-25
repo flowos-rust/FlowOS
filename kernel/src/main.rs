@@ -115,6 +115,7 @@ mod gfx;
 mod arabic_font;
 mod account;
 mod archive;
+mod screen_record;
 mod audio;
 mod browser;
 mod desktop;
@@ -5177,10 +5178,13 @@ fn kernel_main(info: BootInfo) -> ! {
     let (mut full_n, mut full_cycles, mut cursor_n, mut cursor_cycles) =
         (0u64, 0u64, 0u64, 0u64);
     let (mut gui_n, mut gui_cycles) = (0u64, 0u64);
+    let mut record_repaint = false;
     loop {
         let tick = TICKS.load(Ordering::SeqCst) / 50; // live values 2x/s
         audio::preview_poll();
         let mut input = desktop.update();
+        let recorder_due = desktop.screen_record_due() | core::mem::take(&mut record_repaint);
+        input |= recorder_due;
         if desktop.take_wallpaper_dirty() {
             desktop::draw_wallpaper(&canvas, desktop.wallpaper());
             canvas.save_base(1);
@@ -5197,11 +5201,11 @@ fn kernel_main(info: BootInfo) -> ! {
             // The pointer wins over the half-second live-values
             // repaint too; those values catch up on the next slice
             // instead of making every mouse packet a full frame.
-            let fast = cursor_only && canvas.restore_cursor_patch();
+            let fast = cursor_only && !recorder_due && canvas.restore_cursor_patch();
             let mut program = false;
             if fast {
                 desktop.redraw_cursor(&canvas);
-            } else if !(gui_only && !periodic && canvas.restore_backdrop(777)) {
+            } else if !(gui_only && !periodic && !recorder_due && canvas.restore_backdrop(777)) {
                 canvas.restore_base(1);
                 desktop.draw(&canvas, &facts);
             } else {
@@ -5217,6 +5221,10 @@ fn kernel_main(info: BootInfo) -> ! {
             else { full_n += 1; full_cycles += spent; }
             // A screenshot is the frame just presented, never the
             // toast that reports it; that toast repaints at once.
+            if desktop.take_screen_record_frame(&canvas) {
+                shown_tick = u64::MAX;
+                record_repaint = true; // remove REC indicator even over a static Win32 frame
+            }
             if desktop.take_screenshot(&canvas) {
                 shown_tick = u64::MAX;
             }

@@ -31,6 +31,8 @@
 const DRIVE_C: u8 = 0;
 const DRIVE_D: u8 = 1;
 const PATH_MAX: usize = 192;
+// Add room for the seven-unit verbatim absolute DOS drive prefix.
+const PATH_INPUT_MAX: usize = PATH_MAX + 7;
 
 #[derive(Clone, Copy)]
 struct ChangeWatch {
@@ -90,7 +92,17 @@ fn normalize_drive(
     out: &mut [u8; PATH_MAX],
     allow_root: bool,
 ) -> Result<(u8, usize), u32> {
+    // The final-path API returns the Win32 verbatim DOS drive prefix.
+    // Accept only our existing absolute C:/D: namespace after that
+    // prefix; UNC, device and drive-relative extended paths remain
+    // unsupported. The usual component and storage guards still apply.
     let mut path = input;
+    if let Some(rest) = path.strip_prefix(b"\\\\?\\") {
+        if rest.len() < 3 || rest[1] != b':' || rest[2] != b'\\' {
+            return Err(ERROR_INVALID_NAME);
+        }
+        path = rest;
+    }
     let mut drive = DRIVE_C;
     let mut absolute = false;
     if path.len() >= 2 && path[1] == b':' {
@@ -158,19 +170,20 @@ fn normalize_drive(
 
 /// A W path as UTF-8: real UTF-16, Arabic included, proved whole
 /// before anything is touched.  An unpaired surrogate is 1113.
-fn wide_path_utf8(process: usize, at: u64, out: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+fn wide_path_utf8(process: usize, at: u64, out: &mut [u8]) -> Result<usize, u32> {
     let (_, hi, _) = *regions(process)
         .iter()
         .find(|(lo, hi, _)| at >= *lo && at < *hi)
         .ok_or(ERROR_NOACCESS)?;
     let available = ((hi - at) / 2) as usize;
-    let scan = available.min(PATH_MAX);
-    let mut bytes = [0u8; PATH_MAX * 2];
+    let limit = out.len().min(PATH_INPUT_MAX);
+    let scan = available.min(limit);
+    let mut bytes = [0u8; PATH_INPUT_MAX * 2];
     if scan == 0 || !copy_from_user(process, at, &mut bytes[..scan * 2]) {
         return Err(ERROR_NOACCESS);
     }
     let Some(count) = (0..scan).find(|&i| unit_at(&bytes, i) == 0) else {
-        return Err(if scan == PATH_MAX {
+        return Err(if scan == limit {
             ERROR_INVALID_NAME
         } else {
             ERROR_NOACCESS
@@ -185,7 +198,7 @@ fn wide_path_utf8(process: usize, at: u64, out: &mut [u8; PATH_MAX]) -> Result<u
             decode_utf16(&bytes, count, &mut i).ok_or(ERROR_NO_UNICODE_TRANSLATION)?;
         let mut tmp = [0u8; 4];
         let encoded = encode_utf8_scalar(scalar, &mut tmp);
-        if n + encoded >= out.len() {
+        if n + encoded >= limit {
             return Err(ERROR_INVALID_NAME);
         }
         out[n..n + encoded].copy_from_slice(&tmp[..encoded]);
@@ -225,7 +238,7 @@ fn drive_path_argument(
     allow_root: bool,
     out: &mut [u8; PATH_MAX],
 ) -> Result<(u8, usize), u32> {
-    let mut raw = [0u8; PATH_MAX];
+    let mut raw = [0u8; PATH_INPUT_MAX];
     let n = if wide {
         wide_path_utf8(process, at, &mut raw)?
     } else {

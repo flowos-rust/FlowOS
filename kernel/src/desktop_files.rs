@@ -1,6 +1,7 @@
 //! Files: tabs, two panes, instant search and a Space preview.
 //!
-//! USB is a separate, bounded read-only FAT browser with small text previews.
+//! USB is a separate, bounded read-only FAT browser with small text previews
+//! and an explicit single-file copy to C: (64 KiB, binary safe).
 //! Each other pane sits on C: (FLOWDATA, writable) or D: (NTFS,
 //! read-only, C:/D: chips in the pane header when an NTFS
 //! volume mounted; the D: title shows D:/... and the volume
@@ -145,7 +146,8 @@ const FX_USB_PARTIAL: &str = "USB listing limited to 32 entries; more may exist.
 const FX_USB_ERROR: &str = "USB folder could not be read; go Back or retry USB.";
 const FX_USB_DIR: &str = "Press Enter or double-click to browse this USB folder.";
 const FX_USB_PREVIEW: &str = "USB preview supports text files up to 2048 bytes.";
-const FX_USB_COPY: &str = "USB Copy > supports one text file up to 2048 bytes, into C: only.";
+const FX_USB_COPY: &str = "USB Copy > supports one file up to 64 KiB, into C: only.";
+const FX_USB_COPY_READ_ERROR: &str = "USB file read failed; nothing copied. Refresh USB or retry.";
 const FX_USB_COPIED: &str = "USB file copied to C: and verified; USB unchanged.";
 const FX_USB_COLLISION: &str = "USB copy destination exists or is protected; nothing replaced.";
 fn drive_name(drive: u8) -> &'static str {
@@ -169,7 +171,8 @@ fn fx_status_ar(en: &str) -> Option<&'static str> {
         FX_USB_ERROR => "تعذرت قراءة مجلد USB؛ ارجع للخلف أو أعد المحاولة.",
         FX_USB_DIR => "اضغط Enter أو انقر مرتين لتصفح مجلد USB.",
         FX_USB_PREVIEW => "معاينة نصوص USB حتى 2048 بايت.",
-        FX_USB_COPY => "انسخ ملفاً نصياً واحداً حتى 2048 بايت من USB إلى C: فقط.",
+        FX_USB_COPY => "انسخ ملفاً واحداً حتى 64 كيلوبايت من USB إلى C: فقط.",
+        FX_USB_COPY_READ_ERROR => "تعذرت قراءة ملف USB؛ لم يُنسخ شيء. حدّث USB أو أعد المحاولة.",
         FX_USB_COPIED => "تم النسخ إلى C: والتحقق منه، دون تغيير USB.",
         FX_USB_COLLISION => "وجهة النسخ موجودة أو محمية؛ لم يُستبدل شيء.",
         FX_RO => "القرص D: للقراءة فقط (NTFS): ما بينكتب ولا بيتنقل ولا بينحذف منه شي.",
@@ -1715,7 +1718,7 @@ impl Desktop {
         let (a, b) = (self.fx_meta(pane), self.fx_meta(other));
         if a.drive == USB_DRIVE && b.drive == 0 && !moving && count == 1 {
             let entry=self.fx_entries[pane][rows[0]];
-            self.fx_copy_small_usb(a,b,entry);
+            self.fx_copy_usb(a,b,entry);
             return;
         }
         if a.drive == USB_DRIVE || b.drive == USB_DRIVE {
@@ -1770,17 +1773,16 @@ impl Desktop {
         );
     }
 
-    /// Explicit Copy > only, one small text file. Re-resolve the
+    /// Explicit Copy > only, one file up to 64 KiB. Re-resolve the
     /// source path on USB with IRQs enabled, fully read before the
     /// guarded FLOWDATA writer is entered. Never pass the USB path
     /// to the C: writer. Its NewFile door rejects aliases and any
     /// existing filename under the same lock as the write.
-    fn fx_copy_small_usb(&mut self, source:PaneMeta, dest:PaneMeta, entry:FxEntry) {
+    fn fx_copy_usb(&mut self, source:PaneMeta, dest:PaneMeta, entry:FxEntry) {
         if source.drive!=USB_DRIVE || dest.drive!=0 || entry.directory || entry.truncated
-            || entry.size>2048 || Self::fx_protected(&entry)
-            || !matches!(fx_kind(&entry.name[..entry.name_len],false),FxKind::Text) {
+            || entry.size>usb::fat::MAX_COPY as u64 || Self::fx_protected(&entry) {
             self.files_status=FX_USB_COPY;
-            serial::write(b"files: USB copy limited to one small text file\n");
+            serial::write(b"files: USB copy limited to one unprotected file up to 64 KiB\n");
             return;
         }
         let name=&entry.name[..entry.name_len];
@@ -1794,26 +1796,31 @@ impl Desktop {
             serial::write(b"files: USB copy destination refused\n");
             return;
         }
-        let data=match usb::preview_storage(&src[..ns]) {
-            Ok(data) if data.count as u64==entry.size=>data,
-            _=>{self.files_status=FX_USB_ERROR;return;}
+        // Only the desktop task owns these buffers. Fully validate the
+        // source with interrupts enabled before entering the disk lock.
+        static mut DATA:[u8;usb::fat::MAX_COPY]=[0;usb::fat::MAX_COPY];
+        static mut CHECK:[u8;usb::fat::MAX_COPY]=[0;usb::fat::MAX_COPY];
+        let data=unsafe{&mut *ptr::addr_of_mut!(DATA)};
+        let count=match usb::copy_storage(&src[..ns],entry.size as usize,data) {
+            Ok(n) if n as u64==entry.size=>n,
+            _=>{self.files_status=FX_USB_COPY_READ_ERROR;serial::write(b"files: USB copy read refused\n");return;}
         };
         let result=disk(||->Result<(),&'static str>{
             storage::archive_destination(&dest.path[..dest.path_len])?;
             storage::archive_target_free(&dst[..nd])?;
-            storage::write_new_file(&dst[..nd],&data.bytes[..data.count])?;
-            let mut check=[0u8;2048];
+            storage::write_new_file(&dst[..nd],&data[..count])?;
+            let check=unsafe{&mut *ptr::addr_of_mut!(CHECK)};
             // Zero-length files still need an existing entry.
-            if storage::path_info(&dst[..nd])!=Some((false,data.count as u32))
-                || (data.count>0 && (storage::read_file(&dst[..nd],&mut check)!=Some(data.count)
-                    || check[..data.count]!=data.bytes[..data.count])) {
+            if storage::path_info(&dst[..nd])!=Some((false,count as u32))
+                || (count>0 && (storage::read_file(&dst[..nd],&mut check[..count])!=Some(count)
+                    || check[..count]!=data[..count])) {
                 return Err("USB copy written but read-back was not verified.");
             }
             Ok(())
         });
         self.refresh_files();
         self.files_status=match result{
-            Ok(())=>{serial::write(b"files: USB copied to C and verified, bytes=");serial::num(data.count as u64);serial::write(b"\n");FX_USB_COPIED}
+            Ok(())=>{serial::write(b"files: USB copied to C and verified, bytes=");serial::num(count as u64);serial::write(b"\n");FX_USB_COPIED}
             Err(why)=>why,
         };
     }

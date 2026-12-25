@@ -9,6 +9,8 @@
 //!     frame is an independent baseline JPEG, decoded by the same
 //!     checked decoder Photos and the browser already use -- with an
 //!     optional PCM16 audio stream.
+//!   * AVI with a bottom-up, uncompressed 24-bit BI_RGB DIB stream
+//!     (including the native desktop recorder's actual saved files).
 //!   * MP4 (ISO-BMFF) whose video sample entry is `jpeg`/`mjpa`/`mjpb`,
 //!     again Motion JPEG samples, with optional PCM16 audio
 //!     (`sowt`/`twos`).  The sample tables (`stts`/`stsc`/`stsz`/
@@ -241,7 +243,7 @@ fn check_picture(info: &mut Info) -> bool {
         info.refusal = "the video stream declares no frame rate";
         return false;
     }
-    if info.fps_num > MAX_FPS * info.fps_den {
+    if info.fps_num as u64 > MAX_FPS as u64 * info.fps_den as u64 {
         info.refusal = "faster than 30 frames a second; Flow plays video up to 30 fps yet";
         return false;
     }
@@ -275,6 +277,7 @@ struct AviStream {
     width: u32,
     height: u32,
     compression: [u8; 4],
+    dib24: bool,
     format_tag: u16,
     channels: u16,
     sample_rate: u32,
@@ -289,6 +292,7 @@ const NO_STREAM: AviStream = AviStream {
     width: 0,
     height: 0,
     compression: *b"????",
+    dib24: false,
     format_tag: 0,
     channels: 0,
     sample_rate: 0,
@@ -374,6 +378,14 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
                         s.width = u32le(b, body + 4).unwrap_or(0);
                         s.height = (u32le(b, body + 8).unwrap_or(0) as i32).unsigned_abs();
                         s.compression = fourcc(b, body + 16).unwrap_or(*b"????");
+                        let header_size = u32le(b, body).unwrap_or(0) as usize;
+                        s.dib24 = header_size >= 40 && header_size <= len
+                            && (u32le(b, body + 4).unwrap_or(0) as i32) > 0
+                            && (u32le(b, body + 8).unwrap_or(0) as i32) > 0
+                            && u16le(b, body + 12) == Some(1)
+                            && u16le(b, body + 14) == Some(24)
+                            && s.compression == [0; 4]
+                            && (eq_ci(&s.handler, b"DIB ") || s.handler == [0; 4]);
                     } else if &s.kind == b"auds" && len >= 16 {
                         s.format_tag = u16le(b, body).unwrap_or(0);
                         s.channels = u16le(b, body + 2).unwrap_or(0);
@@ -458,7 +470,11 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
         audio_at: Option<usize>,
         info: &mut Info,
         index: &mut Index,
+        depth: usize,
     ) -> Result<(), &'static str> {
+        if depth > 8 {
+            return Err("AVI frame-list nesting exceeds eight levels");
+        }
         while at + 8 <= end {
             let id = fourcc(b, at).ok_or("damaged AVI frame chunk")?;
             let len = u32le(b, at + 4).ok_or("damaged AVI frame chunk")? as usize;
@@ -467,7 +483,7 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
                 return Err("an AVI frame claims bytes past the file");
             }
             if &id == b"LIST" && len >= 4 && fourcc(b, body) == Some(*b"rec ") {
-                index_movi(b, body + 4, body + len, video_at, audio_at, info, index)?;
+                index_movi(b, body + 4, body + len, video_at, audio_at, info, index, depth + 1)?;
             } else if id[0].is_ascii_digit() && id[1].is_ascii_digit() {
                 let stream = ((id[0] - b'0') * 10 + (id[1] - b'0')) as usize;
                 if stream == video_at && (&id[2..] == b"dc" || &id[2..] == b"db") && len > 0 {
@@ -495,7 +511,7 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
         }
         Ok(())
     }
-    if let Err(why) = index_movi(b, movi_start, movi_end, video_at, audio_at, &mut info, index) {
+    if let Err(why) = index_movi(b, movi_start, movi_end, video_at, audio_at, &mut info, index, 0) {
         info.refusal = why;
         return info;
     }
@@ -508,8 +524,25 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
             info.audio_kind = 2;
         }
     }
+    if vs.dib24 {
+        info.codec = *b"DIB ";
+        if u32le(b, 4).is_none_or(|n| n as usize + 8 != b.len()) {
+            info.refusal = "DIB AVI RIFF size does not match the file";
+            return info;
+        }
+        if check_picture(&mut info) {
+            let size = dib24_size(info.width, info.height);
+            if size.is_some() && index.frames[..info.frame_count].iter().all(|f| Some(f.len as usize) == size) {
+                info.playable = true;
+            } else {
+                info.refusal = "an AVI DIB frame does not match its 24-bit picture size";
+            }
+        }
+        finish_duration(&mut info);
+        return info;
+    }
     if !eq_ci(&info.codec, b"MJPG") && !eq_ci(&info.codec, b"JPEG") {
-        info.refusal = "AVI video codec is not Motion JPEG; Flow plays MJPG AVI yet";
+        info.refusal = "AVI codec not supported; Flow plays MJPG or bottom-up 24-bit DIB AVI";
         finish_duration(&mut info);
         return info;
     }
@@ -528,6 +561,36 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
     finish_duration(&mut info);
     info.playable = true;
     info
+}
+
+fn dib24_size(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
+        return None;
+    }
+    Some(((width as usize * 3 + 3) & !3) * height as usize)
+}
+
+/// Convert one validated 24-bit BI_RGB bottom-up padded DIB to the
+/// player's top-down packed RGB buffer; never reads or writes outside.
+pub fn decode_dib24(body: &[u8], pixels: &mut [u8], width: u32, height: u32)
+    -> Result<(usize, usize, usize, usize), &'static str>
+{
+    if dib24_size(width, height) != Some(body.len()) {
+        return Err("DIB frame geometry or size refused");
+    }
+    let (w, h) = (width as usize, height as usize);
+    if pixels.len() < w * h * 3 {
+        return Err("DIB output buffer too small");
+    }
+    let row = (w * 3 + 3) & !3;
+    for y in 0..h {
+        let source = &body[(h - 1 - y) * row..(h - 1 - y) * row + w * 3];
+        let target = &mut pixels[y * w * 3..(y + 1) * w * 3];
+        for (bgr, rgb) in source.chunks_exact(3).zip(target.chunks_exact_mut(3)) {
+            rgb.copy_from_slice(&[bgr[2], bgr[1], bgr[0]]);
+        }
+    }
+    Ok((w, h, w, h))
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {

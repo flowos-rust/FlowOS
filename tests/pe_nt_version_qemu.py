@@ -145,8 +145,8 @@ def fixture(folder):
          b'GetProcAddress', b'SetLastError', b'GetLastError'), ntdll=(b'RtlGetVersion',))
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
+def run_fixture(make_fixture, exe, receipt, description):
+    cli = argparse.ArgumentParser(description=description)
     cli.add_argument('--kernel', type=Path, default=DEFAULT_KERNEL)
     cli.add_argument('--firmware', type=Path)
     for name in ('code', 'vars', 'out'):
@@ -156,9 +156,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     out = args.out.resolve()
     log = out / 'flow.serial'
-    with TemporaryDirectory(prefix='flow-nt-version-') as tmp:
+    with TemporaryDirectory(prefix='flow-nt-test-') as tmp:
         tmp = Path(tmp)
-        disk = build_disk(tmp, kernel, fixture(tmp))
+        disk = build_disk(tmp, kernel, make_fixture(tmp))
         vars_copy = tmp / 'vars.fd'
         shutil.copyfile(fw_vars, vars_copy)
         command = ['qemu-system-x86_64']
@@ -181,18 +181,20 @@ def main():
                 wait_text(log, 'desktop: System + Files open', 45)
                 time.sleep(2)
                 qmp.key('meta_l', 'r')
-                qmp.text('ntvertst.exe')
-                wait_text(log, 'ntvertst.exe exited, code ', 25)
+                qmp.text(exe)
+                wait_text(log, f'{exe} exited, code ', 25)
                 time.sleep(5)
                 qmp.shot(out / 'result.ppm')
-                wait_text(log, 'ntvertst.exe exited, code 37 ', 2)
-                wait_text(log, 'NT DLL version: static and dynamic bindings, both layouts and failure checks passed', 2)
+                wait_text(log, f'{exe} exited, code 37 ', 2)
+                wait_text(log, receipt, 2)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
                 proc.wait(timeout=5)
-    print('QEMU passed NT DLL version ABI tests.')
+    print(receipt)
 
 
 if __name__ == '__main__':
-    main()
+    run_fixture(fixture, 'ntvertst.exe',
+                'NT DLL version: static and dynamic bindings, both layouts and failure checks passed',
+                __doc__)

@@ -18140,6 +18140,52 @@ fn rtl_get_version(process: usize, output: u64) -> u64 {
     }
 }
 
+/// The current-process pseudohandle only. Flow does not implement cross-process
+/// handles, a Windows parent process, or WOW64. No kernel addresses are exported.
+fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
+    const STATUS_INVALID_INFO_CLASS: u64 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    let class = a[1] as u32;
+    let mut info = [0u8; 48];
+    let size: u32 = match class {
+        0 => { // x64 PROCESS_BASIC_INFORMATION
+            info[..4].copy_from_slice(&259u32.to_le_bytes()); // STILL_ACTIVE
+            info[8..16].copy_from_slice(&pe::PEB_ADDR.to_le_bytes());
+            info[16..24].copy_from_slice(&1u64.to_le_bytes()); // one CPU, as in PEB
+            info[24..28].copy_from_slice(&8u32.to_le_bytes()); // normal Win32 base priority profile
+            info[32..40].copy_from_slice(&(pe_pid(active_slot()) as u64).to_le_bytes());
+            // InheritedFromUniqueProcessId = 0: the Flow desktop started the guest.
+            48
+        }
+        26 => 8, // ProcessWow64Information: native x64, no 32-bit PEB
+        _ => return STATUS_INVALID_INFO_CLASS,
+    };
+    if a[0] != u64::MAX {
+        return STATUS_INVALID_HANDLE;
+    }
+    let output = a[2];
+    let output_size = a[3] as u32;
+    let returned = a[4];
+    if returned != 0 && !user_write_range(process, returned, 4) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if output_size != size {
+        if returned != 0 {
+            copy_to_user(process, returned, &size.to_le_bytes());
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if !copy_to_user(process, output, &info[..size as usize]) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if returned != 0 {
+        copy_to_user(process, returned, &size.to_le_bytes());
+    }
+    0 // STATUS_SUCCESS; Win32 last error untouched
+}
+
 fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if !known_module(state, a[0]) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
@@ -19650,6 +19696,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             }
         }
         469 => rtl_get_version(process, a[0]),
+        470 => nt_query_information_process(process, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

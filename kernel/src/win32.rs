@@ -19606,6 +19606,15 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 _ => fail(state, ERROR_INVALID_PARAMETER, 0),
             }
         }
+        468 => { // GetFileType(handle)
+            if a[0] == STD_HANDLE {
+                2 // FILE_TYPE_CHAR: Flow's stdout/stderr console
+            } else if find_file(state, a[0]).is_some() {
+                1 // FILE_TYPE_DISK: a live file slot owned by this process
+            } else {
+                fail(state, ERROR_INVALID_HANDLE, 0) // FILE_TYPE_UNKNOWN
+            }
+        }
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

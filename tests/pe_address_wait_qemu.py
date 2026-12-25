@@ -81,7 +81,7 @@ def build_fixture(directory):
     return fixture
 
 
-def build_disk(directory, kernel, fixture):
+def build_disk(directory, kernel, *fixtures):
     disk = directory / "test-disk.img"
     with disk.open("xb") as stream:
         stream.truncate((DATA_START + DATA_LENGTH + 2048) * SECTOR)
@@ -95,7 +95,8 @@ def build_disk(directory, kernel, fixture):
     run("mmd", "-i", esp, "::/EFI", "::/EFI/BOOT")
     run("mcopy", "-i", esp, kernel, "::/EFI/BOOT/BOOTX64.EFI")
     run("mformat", "-F", "-T", str(DATA_LENGTH), "-i", data, "-v", "FLOWDATA", "::")
-    run("mcopy", "-i", data, fixture, "::/WAITTEST.EXE")
+    for fixture in fixtures:
+        run("mcopy", "-i", data, fixture, f"::/{fixture.name}")
     return disk
 
 

@@ -513,6 +513,11 @@ pub struct ScriptSummary {
     pub with_type: usize,
     pub body_bytes: usize,
     pub unclosed: usize,
+    pub classic: usize,
+    pub module: usize,
+    pub import_map: usize,
+    pub speculation_rules: usize,
+    pub data_or_unknown: usize,
 }
 
 struct Text<'a> {
@@ -873,6 +878,7 @@ fn raw_close(body: &[u8], mut at: usize, name: &[u8]) -> Option<(usize, usize)> 
 struct ScriptElement<'a> {
     src: Option<&'a [u8]>,
     kind: Option<&'a [u8]>,
+    language: Option<&'a [u8]>,
     body: &'a [u8],
     next: Option<usize>,
 }
@@ -882,9 +888,52 @@ fn script_element<'a>(html: &'a [u8], start: usize, tag: &'a [u8]) -> ScriptElem
     ScriptElement {
         src: attribute(tag, b"script".len(), b"src"),
         kind: attribute(tag, b"script".len(), b"type"),
+        language: attribute(tag, b"script".len(), b"language"),
         body: &html[start..close.map_or(html.len(), |(end, _)| end)],
         next: close.map(|(_, next)| next),
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScriptKind { Classic, Module, ImportMap, SpeculationRules, DataOrUnknown }
+
+fn javascript_essence(value: &[u8]) -> bool {
+    // The MIME Sniffing Standard's whole-string matches. Parameters must
+    // not turn a data block into JavaScript.
+    const TYPES: &[&[u8]] = &[
+        b"application/ecmascript", b"application/javascript", b"application/x-ecmascript",
+        b"application/x-javascript", b"text/ecmascript", b"text/javascript",
+        b"text/javascript1.0", b"text/javascript1.1", b"text/javascript1.2",
+        b"text/javascript1.3", b"text/javascript1.4", b"text/javascript1.5",
+        b"text/jscript", b"text/livescript", b"text/x-ecmascript", b"text/x-javascript",
+    ];
+    TYPES.iter().any(|kind| value.eq_ignore_ascii_case(kind))
+}
+
+// Classify literal attributes conservatively. The static parser does not
+// have a lossless HTML attribute decoder; escaped/unknown values remain
+// unknown instead of being guessed from the display text decoder.
+fn script_kind(kind: Option<&[u8]>, language: Option<&[u8]>) -> ScriptKind {
+    use ScriptKind::*;
+    let Some(kind) = kind else {
+        let lang = language.unwrap_or(b"");
+        if lang.is_empty() { return Classic; }
+        let mut mime = [0; 32];
+        if lang.len() > mime.len() - 5 { return DataOrUnknown; }
+        mime[..5].copy_from_slice(b"text/");
+        mime[5..5 + lang.len()].copy_from_slice(lang);
+        return if javascript_essence(&mime[..5 + lang.len()]) { Classic } else { DataOrUnknown };
+    };
+    // ASCII whitespace (TAB, LF, FF, CR, SP) is stripped for MIME types
+    // only. The three reserved keywords are exact apart from case.
+    let whitespace = |b: u8| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
+    let start = kind.iter().position(|&b| !whitespace(b)).unwrap_or(kind.len());
+    let end = kind.iter().rposition(|&b| !whitespace(b)).map_or(start, |i| i + 1);
+    if kind.is_empty() || javascript_essence(&kind[start..end]) { Classic }
+    else if kind.eq_ignore_ascii_case(b"module") { Module }
+    else if kind.eq_ignore_ascii_case(b"importmap") { ImportMap }
+    else if kind.eq_ignore_ascii_case(b"speculationrules") { SpeculationRules }
+    else { DataOrUnknown }
 }
 
 impl ScriptSummary {
@@ -894,6 +943,13 @@ impl ScriptSummary {
         self.with_type += usize::from(script.kind.is_some());
         self.body_bytes += script.body.len();
         self.unclosed += usize::from(script.next.is_none());
+        match script_kind(script.kind, script.language) {
+            ScriptKind::Classic => self.classic += 1,
+            ScriptKind::Module => self.module += 1,
+            ScriptKind::ImportMap => self.import_map += 1,
+            ScriptKind::SpeculationRules => self.speculation_rules += 1,
+            ScriptKind::DataOrUnknown => self.data_or_unknown += 1,
+        }
     }
 }
 
@@ -4069,6 +4125,28 @@ mod inert_script_tests {
     }
 
     #[test]
+    fn script_kind_distinguishes_metadata_from_executable_mime_types() {
+        use ScriptKind::*;
+        for (kind, language, expected) in [
+            (None, None, Classic),
+            (Some(b"".as_slice()), Some(b"vbscript".as_slice()), Classic),
+            (None, Some(b"JavaScript1.5".as_slice()), Classic),
+            (None, Some(b" javascript".as_slice()), DataOrUnknown),
+            (Some(b" \tText/JaVaScRiPt\r".as_slice()), None, Classic),
+            (Some(b"text/javascript; charset=utf-8".as_slice()), None, DataOrUnknown),
+            (Some(b"application/ld+json".as_slice()), None, DataOrUnknown),
+            (Some(b"text&#47;javascript".as_slice()), None, DataOrUnknown),
+            (Some(b" ".as_slice()), None, DataOrUnknown),
+            (Some(b"MoDuLe".as_slice()), None, Module),
+            (Some(b" module ".as_slice()), None, DataOrUnknown),
+            (Some(b"IMPORTMAP".as_slice()), None, ImportMap),
+            (Some(b"speculationrules".as_slice()), None, SpeculationRules),
+        ] {
+            assert_eq!(script_kind(kind, language), expected, "{kind:?} {language:?}");
+        }
+    }
+
+    #[test]
     fn script_summary_is_not_a_fetch_list() {
         let html = br#"<script src="/asset.js">fallback</script>
             <template><script src="/template.js"></script></template>
@@ -4083,6 +4161,7 @@ mod inert_script_tests {
         assert_eq!(doc.link_count, 0);
         assert_eq!(doc.scripts, ScriptSummary {
             count: 3, with_src: 1, with_type: 1, body_bytes: 20, unclosed: 1,
+            classic: 2, data_or_unknown: 1, ..ScriptSummary::default()
         });
     }
 

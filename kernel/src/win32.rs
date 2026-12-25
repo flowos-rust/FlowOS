@@ -19669,6 +19669,15 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             0
         }
         466 | 467 => filetime_convert(process, state, operation, a[0], a[1]),
+        473 | 474 => { // GetSystemTime / GetLocalTime (void)
+            // Flow's compatibility clock has no timezone or daylight rules.
+            // Both views use the existing firmware-RTC baseline as UTC.
+            let Some(time) = decode_filetime(system_time_as_filetime()) else {
+                return fail(state, ERROR_INVALID_PARAMETER, 0);
+            };
+            if !copy_to_user(process, a[0], &time) { return fail(state, ERROR_NOACCESS, 0); }
+            0
+        }
         65 => {
             // GetEnvironmentVariableA: there is no environment.
             // A missing name is 203 whatever the buffer, as Windows

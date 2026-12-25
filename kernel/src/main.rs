@@ -4522,16 +4522,15 @@ mod procs {
         result
     }
 
+    fn user_write_range(process: usize, ptr: u64, len: usize) -> bool {
+        // A syscall must not write around a read-only or executable page.
+        ptr.checked_add(len as u64).is_some_and(|end| {
+            regions(process).iter().any(|&(lo, hi, w)| w && ptr >= lo && end <= hi)
+        })
+    }
+
     fn copy_to_user(process: usize, ptr: u64, bytes: &[u8]) -> bool {
-        let Some(end) = ptr.checked_add(bytes.len() as u64) else {
-            return false;
-        };
-        // Writable regions only: a syscall must not become a way
-        // around a read-only or executable page.
-        if !regions(process)
-            .iter()
-            .any(|(lo, hi, writable)| *writable && ptr >= *lo && end <= *hi)
-        {
+        if !user_write_range(process, ptr, bytes.len()) {
             return false;
         }
         with_user_access(|| unsafe {

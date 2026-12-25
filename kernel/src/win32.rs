@@ -92,12 +92,14 @@ struct Allocation {
     used: bool,
     at: usize, // pages for VirtualAlloc, 256-byte units for the heap
     units: usize,
+    requested_bytes: usize, // logical allocation size, not arena padding
 }
 
 const NO_ALLOCATION: Allocation = Allocation {
     used: false,
     at: 0,
     units: 0,
+    requested_bytes: 0,
 };
 
 /// One bounded extra thread.  The object lives until the thread has
@@ -19302,7 +19304,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             let Some(at) = alloc_units(&mut state.virtual_bitmap, state.arena_pages, pages) else {
                 return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
             };
-            state.virtual_allocations[record] = Allocation { used: true, at, units: pages };
+            state.virtual_allocations[record] = Allocation { used: true, at, units: pages, requested_bytes: a[1] as usize };
             let address = pe::VIRTUAL_ARENA + at as u64 * PAGE;
             zero_user(process, address, pages * PAGE as usize);
             state.last_error = 0;
@@ -19340,7 +19342,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 free_units(&mut state.heap_bitmap, at, units);
                 return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
             };
-            state.heap_allocations[record] = Allocation { used: true, at, units };
+            state.heap_allocations[record] = Allocation { used: true, at, units, requested_bytes: a[2] as usize };
             let address = pe::HEAP_ARENA + (at * 256) as u64;
             zero_user(process, address, units * 256);
             state.last_error = 0;
@@ -19360,6 +19362,21 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             state.heap_allocations[record] = NO_ALLOCATION;
             state.last_error = 0;
             1
+        }
+        463 => { // HeapSize(hHeap, flags, lpMem)
+            // https://learn.microsoft.com/windows/win32/api/heapapi/nf-heapapi-heapsize
+            // Return the original request, not the 256-byte arena rounding.
+            // Do not dereference lpMem or change LastError, even on failure.
+            // This syscall is serialized; HEAP_NO_SERIALIZE is accepted but
+            // does not weaken kernel synchronization. The active State belongs
+            // to the calling process, never another EXE slot.
+            if (a[0] != HEAP_HANDLE && a[0] != pe::HEAP_ARENA) || a[1] as u32 & !1 != 0 {
+                u64::MAX
+            } else {
+                state.heap_allocations.iter()
+                    .find(|x| x.used && pe::HEAP_ARENA + (x.at * 256) as u64 == a[2])
+                    .map_or(u64::MAX, |x| x.requested_bytes as u64)
+            }
         }
         39 => create_thread(process, state, &a),
         40 => wait_for_single_object(state, &a),

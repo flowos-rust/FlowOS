@@ -17214,8 +17214,8 @@ impl Desktop {
             Style::Small,
             w.x + 356,
             w.y + w.h - 58,
-            "WAV 256 KiB; MP3 up to 8 MiB",
-            "WAV لحد 256KiB؛ MP3 لحد 8MiB",
+            "WAV 256 KiB; bounded MP3 PCM",
+            "WAV لحد 256KiB؛ MP3 بذاكرة محدودة",
             MUTED,
         );
         if let Some((frames, rate, channels, ticks)) = self.music_played {

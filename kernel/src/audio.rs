@@ -40,7 +40,6 @@
 use super::{io, ptr, serial, storage, Frames, PAGE, TICKS};
 use core::arch::asm;
 use core::sync::atomic::{fence, Ordering};
-use core::cell::Cell;
 #[path = "mp3.rs"]
 mod mp3;
 
@@ -55,6 +54,7 @@ const STREAM_BUFFER_FRAMES: u64 = STREAM_SEGMENTS as u64 * STREAM_SEGMENT_FRAMES
 const FILE_PAGES: u64 = 64; // a WAV file of at most 256 KiB
 const STREAM_TAG: u32 = 1;
 const MP3_PAGES: u64 = mp3::MAX_BYTES as u64 / PAGE;
+const MP3_PCM_RESERVE_PAGES: u64 = 16 * 1024 * 1024 / PAGE;
 
 // ---- PCI --------------------------------------------------------------------
 //
@@ -270,6 +270,8 @@ struct State {
     file: u64,
     // Optional larger input cache: failure leaves WAV and small MP3 intact.
     mp3_file: Option<u64>,
+    // Optional finite PCM staging, never reused while DMA is running.
+    mp3_pcm: Option<(u64, usize)>,
     codec: u8,
     codec_vendor: u32,
     afg: u8,
@@ -724,13 +726,28 @@ impl State {
     /// the stream is stopped inside the silence instead of wrapping
     /// round to the start again.
     fn play_dma(&mut self, data: usize, rate: u32, format: u16) -> Result<u64, &'static str> {
+        self.play_dma_at(self.buffer, (BUFFER_PAGES * PAGE) as usize, data, rate, format, false)
+    }
+
+    /// Finite DMA over one checked contiguous PCM region. MP3 uses an
+    /// optional larger cache and one second of silent tail to ensure
+    /// even a slow virtual machine can stop before the loop wraps.
+    fn play_dma_at(
+        &mut self, address: u64, capacity: usize, data: usize, rate: u32,
+        format: u16, mp3: bool,
+    ) -> Result<u64, &'static str> {
         // One output stream: a one-shot sound ends any video stream
         // rather than fighting it for the descriptor.
         self.stop_stream();
         let padded = data.div_ceil(128) * 128;
-        let silence = ((rate as usize) * 4 / 10).div_ceil(128) * 128;
-        if padded + silence > (BUFFER_PAGES * PAGE) as usize {
+        let silence = ((rate as usize) * 4 / if mp3 { 1 } else { 10 }).div_ceil(128) * 128;
+        if data == 0 || padded.checked_add(silence).is_none_or(|total| total > capacity) {
             return Err("sound: longer than the DMA buffer");
+        }
+        // Only the real decoded samples were written. Pad the first BDL
+        // entry and clear the entire terminal silence entry.
+        unsafe {
+            ptr::write_bytes((address as *mut u8).add(data), 0, padded + silence - data);
         }
         if !self.reset_stream() {
             return Err("sound: the stream would not reset");
@@ -742,7 +759,7 @@ impl State {
         {
             let at = self.bdl + (i as u64) * 16;
             unsafe {
-                (at as *mut u64).write_volatile(self.buffer + *offset as u64);
+                (at as *mut u64).write_volatile(address + *offset as u64);
                 ((at + 8) as *mut u32).write_volatile(*len as u32);
                 ((at + 12) as *mut u32).write_volatile(*ioc);
             }
@@ -760,7 +777,7 @@ impl State {
         self.set_sd_ctl(STREAM_TAG << 20 | 1 << 1); // RUN
                                                     // The sound's own length, plus two seconds of grace.
         let expected = (padded as u64) * 100 / ((rate as u64) * 4);
-        let deadline = started + expected + 200;
+        let deadline = started + if mp3 { expected.saturating_mul(4) + 1000 } else { expected + 200 };
         let mut done = false;
         while ticks() < deadline {
             if self.r8(self.stream + 3) & (1 << 2) != 0 {
@@ -965,6 +982,7 @@ pub fn init(device: Option<Device>, frames: &mut Frames) {
         buffer,
         file,
         mp3_file: None,
+        mp3_pcm: None,
         codec: 0,
         codec_vendor: 0,
         afg: 0,
@@ -1078,7 +1096,35 @@ pub fn init(device: Option<Device>, frames: &mut Frames) {
             serial::write(b" output streams=");
             serial::num(oss);
             serial::write(b"\n");
-            state.mp3_file = frames.alloc(MP3_PAGES);
+            // Keep at least 16 MiB of the reported RAM unallocated.
+            // A failed optional reservation cannot prevent WAV/audio init.
+            if frames.usable_pages.saturating_sub(frames.handed_out)
+                >= MP3_PAGES + MP3_PCM_RESERVE_PAGES
+            {
+                state.mp3_file = frames.alloc(MP3_PAGES);
+            }
+            for bytes in [32 * 1024 * 1024usize, 8 * 1024 * 1024] {
+                let pages = bytes as u64 / PAGE;
+                if frames.usable_pages.saturating_sub(frames.handed_out)
+                    < pages + MP3_PCM_RESERVE_PAGES {
+                    continue;
+                }
+                // Frames::alloc uses the first suitable region. Don't
+                // consume a region unreachable by a 32-bit-only HDA.
+                let Some(region) = frames.regions[..frames.count].iter()
+                    .find(|r| r.next.checked_add(pages * PAGE).is_some_and(|end| end <= r.end))
+                else { continue };
+                if gcap & 1 == 0 && region.next + pages * PAGE > (1u64 << 32) {
+                    continue;
+                }
+                state.mp3_pcm = frames.alloc(pages).map(|at| (at, bytes));
+                if state.mp3_pcm.is_some() { break; }
+            }
+            serial::write(b"AUDIO MP3 compressed cache bytes=");
+            serial::num(if state.mp3_file.is_some() { mp3::MAX_BYTES as u64 } else { FILE_PAGES * PAGE });
+            serial::write(b" PCM cache bytes=");
+            serial::num(state.mp3_pcm.map_or(BUFFER_PAGES * PAGE, |(_, len)| len as u64));
+            serial::write(b"\n");
             unsafe { *ptr::addr_of_mut!(STATE) = Some(state) };
             return;
         }
@@ -1290,10 +1336,11 @@ pub fn play_file(path: &[u8]) -> Result<Played, &'static str> {
     })
 }
 
-/// Decode MP3 on the actual kernel HDA playback path, rather than a
-/// Windows application or a conversion shell. Use the existing ring so an
-/// entire compressed file (up to 8 MiB, 15 min) can exceed the PCM DMA buffer.
-/// Like WAV, this v1 plays synchronously in the desktop task, without Stop.
+/// Decode MP3 to a finite PCM buffer before the HDA starts. This is
+/// deliberate: the experimental cyclic ring can repeat audio if a slow
+/// VM misses position wraps. Here the same finite BDL completion used by
+/// WAV stops the sound. Oversized files refuse rather than looping.
+/// Like WAV, v1 plays synchronously in the desktop task, without Stop.
 fn play_mp3(path: &[u8]) -> Result<Played, &'static str> {
     if !super::tasks::FPU_ENABLED.load(Ordering::Relaxed) {
         return Err("MP3: CPU floating-point context not available");
@@ -1332,73 +1379,37 @@ fn play_mp3(path: &[u8]) -> Result<Played, &'static str> {
             }
         }
         let info = mp3::inspect(input)?;
-        let (_, bit) = format_for(info.rate).ok_or("MP3: unsupported sample rate for HDA")?;
+        let (format, bit) = format_for(info.rate).ok_or("MP3: unsupported sample rate for HDA")?;
         if state.pcm != 0 && state.pcm & (1 << bit) == 0 {
             return Err("MP3: this DAC does not advertise the sample rate");
         }
-        // This static workspace belongs only to the audio desktop task.
+        let (pcm_addr, pcm_capacity) = state.mp3_pcm.unwrap_or((state.buffer, (BUFFER_PAGES * PAGE) as usize));
+        let bytes = usize::try_from(info.frames.checked_mul(4).ok_or("MP3: PCM length overflow")?)
+            .map_err(|_| "MP3: PCM length overflow")?;
+        let padded = bytes.div_ceil(128) * 128;
+        let silence = (info.rate as usize * 4).div_ceil(128) * 128;
+        if padded.checked_add(silence).is_none_or(|total| total > pcm_capacity) {
+            return Err("MP3: too long for available decoded PCM cache");
+        }
+        // The previous video stream must stop before we write any DMA
+        // memory (including the small-buffer fallback).
+        state.stop_stream();
+        let pcm = unsafe { core::slice::from_raw_parts_mut(pcm_addr as *mut u8, bytes) };
+        // Static scratch belongs only to this audio desktop task, and
+        // input and PCM memory are disjoint and bounded.
         let decoder = unsafe { &mut *ptr::addr_of_mut!(MP3_PLAYBACK) };
         decoder.reset(info);
-        let failure = Cell::new(None::<&'static str>);
-        let mut fill = |segment: &mut [u8], frame: u64| {
-            if failure.get().is_some() {
-                segment.fill(0);
-            } else if let Err(why) = decoder.fill(input, info, segment, frame) {
-                segment.fill(0);
-                failure.set(Some(why));
-            }
-        };
-        state.start_stream(info.rate, 0, &mut fill)?;
-        let started = ticks();
-        // In emulation the PIT and audio backend can progress at
-        // different speeds. The position watchdog is the normal end
-        // guard; this generous independent cap still bounds the call.
-        let deadline = started + (info.frames * 400).div_ceil(info.rate as u64) + 1000;
-        let mut last_pos = 0;
-        let mut progressed = started;
-        let result = loop {
-            if let Some(why) = failure.get() { break Err(why); }
-            if state.r8(state.stream + 3) & 0x18 != 0 {
-                break Err("MP3: HD Audio reported a stream error");
-            }
-            let Some(pos) = state.refill_stream(&mut fill) else {
-                break Err("MP3: HD Audio stream stopped");
-            };
-            if failure.get().is_some() {
-                break Err(failure.get().unwrap_or("MP3: decoder stopped"));
-            }
-            // Drain the HDA FIFO into the zero-filled tail, as for WAV.
-            if pos >= info.frames.saturating_add((info.rate as u64 * 3) / 100) {
-                break Ok(());
-            }
-            let now = ticks();
-            if pos > last_pos {
-                last_pos = pos;
-                progressed = now;
-            }
-            if now >= deadline || now.saturating_sub(progressed) > 500 {
-                break Err("MP3: HD Audio did not advance in time");
-            }
-            unsafe { asm!("hlt", options(nomem, nostack)) };
-        };
-        state.stop_stream();
-        if let Err(why) = result {
-            serial::write(b"AUDIO MP3 stopped: ");
-            serial::write(why.as_bytes());
-            serial::write(b" at frame=");
-            serial::num(last_pos);
-            serial::write(b" ticks=");
-            serial::num(ticks() - started);
-            serial::write(b"\n");
-            return Err(why);
-        }
+        // Decode every sample before RUN. A malformed frame therefore
+        // cannot start or partially play an incorrect track.
+        decoder.fill(input, info, pcm, 0)?;
+        let ticks = state.play_dma_at(pcm_addr, pcm_capacity, bytes, info.rate, format, true)?;
         state.last_frames = info.frames;
         serial::write(b"AUDIO MP3 played frames=");
         serial::num(info.frames);
         serial::write(b" rate=");
         serial::num(info.rate as u64);
         serial::write(b"\n");
-        Ok(Played { frames: info.frames, rate: info.rate, ticks: ticks() - started, channels: info.channels })
+        Ok(Played { frames: info.frames, rate: info.rate, ticks, channels: info.channels })
     })
 }
 

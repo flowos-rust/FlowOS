@@ -1,9 +1,10 @@
 # Flow AVC Preview
 
-This early H.264 player runs as a separate ring-3 program on Flow OS. Its
-pinned z264 software decoder never runs inside the kernel. The app opens
-videos read-only and does not make network requests. It does not replace
-the built-in Motion JPEG player.
+Flow's built-in Video window uses this ring-3 worker for supported H.264
+clips. The pinned z264 software decoder never runs inside the kernel.
+The worker opens videos read-only, does not make network requests and
+uses no second window. Motion JPEG still uses the separate built-in
+Motion JPEG decoding path.
 
 On Linux with the repository's Rust toolchain, from the repository root:
 
@@ -26,9 +27,13 @@ python3 scripts/stage-flowavc.py input-trial.img flowavc.exe output-trial.img \
 
 The script creates
 a separate verified image, refusing duplicate player names and preserving the
-original trial and all bytes outside FLOWDATA. In the Flow Terminal, enter
-`run flowavc.exe clip.mp4`. Space pauses or resumes while the window is
-focused. Use the red window control to close it.
+original trial and all bytes outside FLOWDATA. Use the companion binary
+built from the same source revision as the kernel. Open a supported MP4 from
+Files or Video, or enter `video clip.mp4` in the Terminal. Press Play or Space
+inside the Video window. Space pauses or resumes; use Fullscreen to enlarge
+it or close the Video window to stop the worker. Worker mode needs an ASCII
+path without quotes and a free EXE slot. For the separate developer preview,
+enter `run flowavc.exe clip.mp4` instead.
 
 Supported: progressive 8-bit 4:2:0 Baseline H.264 in `avc1` MP4, constant
 frame rate, single-slice pictures and one SPS/PPS, beginning with an IDR
@@ -60,8 +65,10 @@ variables files:
 python3 -B tests/avc_preview_qemu.py \
   --code /usr/share/OVMF/OVMF_CODE_4M.fd \
   --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
-  --out /tmp/flow-avc-result
+  --native --out /tmp/flow-avc-result
 ```
+
+Omit `--native` to exercise the separate preview window.
 
 The test saves the guest serial log, screenshots and WAV from QEMU's audio
 backend. The 160x120, 10 fps test has frames 0 through 49. The WAV check

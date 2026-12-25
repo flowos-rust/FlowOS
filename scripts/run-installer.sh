@@ -137,7 +137,7 @@ SERIAL="${FLOW_SERIAL_LOG:-target/flow-installer-serial.log}"
 QEMU="${QEMU:-qemu-system-x86_64}"
 ARGS=(
   -machine q35
-  -m 256
+  -m 768
   -drive "if=pflash,format=raw,readonly=on,file=$CODE"
   -drive "if=pflash,format=raw,file=$MYVARS"
   -vga std

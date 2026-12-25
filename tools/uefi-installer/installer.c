@@ -1,13 +1,17 @@
 /* Flow OS UEFI test-disk installer. No host OS modifications.
- * Source is the unchanged, user-provided Flow image. Only an explicitly
+ * Source is the image pinned by build-media.py. Only an explicitly
  * selected, fully zero-filled disk is eligible. Never erases existing disks.
  */
 #include <efi.h>
 #include <efilib.h>
 #include <efigpt.h>
+#ifndef IMAGE_BYTES
 #define IMAGE_BYTES 203423744ULL
+#endif
 #define IMAGE_SECTORS (IMAGE_BYTES/512)
+#ifndef IMAGE_CRC
 #define IMAGE_CRC 0x8da698f4U
+#endif
 #define CHUNK (1024*1024)
 #define MAX_DISKS 9
 static UINT32 ct[256];

@@ -43,3 +43,7 @@ from UEFI and runs in QEMU, with a Mac-inspired desktop in Arabic and English.
 - `apps/flow-archive/`: Rust desktop archive application preview, built for Windows (not yet tested on physical Windows) and engine-tested on Linux. ZIP/7z/TAR.GZ creation and ZIP/RAR/7z/TAR/TAR.GZ extraction. It is **not yet a native Flow OS application** and cannot be run inside the current kernel. RAR creation and password UI are not supported.
 - `scripts/windows-trial/`: tested 512 MiB VM configuration for the supplied trial image; Windows script itself needs a Windows run. Copy into the same directory as `flow-os.img`.
 - `docs/QA-2026-12-25.md`: results and limitations for testing the supplied original image, before the independent installer was built.
+
+### Continuing the remaining PDF goals
+
+See [remaining requirements and acceptance tests](docs/remaining-features.md). The source snapshot lacks the original sample-app generator tools. `scripts/rebuild-trial.py` provides a non-destructive way to create a newly built trial image from the verified original image and a newly compiled Rust kernel.

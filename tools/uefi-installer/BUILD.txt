@@ -10,3 +10,8 @@ the verified original flow-os.img into root as FLOW-OS.IMG. Use make_media.py to
 wrap it in GPT. The script only writes a regular local output file.
 The test harness expects a rootless QEMU installation in ./root and runs only
 regular image files, never real block devices. No original Rust source included.
+
+For a rebuilt trial image, use build-media.py instead of the legacy manually pinned steps:
+ python3 tools/uefi-installer/build-media.py /path/flow-os.img /path/new-installer.img --sha256 EXPECTED_HASH
+ Optional --include and --lib point to a rootless GNU-EFI installation.
+ The builder refuses existing output and any physical device, verifies the source image and readback, and compiles its exact CRC into the installer.

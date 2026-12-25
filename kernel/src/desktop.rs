@@ -1418,6 +1418,9 @@ pub struct Desktop {
     video_anchor_ms: u64,
     video_frame: usize,
     video_decoded: Option<usize>,
+    video_avc: bool,
+    video_worker: bool,
+    video_worker_tick: u64,
     video_dims: (u32, u32),
     video_full: bool,
     video_audio_on: bool,
@@ -1875,6 +1878,9 @@ impl Desktop {
             video_anchor_ms: 0,
             video_frame: 0,
             video_decoded: None,
+            video_avc: false,
+            video_worker: false,
+            video_worker_tick: 0,
             video_dims: (0, 0),
             video_full: false,
             video_audio_on: false,
@@ -17318,12 +17324,11 @@ impl Desktop {
     // the author asked for photos, music and video in the original Flow
     // OS agreement; the video viewer was delayed behind other
     // blockers and he called that out (2026-12-17).  This is the
-    // real thing as far as it honestly goes today: Motion JPEG in
+    // built-in window: Motion JPEG in
     // AVI or MP4, decoded frame by frame through the same checked
     // JPEG decoder as Photos, with PCM sound streamed beside the
-    // picture through audio.rs's ring.  H.264 MP4 is inspected
-    // (avcC/SPS/NALs, video.rs) and refused in words, never shown
-    // as a still or a pretend film.
+    // picture through audio.rs's ring. The optional ring-3 FLOWAVC.EXE
+    // worker supplies RGB frames and plays AAC for supported AVC MP4.
 
     fn refresh_video(&mut self) {
         let (count, more) = media_root_any(
@@ -17367,6 +17372,8 @@ impl Desktop {
     /// Terminal.  The bytes decide the format, never the name.
     pub(super) fn open_video_path(&mut self, path: &[u8]) {
         self.pause_video(b"open");
+        self.stop_avc_worker();
+        self.video_avc = false;
         self.video_full = false;
         let n = path.len().min(self.video_path.len());
         self.video_path = [0; 96];
@@ -17413,6 +17420,15 @@ impl Desktop {
             return;
         }
         let parsed = video::parse(&video_bytes()[..size], video_index());
+        self.video_avc = &parsed.codec == b"avc1" && video_index().avc_config.len != 0
+            && video_index().avc_simple_timing && parsed.h264_profile == 66
+            && parsed.h264_idr != 0 && parsed.width == parsed.h264_width
+            && parsed.height == parsed.h264_height && (16..=640).contains(&parsed.width)
+            && (16..=480).contains(&parsed.height) && parsed.width % 2 == 0
+            && parsed.height % 2 == 0 && parsed.fps_num as u64 <= parsed.fps_den as u64 * 30;
+        if self.video_avc {
+            self.video_status = "H.264 preview. Play uses the Flow AVC helper.";
+        }
         self.video_len = size;
         self.video_info = Some(parsed);
         self.set_video_note();
@@ -17439,8 +17455,8 @@ impl Desktop {
         serial::write(b" rate=");
         serial::num(parsed.audio_rate as u64);
         serial::write(b" playable=");
-        serial::num(parsed.playable as u64);
-        if !parsed.refusal.is_empty() {
+        serial::num((parsed.playable || self.video_avc) as u64);
+        if !self.video_avc && !parsed.refusal.is_empty() {
             serial::write(b" refusal=");
             serial::write(parsed.refusal.as_bytes());
         }
@@ -17517,7 +17533,11 @@ impl Desktop {
                     2 => {
                         append_bytes(&mut note, &mut len, b"  audio ");
                         append_bytes(&mut note, &mut len, &info.audio_codec);
-                        append_bytes(&mut note, &mut len, b" not PCM, silent");
+                        if self.video_avc && video_index().aac.is_some() {
+                            append_bytes(&mut note, &mut len, b" AAC preview");
+                        } else {
+                            append_bytes(&mut note, &mut len, b" unsupported, silent");
+                        }
                     }
                     _ => append_bytes(&mut note, &mut len, b"  no audio"),
                 }
@@ -17534,7 +17554,7 @@ impl Desktop {
                     append_num(&mut note, &mut len, info.h264_nals as u64);
                     append_bytes(&mut note, &mut len, b" NALs");
                 }
-                if !info.playable && !info.refusal.is_empty() {
+                if !self.video_avc && !info.playable && !info.refusal.is_empty() {
                     append_bytes(&mut note, &mut len, b"  -- ");
                     append_bytes(&mut note, &mut len, info.refusal.as_bytes());
                 }
@@ -17582,6 +17602,7 @@ impl Desktop {
 
     fn video_position_ms(&self) -> u64 {
         let Some(info) = self.video_info else { return 0 };
+        if self.video_avc { return self.video_pos_ms.min(info.duration_ms); }
         if self.video_playing {
             // Sound is the master clock when it is on: the picture
             // follows the frame actually sounding, so the two
@@ -17630,6 +17651,11 @@ impl Desktop {
     }
 
     fn pause_video(&mut self, why: &[u8]) {
+        if self.video_avc {
+            locked(|| super::native_video::play(false));
+            self.video_playing = false;
+            return;
+        }
         if !self.video_playing {
             if self.video_audio_on {
                 audio::stream_stop();
@@ -17652,6 +17678,32 @@ impl Desktop {
 
     fn toggle_video(&mut self) {
         let Some(info) = self.video_info else { return };
+        if self.video_avc {
+            if self.video_worker {
+                self.video_playing = !self.video_playing;
+                if self.video_playing {
+                    self.video_worker_tick = TICKS.load(Ordering::SeqCst);
+                }
+                locked(|| super::native_video::play(self.video_playing));
+            } else {
+                self.finish_exe_if_done(); // drain prior slot's notices
+                self.video_pos_ms = 0;
+                self.video_frame = 0;
+                self.video_decoded = None;
+                let path = self.video_path;
+                match procs::run_video(&path[..self.video_path_len], info) {
+                    Ok(()) => {
+                        self.video_worker = true;
+                        self.video_playing = true;
+                        self.video_status = "Starting the Flow AVC helper...";
+                        self.video_worker_tick = TICKS.load(Ordering::SeqCst);
+                        serial::write(b"video: started native AVC worker\n");
+                    }
+                    Err(_) => self.video_status = "Could not start FLOWAVC.EXE from FLOWDATA (file or slot unavailable).",
+                }
+            }
+            return;
+        }
         if !info.playable {
             self.video_status = info.refusal;
             return;
@@ -17710,7 +17762,63 @@ impl Desktop {
     /// must repaint: a new frame, the progress bar moving, or the
     /// end.  A hidden, minimised or other-desktop player pauses --
     /// sound never plays from a window nobody can see.
+    fn stop_avc_worker(&mut self) {
+        if !self.video_worker { return; }
+        let owner = locked(super::native_video::detach);
+        if let Some(slot) = owner.and_then(procs::pe_slot) { procs::end_pe(slot); }
+        self.video_worker = false;
+        self.video_playing = false;
+    }
+
+    fn update_avc_worker(&mut self) -> bool {
+        if !self.video_worker { return false; }
+        let win = self.windows[VIDEO];
+        if !win.open && !win.minimized {
+            self.stop_avc_worker();
+            self.video_full = false;
+            return true;
+        }
+        if self.video_playing && (win.minimized || win.desktop != self.vdesk_current) {
+            self.pause_video(b"hidden");
+            self.video_full = false;
+            return true;
+        }
+        let Some(info) = self.video_info else { self.stop_avc_worker(); return true; };
+        let Some(state) = locked(|| super::native_video::snapshot(video_pixels())) else {
+            self.stop_avc_worker(); return true;
+        };
+        let now = TICKS.load(Ordering::SeqCst);
+        let updated = state.frame.is_some();
+        if let Some(frame) = state.frame {
+            self.video_dims = (info.width, info.height);
+            self.video_frame = frame;
+            self.video_decoded = Some(frame);
+            self.video_pos_ms = frame as u64 * 1000 * info.fps_den as u64 / info.fps_num as u64;
+            self.video_worker_tick = now;
+            if frame == 0 { serial::write(b"video: displaying native AVC frame 0\n"); }
+        }
+        if state.result != 0 || (self.video_playing && now.saturating_sub(self.video_worker_tick) > 1000) {
+            self.stop_avc_worker();
+            if state.result == 1 {
+                self.video_pos_ms = info.duration_ms;
+                self.video_status = "Ended. Play starts it again.";
+                serial::write(b"video: native AVC ended\n");
+            } else {
+                self.video_status = "H.264 playback stopped. Use the matching FLOWAVC.EXE and a supported clip.";
+                serial::write(b"video: native AVC worker failed or timed out\n");
+            }
+            return true;
+        }
+        if state.silent {
+            self.video_status = "Audio unavailable. Playing the picture only.";
+        } else if self.video_decoded.is_some() {
+            self.video_status = "H.264 preview. Seeking is not available.";
+        }
+        updated
+    }
+
     fn update_video(&mut self) -> bool {
+        if self.video_avc { return self.update_avc_worker(); }
         if !self.video_playing {
             return false;
         }
@@ -17936,7 +18044,7 @@ impl Desktop {
         c.rounded_rect(vx, vy, vw, vh, if full { 0 } else { 16 }, Color::hex(0x03030c), 235);
         let info = self.video_info;
         match (info, self.video_decoded) {
-            (Some(info), Some(_)) if info.playable && self.video_dims.0 > 0 => {
+            (Some(info), Some(_)) if (info.playable || self.video_avc) && self.video_dims.0 > 0 => {
                 let (pw, ph) = self.video_dims;
                 let percent = ((vw * 100 / pw as i32).min(vh * 100 / ph as i32)).max(1);
                 let dw = (pw as i32 * percent / 100).max(1);
@@ -17991,8 +18099,8 @@ impl Desktop {
                     Style::Small,
                     vx + 24,
                     vy + 84,
-                    "H.264 MP4 is inspected and named, not decoded yet.",
-                    "MP4 بـH.264 بينفحص وبينسمّى، بس لسا ما بينفك.",
+                    "Baseline H.264 MP4 uses the Flow AVC helper.",
+                    "يمكن تشغيل H.264 Baseline بمساعد Flow AVC.",
                     MUTED,
                 );
                 if self.video_note_len > 0 {
@@ -18071,6 +18179,7 @@ impl Desktop {
             ("Refresh", "تحديث"),
         ];
         for (i, ((bx, by, bw), (en, ar))) in buttons.iter().zip(labels).enumerate() {
+            if self.video_avc && matches!(i, 0 | 2) { continue; }
             self.chip(c, *bx, *by, *bw, en, ar, i == 1);
         }
         if full {

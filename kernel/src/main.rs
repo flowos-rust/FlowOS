@@ -135,6 +135,7 @@ mod tls;
 mod usb;
 mod vault;
 mod video;
+mod native_video;
 mod x509;
 
 use core::arch::{asm, global_asm};
@@ -3570,6 +3571,7 @@ mod procs {
         // slot.  The other program's contexts are untouched.
         gpu::close_process(process);
         audio::preview_close(process);
+        native_video::exited(process);
         win32::reset(slot);
         unsafe {
             (*ptr::addr_of_mut!(REGION_COUNTS))[process] = 0;
@@ -3946,6 +3948,24 @@ mod procs {
         unsafe { asm!("sti", options(nomem, nostack)) };
 
         result
+    }
+
+    /// Launch only the fixed FLOWDATA helper for the native Video window.
+    /// Bind the IPC while still under the process loader's scheduler lock.
+    pub fn run_video(path: &[u8], info: video::Info) -> Result<(), pe::Error> {
+        let exe = b"FLOWAVC.EXE";
+        let prefix = b"FLOWAVC.EXE --flow-video ";
+        if path.len() + prefix.len() > 128 || !path.is_ascii() || path.contains(&b'"') {
+            return Err(pe::Error::new("H.264 preview needs an ASCII path without quotes"));
+        }
+        let mut command = [0u8; 128];
+        command[..prefix.len()].copy_from_slice(prefix);
+        command[prefix.len()..prefix.len()+path.len()].copy_from_slice(path);
+        unsafe { asm!("cli", options(nomem, nostack)) };
+        let result = run_pe_locked(exe, &command[..prefix.len()+path.len()]);
+        if let Ok(slot) = result { native_video::bind(pe_process(slot), info); }
+        unsafe { asm!("sti", options(nomem, nostack)) };
+        result.map(|_| ())
     }
 
     fn run_pe_locked(requested: &[u8], command_line: &[u8]) -> Result<usize, pe::Error> {
@@ -4700,6 +4720,10 @@ mod procs {
             10 if is_pe(process) => {
                 set_rax(audio::preview_call(process, reg(64), reg(72), reg(96),
                     &|at, out| copy_from_user(process, at, out)) as u64);
+            }
+            11 if is_pe(process) => {
+                set_rax(native_video::call(process, reg(64), reg(72), reg(96),
+                    &|at, out| copy_from_user(process, at, out)));
             }
             _ => set_rax(u64::MAX),
         }

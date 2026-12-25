@@ -2725,6 +2725,14 @@ pub fn free_space() -> Result<(usize, usize), &'static str> {
     Ok((state.free_clusters()?, state.cluster_bytes()))
 }
 
+/// Free and total data clusters, and logical sectors per cluster. Count the
+/// mounted writable FLOWDATA FAT rather than guessing from partition size.
+pub fn flowdata_space_geometry() -> Result<(u32, u32, u32), &'static str> {
+    let state = state()?;
+    let free = u32::try_from(state.free_clusters()?).map_err(|_| "too many free clusters")?;
+    Ok((free, state.fat.clusters, state.fat.sectors_per_cluster as u32))
+}
+
 /// Copy a folder and everything inside it through the same guarded
 /// writer as every single file, after the whole tree and the room
 /// for it were checked.  A disk failure inside the writes can leave

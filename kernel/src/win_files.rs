@@ -929,8 +929,84 @@ fn files_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) 
             1
         }
         453 => fail(state, ERROR_NOT_SUPPORTED, 0), // ReadDirectoryChangesW
+        464 | 465 => disk_space_w(process, state, a, operation == 464),
         _ => fail(state, ERROR_NOT_SUPPORTED, 0),
     }
+}
+
+// These two Unicode APIs expose real, allocatable geometry for C: only.
+// Flow does not guess at free space on NTFS, removable media or UNC paths.
+fn disk_space_w(process: usize, state: &mut State, a: &[u64; 12], extended: bool) -> u64 {
+    const ERROR_NOT_READY: u32 = 21;
+    const ERROR_READ_FAULT: u32 = 30;
+    let mut path = [0u8; PATH_MAX];
+    let (drive, len) = if a[0] == 0 {
+        // The process has a working directory on C: only.
+        (DRIVE_C, 0)
+    } else {
+        let mut raw = [0u8; PATH_MAX];
+        let n = match wide_path_utf8(process, a[0], &mut raw) {
+            Ok(n) => n,
+            Err(e) => return fail(state, e, 0),
+        };
+        let slash = |b| matches!(b, b'/' | b'\\');
+        if n >= 2 && slash(raw[0]) && slash(raw[1]) {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        let explicit_root = n == 3 && raw[1] == b':' && slash(raw[2]);
+        if !extended && !explicit_root {
+            return fail(state, ERROR_INVALID_NAME, 0);
+        }
+        let mut end = n;
+        while end > 0 && slash(raw[end - 1]) && !(end == 3 && raw[1] == b':') && end != 1 {
+            end -= 1;
+        }
+        match normalize_drive(&raw[..end], &state.cwd[..state.cwd_len], &mut path, true) {
+            Ok(v) => v,
+            Err(e) => return fail(state, e, 0),
+        }
+    };
+    if drive != DRIVE_C {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    if !storage::writable() {
+        return fail(state, ERROR_NOT_READY, 0);
+    }
+    if len != 0 && !matches!(drive_path_info(drive, &path[..len]), Some((true, _))) {
+        return fail(state, ERROR_PATH_NOT_FOUND, 0);
+    }
+    let outputs = &a[1..if extended { 4 } else { 5 }];
+    let width = if extended { 8 } else { 4 };
+    for &at in outputs {
+        if at == 0 {
+            if extended { continue; }
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        }
+        if !at.checked_add(width).is_some_and(|end| {
+            regions(process).iter().any(|(lo, hi, writable)| *writable && at >= *lo && end <= *hi)
+        }) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+    }
+    let (free, total, spc) = match storage::flowdata_space_geometry() {
+        Ok(stats) => stats,
+        Err(_) => return fail(state, ERROR_READ_FAULT, 0),
+    };
+    let cluster_bytes = u64::from(spc) * 512;
+    let values = if extended {
+        // No per-user quota: the available and free counts agree.
+        [u64::from(free) * cluster_bytes, u64::from(total) * cluster_bytes,
+            u64::from(free) * cluster_bytes, 0]
+    } else {
+        [u64::from(spc), 512, u64::from(free), u64::from(total)]
+    };
+    for (&at, value) in outputs.iter().zip(values) {
+        if at != 0 && !copy_to_user(process, at, &value.to_le_bytes()[..width as usize]) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+    }
+    // As with most Win32 BOOL functions, LastError is defined on failure.
+    1
 }
 
 fn volume_information(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {

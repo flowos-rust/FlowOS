@@ -18980,7 +18980,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (429..=438).contains(&operation) {
         return drag_call(process, state, operation, &a);
     }
-    if (439..=453).contains(&operation) {
+    if matches!(operation, 439..=453 | 464..=465) {
         return files_call(process, state, operation, &a);
     }
     if matches!(operation, 100..=102 | 744..=756) {

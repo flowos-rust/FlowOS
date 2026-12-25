@@ -18201,6 +18201,75 @@ fn filetime_days(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468 + 134_774
 }
 
+const MAX_SYSTEMTIME_YEAR: i32 = 30_827;
+const FILETIME_TICKS_PER_MILLISECOND: u64 = 10_000;
+const FILETIME_TICKS_PER_SECOND: u64 = 1_000 * FILETIME_TICKS_PER_MILLISECOND;
+
+fn encode_systemtime(raw: [u8; 16]) -> Option<u64> {
+    let word = |i: usize| u16::from_le_bytes([raw[i], raw[i + 1]]) as i32;
+    let (year, month, day) = (word(0), word(2), word(6)); // weekday input ignored
+    let (hour, minute, second, millis) = (word(8), word(10), word(12), word(14));
+    if !(1601..=MAX_SYSTEMTIME_YEAR).contains(&year)
+        || !(1..=gui_cal_days(year, month)).contains(&day)
+        || hour > 23 || minute > 59 || second > 59 || millis > 999
+    {
+        return None;
+    }
+    let days = filetime_days(year as i64, month as i64, day as i64) as u64;
+    let seconds = days * 86_400 + (hour * 3600 + minute * 60 + second) as u64;
+    Some(seconds * FILETIME_TICKS_PER_SECOND + millis as u64 * FILETIME_TICKS_PER_MILLISECOND)
+}
+
+fn decode_filetime(ticks: u64) -> Option<[u8; 16]> {
+    if ticks >= (1u64 << 63) {
+        return None;
+    }
+    let seconds = ticks / FILETIME_TICKS_PER_SECOND;
+    let days = (seconds / 86_400) as i64;
+    let (year, month, day) = cal_from_days(days);
+    if year > MAX_SYSTEMTIME_YEAR {
+        return None;
+    }
+    let weekday = (days + 1) % 7; // 1601-01-01 was Monday
+    let second_of_day = seconds % 86_400;
+    let mut raw = [0; 16];
+    let words = [year as u16, month as u16, weekday as u16, day as u16,
+        (second_of_day / 3600) as u16, (second_of_day / 60 % 60) as u16,
+        (second_of_day % 60) as u16, (ticks / FILETIME_TICKS_PER_MILLISECOND % 1_000) as u16];
+    for (field, word) in raw.chunks_exact_mut(2).zip(words) {
+        field.copy_from_slice(&word.to_le_bytes());
+    }
+    Some(raw)
+}
+
+fn filetime_convert(process: usize, state: &mut State, operation: u64, input: u64, output: u64) -> u64 {
+    // Read the whole input before writing the result, even if buffers overlap.
+    if input == 0 || output == 0 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let written = if operation == 466 {
+        let mut raw = [0; 16];
+        if !copy_from_user(process, input, &mut raw) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+        let Some(ticks) = encode_systemtime(raw) else {
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        };
+        copy_to_user(process, output, &ticks.to_le_bytes())
+    } else {
+        let mut raw = [0; 8];
+        if !copy_from_user(process, input, &mut raw) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+        let Some(time) = decode_filetime(u64::from_le_bytes(raw)) else {
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        };
+        copy_to_user(process, output, &time)
+    };
+    if !written { return fail(state, ERROR_NOACCESS, 0); }
+    1
+}
+
 fn system_time_as_filetime() -> u64 {
     // The RTC is whatever the firmware clock says (UTC in QEMU);
     // there is no timezone database and none is pretended, the same
@@ -19460,6 +19529,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             state.last_error = 0;
             0
         }
+        466 | 467 => filetime_convert(process, state, operation, a[0], a[1]),
         65 => {
             // GetEnvironmentVariableA: there is no environment.
             // A missing name is 203 whatever the buffer, as Windows

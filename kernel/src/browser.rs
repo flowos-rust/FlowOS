@@ -495,6 +495,8 @@ pub struct Page {
     pub style_count: usize,
     pub page_bg: u32,
     pub css_rules: usize,
+    /// Script elements left inert; their bodies and URLs are never run or fetched.
+    pub scripts_skipped: usize,
     /// Linked stylesheets the caller may fetch (same scheme rules
     /// as pictures) and render the page again with.
     pub sheets: [[u8; MAX_URL]; MAX_STYLESHEETS],
@@ -805,6 +807,61 @@ fn tag_end(body: &[u8], at: usize) -> Option<usize> {
         }
     }
     None
+}
+
+// Names end at markup boundaries, not at punctuation inside a custom tag.
+fn tag_name_len(inside: &[u8]) -> usize {
+    inside.iter().position(|b| b.is_ascii_whitespace() || *b == b'/')
+        .unwrap_or(inside.len())
+}
+
+// A closing tag needs a name boundary. A string like </script-data>
+// inside a script cannot expose its remaining contents as page markup.
+fn raw_close(body: &[u8], mut at: usize, name: &[u8]) -> Option<(usize, usize)> {
+    while let Some(n) = find_ignore_case(&body[at..], b"</") {
+        let start = at + n;
+        let after = start + 2 + name.len();
+        if starts_with_ignore_case(&body[start + 2..], name)
+            && body.get(after).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            return tag_end(body, start).map(|end| (start, end + 1));
+        }
+        at = start + 2;
+    }
+    None
+}
+
+fn inert_body(name: &[u8]) -> bool {
+    [b"script".as_slice(), b"noscript", b"svg", b"template", b"iframe",
+        b"title", b"textarea", b"xmp", b"noembed", b"noframes"]
+        .iter().any(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+// A CSS prepass must not turn apparent tags inside comments, quoted
+// attributes, or script text into stylesheet rules. Scan markup once.
+fn page_styles(body: &[u8], rules: &mut [CssRule; MAX_CSS_RULES], count: &mut usize) {
+    let mut at = 0;
+    while let Some(n) = body[at..].iter().position(|&b| b == b'<') {
+        at += n;
+        if body[at..].starts_with(b"<!--") {
+            let Some(end) = body[at + 4..].windows(3).position(|w| w == b"-->") else { break };
+            at += 4 + end + 3;
+            continue;
+        }
+        if !body.get(at + 1).is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'!' | b'?' | b'/')) {
+            at += 1;
+            continue;
+        }
+        let Some(end) = tag_end(body, at) else { break };
+        let inside = &body[at + 1..end];
+        let name = &inside[..tag_name_len(inside)];
+        at = end + 1;
+        let style = name.eq_ignore_ascii_case(b"style");
+        if style || inert_body(name) {
+            let Some((close, next)) = raw_close(body, at, name) else { break };
+            if style { parse_stylesheet(&body[at..close], rules, count); }
+            at = next;
+        }
+    }
 }
 
 fn plain_text(body: &[u8], text: &mut Text) {
@@ -1234,7 +1291,7 @@ struct HtmlOut {
     title: [u8; 96], title_len: usize,
     images: [ImageRef; MAX_IMAGE_CANDIDATES], image_count: usize,
     styles: [StyleSpan; MAX_STYLE_SPANS], style_count: usize,
-    page_bg: u32, css_rules: usize,
+    page_bg: u32, css_rules: usize, scripts_skipped: usize,
     sheets: [[u8; MAX_URL]; MAX_STYLESHEETS], sheet_lens: [usize; MAX_STYLESHEETS],
     sheet_count: usize,
 }
@@ -1295,17 +1352,8 @@ fn html_text(
     let mut rules = [NO_RULE; MAX_CSS_RULES];
     let mut rule_count = 0usize;
     parse_stylesheet(external_css, &mut rules, &mut rule_count);
-    {
-        let mut at = 0;
-        while let Some(found) = find_ignore_case(&body[at..], b"<style") {
-            let tag = at + found;
-            let Some(end) = tag_end(body, tag) else { break };
-            let close = find_ignore_case(&body[end+1..], b"</style")
-                .map_or(body.len(), |c| end + 1 + c);
-            parse_stylesheet(&body[end+1..close], &mut rules, &mut rule_count);
-            at = close;
-        }
-    }
+    page_styles(body, &mut rules, &mut rule_count);
+    let mut scripts_skipped = 0;
     let mut styles = [NO_STYLE; MAX_STYLE_SPANS];
     let mut style_count = 0usize;
     let mut page_bg = 0u32;
@@ -1348,17 +1396,13 @@ fn html_text(
                 i = end + 1;
                 let closing = inside.first() == Some(&b'/');
                 let inside = if closing { &inside[1..] } else { inside };
-                let name_len = inside
-                    .iter()
-                    .position(|b| !b.is_ascii_alphanumeric())
-                    .unwrap_or(inside.len());
+                let name_len = tag_name_len(inside);
                 let name = &inside[..name_len];
                 let is = |wanted: &[u8]| name.eq_ignore_ascii_case(wanted);
                 // The element stack and its CSS, before the text
                 // handling below.  Skipped elements (script, style
                 // and kin) are the chain's own business.
-                let special = [b"title".as_slice(), b"script", b"style", b"noscript",
-                    b"svg", b"template", b"iframe"].iter().any(|w| is(w));
+                let special = inert_body(name) || is(b"style");
                 if !special && !name.is_empty() {
                     let was_hidden = stack[..depth_el].iter().any(|o| o.eff.hidden);
                     if closing {
@@ -1446,7 +1490,7 @@ fn html_text(
                     // The tab's name, never page text: capture the
                     // first title whole (entities and Arabic too),
                     // bounded, and skip the element either way.
-                    let end = find_ignore_case(&body[i..], b"</title").map_or(body.len(), |at| i + at);
+                    let (end, next) = raw_close(body, i, b"title").unwrap_or((body.len(), body.len()));
                     if title_len == 0 {
                         let mut t = Text { out: &mut title, len: 0, space: false, overflow: false };
                         let inner = &body[i..end];
@@ -1478,30 +1522,12 @@ fn html_text(
                             title_len -= 1;
                         }
                     }
-                    i = tag_end(body, end).map_or(body.len(), |e| e + 1);
-                } else if !closing
-                    && (is(b"script")
-                        || is(b"style")
-                        || is(b"noscript")
-                        || is(b"svg")
-                        || is(b"template")
-                        || is(b"iframe"))
-                {
-                    // Skip the element, not just its tags.  Without a
-                    // close, the rest of the reply is that element.
-                    let mut close = [0u8; 12];
-                    close[..2].copy_from_slice(b"</");
-                    close[2..2 + name.len()].copy_from_slice(name);
-                    match find_ignore_case(&body[i..], &close[..2 + name.len()]) {
-                        Some(at) => {
-                            i += at;
-                            match tag_end(body, i) {
-                                Some(end) => i = end + 1,
-                                None => break,
-                            }
-                        }
-                        None => break,
-                    }
+                    i = next;
+                } else if !closing && special {
+                    if is(b"script") { scripts_skipped += 1; }
+                    // Unclosed raw text stays inert to the end of the reply.
+                    let Some((_, next)) = raw_close(body, i, name) else { break };
+                    i = next;
                 } else if is(b"a") {
                     if closing {
                         close_anchor(
@@ -1789,7 +1815,7 @@ fn html_text(
         emit_style!(o, text.len);
     }
     HtmlOut { link_count, links_omitted, form: found_form, title, title_len,
-        images, image_count, styles, style_count, page_bg, css_rules: rule_count,
+        images, image_count, styles, style_count, page_bg, css_rules: rule_count, scripts_skipped,
         sheets, sheet_lens, sheet_count }
 }
 
@@ -3358,7 +3384,7 @@ pub fn render_response_css(
         images: [NO_IMAGE; MAX_IMAGE_CANDIDATES],
         image_count: 0,
         styles: [NO_STYLE; MAX_STYLE_SPANS], style_count: 0,
-        page_bg: 0, css_rules: 0,
+        page_bg: 0, css_rules: 0, scripts_skipped: 0,
         sheets: [[0; MAX_URL]; MAX_STYLESHEETS],
         sheet_lens: [0; MAX_STYLESHEETS], sheet_count: 0,
     };
@@ -3474,6 +3500,7 @@ pub fn render_response_css(
             page.style_count = h.style_count;
             page.page_bg = h.page_bg;
             page.css_rules = h.css_rules;
+            page.scripts_skipped = h.scripts_skipped;
             page.sheets = h.sheets;
             page.sheet_lens = h.sheet_lens;
             page.sheet_count = h.sheet_count;
@@ -3805,4 +3832,27 @@ pub fn apply_extensions(
         *style_count = kept_styles;
     }
     stats
+}
+
+#[cfg(test)]
+mod inert_script_tests {
+    use super::*;
+
+    #[test]
+    fn raw_script_text_is_neither_page_markup_nor_css() {
+        let html = br#"<!-- <style>p {display:none}</style> --><style>p {color:blue}</style>
+            <p>Before</p><SCRIPT src='/not-fetched.js'>
+            </script-data><a href='/not-a-link'>Hidden link</a><style>p {display:none}</style>
+            </ScRiPt ><p>After</p><script-data>Custom tag text</script-data>
+            <script>Never visible"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"Before\n\nAfter\n\nCustom tag text");
+        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (2, 1, 0));
+    }
 }

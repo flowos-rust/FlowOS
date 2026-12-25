@@ -4696,6 +4696,9 @@ impl Desktop {
                 append_bytes(&mut status, &mut n, b" (more plain)");
             }
         }
+        if page.scripts_skipped > 0 {
+            append_bytes(&mut status, &mut n, b"  -  Scripts not run");
+        }
         if page.css_rules > 0 {
             append_bytes(&mut status, &mut n, b"  -  CSS ");
             append_num(&mut status, &mut n, page.css_rules as u64);
@@ -4773,6 +4776,8 @@ impl Desktop {
         serial::num(pictures_skipped as u64);
         serial::write(b" css-rules=");
         serial::num(page.css_rules as u64);
+        serial::write(b" scripts-skipped=");
+        serial::num(page.scripts_skipped as u64);
         serial::write(b" css-spans=");
         serial::num(self.br_tabs[self.br_tab].style_count as u64);
         serial::write(b" sheets=");

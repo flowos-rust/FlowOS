@@ -85,6 +85,7 @@ pub const MAX_DLLS: usize = 20;
 pub const MAX_DESCRIPTORS: usize = 32;
 pub const MAX_TLS_IMAGES: usize = MAX_DLLS + 1;
 pub const TLS_TEMPLATE_MAX: u64 = 2048;
+pub const EXE_TLS_TEMPLATE_MAX: u64 = 8192;
 pub const MAX_DELAY_ENTRIES: usize = 128;
 pub const COMPAT_PAGES: u64 = 8;
 pub const DLL_BASE: u64 = 0x0000_5200_0000_0000;
@@ -133,12 +134,20 @@ pub const COM_TABLE_PAGES: u64 = 4;
 /// a whole 512x512 staging layer or a 1 MiB vertex buffer at once.
 pub const COM_MAP: u64 = 0x0000_6300_0000_0000;
 pub const COM_MAP_PAGES: u64 = 512; // 2 MiB, the staging/Map bound
-/// Static TLS blocks: one 2 KiB slot per image TLS index per
-/// thread (21 x 9 slots), mapped read/write NX for every process.
+/// Static TLS blocks for every thread, mapped read/write NX:
+/// DLL slots are 2 KiB, with a separate 8 KiB block for the EXE.
+/// The ABI-visible TLS index stays independent of its block size.
 pub const TLS_ARENA: u64 = 0x0000_6400_0000_0000;
 pub const TLS_ARENA_PAGES: u64 = 128;
-pub fn tls_block(thread: usize, index: usize) -> u64 {
-    TLS_ARENA + ((thread * MAX_TLS_IMAGES + index) as u64) * TLS_TEMPLATE_MAX
+const DLL_TLS_BYTES_PER_THREAD: u64 = MAX_TLS_IMAGES as u64 * TLS_TEMPLATE_MAX;
+// Pad the per-thread stride so every EXE block is 8 KiB-aligned.
+const TLS_BYTES_PER_THREAD: u64 = (EXE_TLS_TEMPLATE_MAX + DLL_TLS_BYTES_PER_THREAD)
+    .div_ceil(EXE_TLS_TEMPLATE_MAX) * EXE_TLS_TEMPLATE_MAX;
+const _: () = assert!(TLS_BYTES_PER_THREAD * (procs::PE_THREADS as u64 + 1)
+    <= TLS_ARENA_PAGES * PAGE);
+pub fn tls_block(thread: usize, index: usize, is_exe: bool) -> u64 {
+    let offset = if is_exe { 0 } else { EXE_TLS_TEMPLATE_MAX + index as u64 * TLS_TEMPLATE_MAX };
+    TLS_ARENA + thread as u64 * TLS_BYTES_PER_THREAD + offset
 }
 /// Per-thread loader/exception scratch: callback queue, exception
 /// record, context, dispatcher context and handler stack.
@@ -386,6 +395,7 @@ pub struct Loaded {
     pub executable: [(u64, u64); MAX_SECTIONS * (1 + MAX_DLLS)],
     pub executable_count: usize,
     pub exe_tls_index: u32,
+    pub exe_tls_template: [u8; EXE_TLS_TEMPLATE_MAX as usize],
     pub exe_tls_start: u64,
     pub exe_tls_end: u64,
     pub exe_tls_zero_fill: u64,
@@ -4097,14 +4107,23 @@ fn tls_facts(m: &Mapped) -> Result<Option<TlsFacts>, Error> {
                 .checked_add(len)
                 .is_some_and(|e| e <= m.base + m.pe.image_size)
     };
-    if end < start
-        || end - start + zero_fill > TLS_TEMPLATE_MAX
-        || !inside(start, end - start)
+    let template_len = end
+        .checked_sub(start)
+        .ok_or("corrupt image: TLS template ends before it starts")?;
+    let capacity = if m.base == BASE { EXE_TLS_TEMPLATE_MAX } else { TLS_TEMPLATE_MAX };
+    if template_len.checked_add(zero_fill).is_none_or(|total| total > capacity) {
+        return Err(Error::new(if m.base == BASE {
+            "unsupported EXE: TLS template over 8 KiB"
+        } else {
+            "unsupported DLL: TLS template over 2 KiB"
+        }));
+    }
+    if !inside(start, template_len)
         || !inside(index_at, 4)
         || (callbacks != 0 && !inside(callbacks, 8))
     {
         return Err(Error::new(
-            "unsupported image: TLS template over 2 KiB or outside the image",
+            "corrupt image: TLS directory points outside the image",
         ));
     }
     // The index word must be writable data the loader may write.
@@ -4632,10 +4651,11 @@ pub fn load(
                 len + facts.zero_fill as usize;
         }
     }
+    let mut exe_tls_template = [0u8; EXE_TLS_TEMPLATE_MAX as usize];
     if let Some(facts) = &exe_tls {
         let len = (facts.end - facts.start) as usize;
         exe.image
-            .read(facts.start - exe.base, &mut tls_templates[exe_tls_index as usize][..len])
+            .read(facts.start - exe.base, &mut exe_tls_template[..len])
             .ok_or("corrupt image: TLS template unmapped")?;
         tls_template_lens[exe_tls_index as usize] = len + facts.zero_fill as usize;
     }
@@ -4654,6 +4674,7 @@ pub fn load(
         executable: places.executable,
         executable_count: places.executable_count,
         exe_tls_index,
+        exe_tls_template,
         exe_tls_start: exe_tls.as_ref().map_or(0, |f| f.start),
         exe_tls_end: exe_tls.as_ref().map_or(0, |f| f.end),
         exe_tls_zero_fill: exe_tls.as_ref().map_or(0, |f| f.zero_fill),

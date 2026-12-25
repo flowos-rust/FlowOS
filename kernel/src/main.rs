@@ -4210,8 +4210,8 @@ mod procs {
                 )
                 .ok_or_else(exhausted)?;
         }
-        // Static TLS blocks (one 2 KiB block per thread slot per
-        // image) and the per-thread loader/exception arena.
+        // Static TLS blocks (per-thread EXE and DLL templates)
+        // and the per-thread loader/exception arena.
         let tls_frames = slot.frames.alloc(pe::TLS_ARENA_PAGES).ok_or_else(exhausted)?;
         let loader_frames = slot
             .frames

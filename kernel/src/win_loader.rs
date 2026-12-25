@@ -46,11 +46,17 @@ fn put_u32(process: usize, at: u64, value: u32) -> bool {
 /// that process (its CR3 loaded), never from the desktop.
 fn init_thread_tls(process: usize, state: &State, thread: usize) {
     for index in 0..pe::MAX_TLS_IMAGES {
-        let block = pe::tls_block(thread, index);
+        let is_exe = state.exe_tls_index as usize == index;
+        let block = pe::tls_block(thread, index, is_exe);
         let len = state.tls_template_lens[index];
         if len > 0 {
-            zero_user(process, block, pe::TLS_TEMPLATE_MAX as usize);
-            copy_to_user(process, block, &state.tls_templates[index][..len]);
+            let template: &[u8] = if is_exe {
+                &state.exe_tls_template
+            } else {
+                &state.tls_templates[index]
+            };
+            zero_user(process, block, template.len());
+            copy_to_user(process, block, &template[..len]);
             put_u64(
                 process,
                 pe::teb_address(thread) + 0x1800 + index as u64 * 8,

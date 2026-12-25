@@ -277,6 +277,7 @@ struct State {
     exe_image_size: u64,
     exe_entry: u64,
     exe_tls_index: u32,
+    exe_tls_template: [u8; pe::EXE_TLS_TEMPLATE_MAX as usize],
     exe_tls_callbacks: u64,
     exe_exception_rva: u64,
     exe_exception_size: u64,
@@ -337,6 +338,7 @@ const EMPTY: State = State {
     clipboard_open: false,
     reg_names: [[0; 32]; 8], reg_lens: [0; 8], reg_count: 0, com_count: 0,
     exe_image_size: 0, exe_entry: 0, exe_tls_index: pe::NO_TLS_INDEX,
+    exe_tls_template: [0; pe::EXE_TLS_TEMPLATE_MAX as usize],
     exe_tls_callbacks: 0, exe_exception_rva: 0, exe_exception_size: 0,
     dll_deps: [[0; 8]; pe::MAX_DLLS], dll_dep_counts: [0; pe::MAX_DLLS],
     delay_entries: [pe::NO_DELAY; pe::MAX_DELAY_ENTRIES], delay_count: 0,
@@ -452,6 +454,7 @@ pub fn begin_process(slot: usize, path: &[u8], loaded: &pe::Loaded, arena_pages:
     state.exe_image_size = loaded.image_size;
     state.exe_entry = loaded.exe_entry;
     state.exe_tls_index = loaded.exe_tls_index;
+    state.exe_tls_template = loaded.exe_tls_template;
     state.exe_tls_callbacks = loaded.exe_tls_callbacks;
     state.exe_exception_rva = loaded.exe_exception_rva;
     state.exe_exception_size = loaded.exe_exception_size;

@@ -41,6 +41,7 @@ mod write;
 pub use write::{
     copy_file, copy_folder, create_dir, delete_account, delete_file, delete_folder, file_size,
     flush_writes, folder_copy_check, folder_delete_check, folder_move_check, free_space, rename,
+    read_archive_source, write_new_file,
     store_install, store_remove, validate_new_name, trash_check, trash_delete, trash_empty, trash_file, trash_list,
     trash_restore, writable, write_account, write_at, write_file, write_screenshot, TrashItem,
     MAX_STREAM_FILE, MAX_TRASH, NO_TRASH_ITEM,

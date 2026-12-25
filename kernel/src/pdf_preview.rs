@@ -1,0 +1,340 @@
+//! A bounded, read-only first-page text-operator preview, not a PDF renderer.
+//! Classic single-revision xref tables, ordinary page trees, direct or indirect
+//! stream lengths, unfiltered or zlib /FlateDecode page content. ASCII strings
+//! in BT/ET Tj, TJ, ' and " are extracted in stream order; font encodings,
+//! positioning, images, XObjects, encryption and rendering are not supported.
+//! Never executes anything from a PDF. All input and scratch are caller-bounded.
+
+use super::browser;
+pub const MAX_PDF: usize = 256 * 1024;
+pub const MAX_CONTENT: usize = 64 * 1024;
+const MAX_OBJS: usize = 1024;
+const BAD: &str = "PDF preview refused: damaged or unsupported PDF structure.";
+const UNSUPPORTED: &str = "PDF preview: xref streams, encryption or incremental revisions are unsupported.";
+const STREAM: &str = "PDF preview: unsupported or damaged page content stream.";
+const LIMIT: &str = "PDF preview: first-page content or extracted text exceeds its limit.";
+type R<T> = Result<T, &'static str>;
+
+fn white(b: u8) -> bool { matches!(b, 0 | 9 | 10 | 12 | 13 | 32) }
+fn delim(b: u8) -> bool { white(b) || b"()<>[]{}/%".contains(&b) }
+fn number(b: &[u8]) -> R<usize> {
+    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) { return Err(BAD) }
+    b.iter().try_fold(0usize, |n, &d| n.checked_mul(10)?.checked_add((d-b'0') as usize)).ok_or(BAD)
+}
+fn hex(b: u8) -> R<u8> {
+    match b { b'0'..=b'9'=>Ok(b-b'0'),b'A'..=b'F'=>Ok(b-b'A'+10),b'a'..=b'f'=>Ok(b-b'a'+10),_=>Err(BAD) }
+}
+#[derive(Clone, Copy)]
+struct Lex<'a> { b: &'a [u8], at: usize }
+impl<'a> Lex<'a> {
+    fn new(b: &'a [u8]) -> Self { Self{b,at:0} }
+    fn skip(&mut self) {
+        while let Some(&c)=self.b.get(self.at) {
+            if white(c) { self.at+=1; }
+            else if c==b'%' {
+                while let Some(&x)=self.b.get(self.at) {
+                    if x==b'\r'||x==b'\n' { break }
+                    self.at+=1;
+                }
+            } else { break }
+        }
+    }
+    fn next(&mut self) -> R<&'a [u8]> {
+        self.skip();
+        let start=self.at;
+        let c=*self.b.get(self.at).ok_or(BAD)?;
+        self.at+=1;
+        match c {
+            b'(' => {
+                let mut depth=1;
+                while depth!=0 {
+                    let d=*self.b.get(self.at).ok_or(BAD)?; self.at+=1;
+                    match d {
+                        b'\\' => { let d=*self.b.get(self.at).ok_or(BAD)?; self.at+=1;
+                            if d==b'\r' && self.b.get(self.at)==Some(&b'\n') { self.at+=1; } }
+                        b'(' => { depth+=1; if depth>32 { return Err(BAD) } }
+                        b')' => depth-=1, _=>{}
+                    }
+                }
+            }
+            b'<' => {
+                if self.b.get(self.at)==Some(&b'<') { self.at+=1 }
+                else {
+                    while let Some(&d)=self.b.get(self.at) {
+                        self.at+=1;
+                        if d==b'>' { return Ok(&self.b[start..self.at]) }
+                        if !white(d) { hex(d)?; }
+                    }
+                    return Err(BAD)
+                }
+            }
+            b'>' => { if self.b.get(self.at)!=Some(&b'>') { return Err(BAD) } self.at+=1; }
+            b'[' | b']' => {},
+            b')' | b'{' | b'}' => return Err(BAD),
+            _ => {
+                while self.b.get(self.at).is_some_and(|&x| !delim(x)) { self.at+=1; }
+                if c==b'/' && self.b[start..self.at].contains(&b'#') { return Err(BAD) }
+            }
+        }
+        Ok(&self.b[start..self.at])
+    }
+    fn expect(&mut self, expected: &[u8]) -> R<()> { if self.next()?==expected { Ok(()) } else { Err(BAD) } }
+    fn value(&mut self, depth: usize) -> R<&'a [u8]> {
+        if depth>16 { return Err(BAD) }
+        self.skip();
+        let start=self.at;
+        let tok=self.next()?;
+        match tok {
+            b"<<" => loop {
+                let key=self.next()?;
+                if key==b">>" { break }
+                if key.len()<2 || key[0]!=b'/' { return Err(BAD) }
+                self.value(depth+1)?;
+            },
+            b"[" => loop {
+                let mut look=*self;
+                if look.next()?==b"]" { *self=look; break }
+                self.value(depth+1)?;
+            },
+            b"]" | b">>" => return Err(BAD),
+            _ if number(tok).is_ok() => {
+                let mut look=*self;
+                if look.next().ok().and_then(|x| number(x).ok()).is_some()
+                    && look.next().ok()==Some(b"R".as_slice()) { *self=look; }
+            }
+            _=>{}
+        }
+        Ok(&self.b[start..self.at])
+    }
+}
+fn dict_get<'a>(dict: &'a [u8], name: &[u8]) -> R<Option<&'a [u8]>> {
+    let mut p=Lex::new(dict); p.expect(b"<<")?;
+    let mut found=None;
+    loop {
+        let key=p.next()?;
+        if key==b">>" { return Ok(found) }
+        if key.len()<2 || key[0]!=b'/' { return Err(BAD) }
+        let v=p.value(1)?;
+        if key==name {
+            if found.is_some() { return Err(BAD) }
+            found=Some(v);
+        }
+    }
+}
+fn field<'a>(dict: &'a [u8], name:&[u8])->R<&'a [u8]> { dict_get(dict,name)?.ok_or(BAD) }
+type Ref=(usize,usize);
+fn reference(b:&[u8])->R<Ref>{
+    let mut p=Lex::new(b);
+    let obj=number(p.next()?)?; let gen=number(p.next()?)?;
+    p.expect(b"R")?; p.skip(); if p.at!=b.len() { return Err(BAD) }
+    Ok((obj,gen))
+}
+#[derive(Clone,Copy)]
+struct Xref { offset: usize, generation: usize, seen: bool }
+const NONE:Xref=Xref{offset:0,generation:0,seen:false};
+
+struct Pdf<'a> { data:&'a [u8], objects:[Xref;MAX_OBJS], root:Ref }
+impl<'a> Pdf<'a> {
+    fn parse(data:&'a [u8]) -> R<Self> {
+        if data.len()>MAX_PDF || !data.starts_with(b"%PDF-") { return Err(BAD) }
+        let e=data.iter().rposition(|&x|!white(x)).ok_or(BAD)?+1;
+        let body=&data[..e];
+        let tail=body.strip_suffix(b"%%EOF").ok_or(BAD)?;
+        let start=tail.windows(9).rposition(|w|w==b"startxref").ok_or(BAD)?;
+        let mut end=Lex::new(&tail[start+9..]);
+        let xref=number(end.next()?)?;
+        end.skip();
+        if end.at!=end.b.len() || xref<8 || xref>=start {return Err(BAD)}
+        let mut p=Lex::new(&body[xref..start]);
+        if p.expect(b"xref").is_err() { return Err(UNSUPPORTED) }
+        let mut objects=[NONE;MAX_OBJS];
+        loop {
+            let tok=p.next()?;
+            if tok==b"trailer" { break }
+            let base=number(tok)?;
+            let count=number(p.next()?)?;
+            if count==0 || base.checked_add(count).filter(|&x|x<=MAX_OBJS).is_none(){return Err(BAD)}
+            for slot in &mut objects[base..base+count] {
+                if slot.seen {return Err(BAD)}
+                let off=number(p.next()?)?;
+                let generation=number(p.next()?)?;
+                if generation>65535 {return Err(BAD)}
+                let status=p.next()?;
+                *slot=match status {
+                    b"n" if (8..xref).contains(&off)=>Xref{offset:off,generation,seen:true},
+                    b"f"=>Xref{offset:0,generation,seen:true},
+                    _=>return Err(BAD)
+                };
+            }
+        }
+        let trailer=p.value(0)?;
+        if dict_get(trailer,b"/Encrypt")?.is_some() || dict_get(trailer,b"/Prev")?.is_some()
+                || dict_get(trailer,b"/XRefStm")?.is_some() {return Err(UNSUPPORTED)}
+        let size=number(field(trailer,b"/Size")?)?;
+        if size==0 || size>MAX_OBJS || objects[size..].iter().any(|x|x.seen) {return Err(BAD)}
+        if objects[0].offset!=0 {return Err(BAD)}
+        let root=reference(field(trailer,b"/Root")?)?;
+        p.skip(); if p.at!=p.b.len() {return Err(BAD)}
+        Ok(Self{data:&data[..xref],objects,root})
+    }
+    fn object(&self,(id,gen):Ref)->R<(&'a [u8],Lex<'a>)>{
+        let slot=self.objects.get(id).ok_or(BAD)?;
+        if !slot.seen || slot.offset==0 || slot.generation!=gen || id==0 {return Err(BAD)}
+        let mut p=Lex::new(&self.data[slot.offset..]);
+        // No leading whitespace is accepted at the xref offset.
+        if white(p.b[0]) || number(p.next()?)?!=id || number(p.next()?)?!=gen {return Err(BAD)}
+        p.expect(b"obj")?; let obj=p.value(0)?; Ok((obj,p))
+    }
+    fn plain(&self,r:Ref)->R<&'a [u8]>{
+        let (obj,mut p)=self.object(r)?;p.expect(b"endobj")?;Ok(obj)
+    }
+    fn first_page(&self)->R<&'a [u8]>{
+        let root=self.plain(self.root)?;
+        if field(root,b"/Type")?!=b"/Catalog"{return Err(BAD)}
+        let mut page=reference(field(root,b"/Pages")?)?;
+        for _ in 0..16 {
+            let dict=self.plain(page)?;
+            match field(dict,b"/Type")? {
+                b"/Page"=>return Ok(dict),
+                b"/Pages"=>{
+                    let mut kids=Lex::new(field(dict,b"/Kids")?); kids.expect(b"[")?;
+                    page=reference(kids.value(0)?)?;
+                }
+                _=>return Err(BAD)
+            }
+        }
+        Err(BAD)
+    }
+    fn content(&self,r:Ref)->R<(&'a [u8],bool)>{
+        let (dict,mut p)=self.object(r)?;
+        let len=field(dict,b"/Length")?;
+        let n=if let Ok(n)=number(len) { n } else {number(self.plain(reference(len)?)?)?};
+        if n>MAX_CONTENT {return Err(LIMIT)}
+        if dict_get(dict,b"/DecodeParms")?.is_some() {return Err(STREAM)}
+        let deflate=match dict_get(dict,b"/Filter")? {
+            None=>false,Some(b"/FlateDecode")=>true,_=>return Err(STREAM)
+        };
+        p.expect(b"stream")?;
+        match p.b.get(p.at..p.at+2) {
+            Some(b"\r\n")=>p.at+=2,_ if p.b.get(p.at)==Some(&b'\n')=>p.at+=1,_=>return Err(STREAM)
+        }
+        let bytes=p.b.get(p.at..p.at+n).ok_or(STREAM)?;
+        p.at+=n; p.expect(b"endstream")?;p.expect(b"endobj")?;
+        Ok((bytes,deflate))
+    }
+}
+fn zlib_decode(input:&[u8],out:&mut [u8])->R<usize>{
+    if input.len()<6 || input[0]&15!=8 || input[0]>>4>7
+        || (u16::from_be_bytes([input[0],input[1]]))%31!=0 || input[1]&32!=0 {return Err(STREAM)}
+    let n=browser::inflate_raw(&input[2..input.len()-4],out).map_err(|_|STREAM)?;
+    let (mut a,mut b)=(1u32,0u32);
+    for &v in &out[..n]{a=(a+v as u32)%65521;b=(b+a)%65521;}
+    let got=u32::from_be_bytes(input[input.len()-4..].try_into().map_err(|_|STREAM)?);
+    if got!=(b<<16|a){return Err(STREAM)}
+    Ok(n)
+}
+struct Text<'a>{out:&'a mut[u8],len:usize}
+impl<'a> Text<'a>{
+    fn emit(&mut self,c:u8)->R<()> {
+        if self.len>=self.out.len(){return Err(LIMIT)}
+        self.out[self.len]=if matches!(c,b'\n'|32..=126){c}else{b'?'};
+        self.len+=1;Ok(())
+    }
+    fn line(&mut self)->R<()> {if self.len>0 && self.out[self.len-1]!=b'\n'{self.emit(b'\n')?} Ok(())}
+    fn string(&mut self,tok:&[u8])->R<()> {
+        let b=tok.get(1..tok.len().checked_sub(1).ok_or(BAD)?).ok_or(BAD)?;
+        if tok[0]==b'<'{
+            let mut high=None;
+            for &c in b{
+                if white(c){continue}
+                let d=hex(c)?;
+                if let Some(h)=high.take(){self.emit(h<<4|d)?}else{high=Some(d)}
+            }
+            if let Some(h)=high{self.emit(h<<4)?}
+            return Ok(())
+        }
+        if tok[0]!=b'(' { return Err(BAD) }
+        let mut i=0;
+        while i<b.len(){
+            let c=b[i];i+=1;
+            if c!=b'\\' {self.emit(if c==b'\r'{b'\n'}else{c})?;continue}
+            let d=*b.get(i).ok_or(BAD)?;i+=1;
+            match d{
+                b'n'=>self.emit(b'\n')?,b'r'=>self.emit(b'\n')?,b't'|b'b'|b'f'=>self.emit(b' ')?,
+                b'\n'=>{},b'\r'=>{if b.get(i)==Some(&b'\n'){i+=1}},
+                b'0'..=b'7'=>{
+                    let mut v=(d-b'0') as u16;
+                    for _ in 0..2{
+                        if let Some(&x @ b'0'..=b'7')=b.get(i){v=v*8+(x-b'0') as u16;i+=1;}else{break}
+                    }
+                    self.emit(v as u8)?
+                }
+                _=>self.emit(d)?
+            }
+        }
+        Ok(())
+    }
+    fn array(&mut self,arr:&[u8])->R<()>{
+        let mut p=Lex::new(arr);p.expect(b"[")?;
+        loop{
+            let t=p.next()?;
+            if t==b"]"{return Ok(())}
+            if t.starts_with(b"(")||(t.starts_with(b"<")&&!t.starts_with(b"<<")){self.string(t)?}
+            else if !t.iter().all(|&c|c.is_ascii_digit()||b"+-.".contains(&c)){return Err(STREAM)}
+        }
+    }
+    fn stream(&mut self,data:&[u8])->R<()>{
+        let mut p=Lex::new(data);
+        let mut last=&b""[..];let mut in_text=false;
+        loop{
+            p.skip();if p.at==p.b.len(){break}
+            let before=p;
+            let t=p.next()?;
+            match t{
+                b"BI"=>return Err(STREAM), // inline image has its own binary lexer
+                b"BT"=>{if in_text{return Err(STREAM)}in_text=true;last=b""}
+                b"ET"=>{if !in_text{return Err(STREAM)}in_text=false;self.line()?;last=b""}
+                b"Tj"|b"'"|b"\"" if in_text=>{
+                    if t!=b"Tj"{self.line()?}
+                    self.string(last)?;self.line()?;last=b"";
+                }
+                b"TJ" if in_text=>{
+                    self.array(last)?;self.line()?;last=b"";
+                }
+                b"["|b"<<"=>{
+                    p=before;last=p.value(0)?;
+                }
+                _=>last=t,
+            }
+        }
+        if in_text{return Err(STREAM)}
+        Ok(())
+    }
+}
+
+/// Only on success may the caller show bytes. Errors are deliberately
+/// fail-closed, including a damaged zlib checksum or partial extraction.
+pub fn first_page_text(data:&[u8],scratch:&mut [u8],out:&mut [u8])->R<usize>{
+    if scratch.len()<MAX_CONTENT{return Err(LIMIT)}
+    let pdf=Pdf::parse(data)?;
+    let page=pdf.first_page()?;
+    let mut text=Text{out,len:0};
+    let Some(contents)=dict_get(page,b"/Contents")? else{return Ok(0)};
+    let mut total=0usize;
+    let mut extract=|r|->R<()> {
+        let (stream,compressed)=pdf.content(r)?;
+        let bytes=if compressed{let n=zlib_decode(stream,&mut scratch[..MAX_CONTENT])?;&scratch[..n]}else{stream};
+        total=total.checked_add(bytes.len()).filter(|&n|n<=MAX_CONTENT).ok_or(LIMIT)?;
+        text.stream(bytes)
+    };
+    if contents.starts_with(b"["){
+        let mut p=Lex::new(contents);p.expect(b"[")?;
+        for _ in 0..16{
+            let mut peek=p;
+            if peek.next()?==b"]" {return Ok(text.len)}
+            extract(reference(p.value(0)?)?)?;
+        }
+        if p.next()?!=b"]"{return Err(LIMIT)}
+    } else {extract(reference(contents)?)?;}
+    Ok(text.len)
+}

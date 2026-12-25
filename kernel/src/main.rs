@@ -124,6 +124,7 @@ mod media;
 mod net;
 mod nvme;
 mod pe;
+mod pdf_preview;
 mod power;
 mod roots;
 mod rtc;

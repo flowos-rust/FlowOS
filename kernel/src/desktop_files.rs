@@ -78,7 +78,9 @@
 //! real WM_DROPFILES when it asked with DragAcceptFiles (at most
 //! sixteen, sources proved again, protected places never), and
 //! moves no file; a program that never asked cancels in words.
-//! Preview, Edit, Rename, Run and Extract stay one-file doors and
+//! Create ZIP takes up to 16 marked plain files and writes one checked
+//! archive in the other pane; Preview, Edit, Rename, Run and Extract
+//! stay one-file doors and
 //! say so instead of quietly using the last row touched.
 //!
 //! The guards did not move for the new shape.  Writing is FLOWDATA
@@ -90,7 +92,8 @@
 //! replacing it, a folder tree holds at most 128 entries with no
 //! protected code inside (16 MiB copied), and a folder listing
 //! holds at most 128 entries.  The one
-//! archive shape is archive.rs's: stored and DEFLATE ZIP, every
+//! archive shape is archive.rs's: stored and DEFLATE ZIP, now also
+//! created with bounded fixed-Huffman DEFLATE and stored fallback; every
 //! entry decompressed and CRC-checked whole before anything is
 //! written, paths and ZIP64 named as missing.
 
@@ -138,6 +141,23 @@ fn fx_status_ar(en: &str) -> Option<&'static str> {
         FX_COPY_BIG => "النسخ من D: حدّه 32 MiB للملف؛ هاد أكبر، وما اننسخ شي.",
         FX_COPY_NAME => "هالاسم ما بينكتب على C: (الطويل والعربي حتى 128 بايت تمام)؛ ما اننسخ ولا استُبدل شي.",
         FX_NO_NTFS => "ما في قرص NTFS مركّب، فما في D: ينعرض.",
+        "Select plain files first; Create ZIP writes to the other pane." => "حدد ملفات أولاً؛ إنشاء ZIP يكتب الأرشيف في اللوحة الثانية.",
+        "ZIP refused: 1 to 16 files only" => "ZIP: اختر من ملف واحد إلى 16 ملفاً فقط.",
+        "ZIP refused: protected code, account files and folders are not archived" => "ZIP: المجلدات وكود النظام وملف الحساب محمية ولا تُضاف.",
+        "ZIP refused: entry larger than 2 MiB" => "ZIP: أكبر ملف مسموح به حجمه 2 ميجابايت.",
+        "ZIP refused: every name must be one plain 8.3 file, no paths" => "ZIP: الأسماء القصيرة 8.3 فقط، بدون مسارات.",
+        "ZIP refused: duplicate names" => "ZIP: أسماء الملفات مكررة.",
+        "ZIP refused: over 8 MiB decompressed together" => "ZIP: الحجم الإجمالي قبل الضغط أكثر من 8 ميجابايت.",
+        "ZIP refused: archive exceeds 512 KiB" => "ZIP: حجم الأرشيف أكثر من 512 كيلوبايت.",
+        "ZIP refused: archive names ARCHIVE through ARCHIVE9 are all taken" => "ZIP: أسماء الأرشيفات المتاحة مستخدمة، اختر مجلداً آخر.",
+        "ZIP refused: input file not found" => "ZIP: ملف المصدر غير موجود.",
+        "ZIP refused: input size changed or is out of bounds" => "ZIP: حجم ملف المصدر تغيّر أو تجاوز الحد.",
+        "ZIP refused: corrupt input cluster chain" => "ZIP: بيانات ملف المصدر تالفة.",
+        "ZIP refused: disk read failed" | "ZIP refused: short read, nothing used" => "ZIP: تعذرت قراءة ملف المصدر بالكامل.",
+        "ZIP written, but disk read-back failed; not verified" => "ZIP: تمت الكتابة لكن لم ينجح التحقق من القراءة.",
+        "ZIP created and verified in the other pane. Rename it if desired." => "تم إنشاء ZIP والتحقق منه في اللوحة الثانية. يمكنك إعادة تسميته.",
+        "ZIP extracted to the other pane and flushed." => "تم فك ضغط ZIP في اللوحة الثانية وحفظ الملفات.",
+        "Select a file first; Extract ZIP works on one file." => "حدد ملف ZIP واحداً أولاً لفك ضغطه.",
         _ => return None,
     })
 }
@@ -426,7 +446,7 @@ fn paste_rect(w: Window) -> (i32, i32, i32, i32) {
 }
 
 /// Preview, Edit, New Folder, Rename, Delete, Copy, Move, then the
-/// one conditional place: Run program or Extract ZIP.
+/// one conditional place: Run program, Extract ZIP or Create ZIP.
 fn action_rect(w: Window, i: usize) -> (i32, i32, i32, i32) {
     const PLACES: [(i32, i32); 8] = [
         (16, 92),
@@ -1097,7 +1117,7 @@ impl Desktop {
 
     fn fx_selected_is_zip(&self) -> bool {
         self.fx_drive(self.fx_active()) == 0
-            && self.fx_marked_count(self.fx_active()) <= 1
+            && self.fx_marked_count(self.fx_active()) == 1
             && self.fx_selected(self.fx_active())
             .is_some_and(|e| !e.directory && has_extension(&e.name[..e.name_len], b"ZIP"))
     }
@@ -1251,6 +1271,35 @@ impl Desktop {
                     self.fx_preview_note = "Nothing was extracted.";
                 }
             }
+        } else if has_extension(name, b"PDF") {
+            // Separate bounded static buffers, used only by the desktop task.
+            // The page content is text operators, not a raster/document editor.
+            if entry.size > pdf_preview::MAX_PDF as u64 {
+                self.fx_preview_text(b"PDF preview: files up to 256 KiB only.\n");
+            } else {
+                static mut PDF: [u8; pdf_preview::MAX_PDF] = [0; pdf_preview::MAX_PDF];
+                static mut CONTENT: [u8; pdf_preview::MAX_CONTENT] = [0; pdf_preview::MAX_CONTENT];
+                let file = unsafe { &mut *core::ptr::addr_of_mut!(PDF) };
+                let content = unsafe { &mut *core::ptr::addr_of_mut!(CONTENT) };
+                let data = &mut file[..entry.size as usize];
+                let got = if self.fx_preview_drive == 1 {
+                    disk(|| storage::ntfs_read_at(&out[..n], 0, data))
+                } else {
+                    disk(|| storage::read_file(&out[..n], data))
+                };
+                if got != Some(data.len()) {
+                    self.fx_preview_text(b"PDF preview: disk read incomplete; no text claimed.\n");
+                } else {
+                    let header = b"PDF first-page text operators (ASCII only)\n\n";
+                    self.preview[..header.len()].copy_from_slice(header);
+                    match pdf_preview::first_page_text(data, content, &mut self.preview[header.len()..]) {
+                        Ok(0) => self.fx_preview_text(b"No supported text operators on the first page.\nScanned or non-ASCII PDFs need a full PDF renderer.\n"),
+                        Ok(len) => self.preview_len = header.len() + len,
+                        Err(why) => self.fx_preview_text(why.as_bytes()),
+                    }
+                }
+            }
+            self.fx_preview_note = "Text operators only; not rendered, edited or saved.";
         } else if has_extension(name, b"EXE")
             || has_extension(name, b"EFI")
             || has_extension(name, b"DLL")
@@ -3222,6 +3271,107 @@ impl Desktop {
         );
     }
 
+    /// Build one interoperable ZIP in RAM, validate it with our own
+    /// reader (including every CRC), then create a fresh file in the
+    /// other pane. No disk name is touched until all input is read and
+    /// checked. The entire disk operation holds the existing lock, so
+    /// the UI listing, scratch buffers and no-replacement door cannot
+    /// interleave with other file operations.
+    fn fx_create_archive(&mut self) {
+        let pane = self.fx_active();
+        let other = 1 - pane;
+        if self.fx_drive(pane) == 1 || self.fx_drive(other) == 1 {
+            self.files_status = FX_RO;
+            return;
+        }
+        let mut rows = [0; storage::MAX_LISTED];
+        let count = self.fx_marked_rows(pane, &mut rows);
+        if count == 0 {
+            self.files_status = "Select plain files first; Create ZIP writes to the other pane.";
+            return;
+        }
+        if count > archive::MAX_ENTRIES {
+            self.files_status = "ZIP refused: 1 to 16 files only";
+            return;
+        }
+        let result = disk(|| -> Result<(), &'static str> {
+            static mut ZIP: [u8; archive::MAX_ARCHIVE] = [0; archive::MAX_ARCHIVE];
+            static mut HASH: [u32; archive::ZIP_HASH_SLOTS] = [0; archive::ZIP_HASH_SLOTS];
+            let zip = unsafe { &mut *ptr::addr_of_mut!(ZIP) };
+            let hash = unsafe { &mut *ptr::addr_of_mut!(HASH) };
+            let input = archive_scratch();
+            let mut target = [0u8; 384];
+            let mut target_len = 0;
+            // The output can live in the input folder too. Never
+            // replace even an existing folder or another ZIP; choose
+            // the first free name and check again inside the writer.
+            for i in 0..=9 {
+                let mut name = *b"ARCHIVE0.ZIP";
+                let name = if i == 0 { b"ARCHIVE.ZIP".as_slice() } else {
+                    name[7] = b'0' + i;
+                    &name[..]
+                };
+                let n = self.fx_path(other, name, &mut target);
+                if storage::path_info(&target[..n]).is_none() {
+                    target_len = n;
+                    break;
+                }
+            }
+            if target_len == 0 {
+                return Err("ZIP refused: archive names ARCHIVE through ARCHIVE9 are all taken");
+            }
+            let target = &target[..target_len];
+            let mut builder = archive::ZipBuilder::new(zip);
+            for &row in &rows[..count] {
+                let entry = self.fx_entries[pane][row];
+                if entry.directory || entry.truncated || Self::fx_protected(&entry) {
+                    return Err("ZIP refused: protected code, account files and folders are not archived");
+                }
+                if entry.size > archive::MAX_ENTRY as u64 {
+                    return Err("ZIP refused: entry larger than 2 MiB");
+                }
+                let name = &entry.name[..entry.name_len];
+                let mut path = [0u8; 384];
+                let n = self.fx_path(pane, name, &mut path);
+                let read = storage::read_archive_source(&path[..n], entry.size as usize, input)?;
+                builder.add_file(name, &input[..read], hash)?;
+            }
+            let zip_len = builder.finish()?;
+            let bytes = &zip[..zip_len];
+            let mut checked = [archive::NO_ENTRY; archive::MAX_ENTRIES];
+            if archive::parse(bytes, &mut checked, input)? != count {
+                return Err("ZIP refused: generated file count did not match");
+            }
+            // write_new_file refuses collisions itself; the original
+            // source files remain untouched (even if output fails).
+            storage::write_new_file(target, bytes)?;
+            if storage::file_size(target) != Some(zip_len as u32)
+                || storage::read_file(target, &mut input[..zip_len]) != Some(zip_len)
+                || &input[..zip_len] != bytes
+            {
+                return Err("ZIP written, but disk read-back failed; not verified");
+            }
+            serial::write(b"files: created ZIP ");
+            serial::write(target);
+            serial::write(b" files=");
+            serial::num(count as u64);
+            serial::write(b" bytes=");
+            serial::num(zip_len as u64);
+            serial::write(b", parsed and read back\n");
+            Ok(())
+        });
+        self.files_status = match result {
+            Ok(()) => "ZIP created and verified in the other pane. Rename it if desired.",
+            Err(why) => {
+                serial::write(b"files: ");
+                serial::write(why.as_bytes());
+                serial::write(b"\n");
+                why
+            }
+        };
+        self.refresh_files();
+    }
+
     /// Extract one checked ZIP into the other pane.  The
     /// archive is checked whole first (archive.rs), then every
     /// target name is checked free and writable before the first
@@ -3230,6 +3380,10 @@ impl Desktop {
     /// writes themselves can leave the earlier files, and the
     /// status says that instead of claiming all-or-nothing.
     fn fx_extract(&mut self) {
+        if !self.fx_selected_is_zip() {
+            self.files_status = "Select a file first; Extract ZIP works on one file.";
+            return;
+        }
         let pane = self.fx_active();
         let other = 1 - pane;
         if self.fx_drive(pane) == 1 || self.fx_drive(other) == 1 {
@@ -3287,7 +3441,7 @@ impl Desktop {
                 Err(why) => { self.files_status = why; return; }
             };
             let data = &scratch[..n];
-            if let Err(why) = disk(|| storage::write_file(&target[..t], data)) {
+            if let Err(why) = disk(|| storage::write_new_file(&target[..t], data)) {
                 serial::write(b"files: ZIP extraction stopped: ");
                 serial::write(why.as_bytes());
                 serial::write(b"\n");
@@ -4147,6 +4301,8 @@ impl Desktop {
                         self.launch_selected_hello();
                     } else if self.fx_selected_is_zip() {
                         self.fx_extract();
+                    } else if self.fx_marked_count(self.fx_active()) > 0 {
+                        self.fx_create_archive();
                     }
                 }
             }
@@ -4994,6 +5150,8 @@ impl Desktop {
             self.chip(c, x, y, bw, "Run program", "تشغيل البرنامج", true);
         } else if self.fx_selected_is_zip() {
             self.chip(c, x, y, bw, "Extract ZIP", "استخراج ZIP", true);
+        } else if self.fx_marked_count(pane) > 0 {
+            self.chip(c, x, y, bw, "Create ZIP", "إنشاء ZIP", true);
         }
         self.draw_fx_drag(c, w);
         if self.fx_preview_open {

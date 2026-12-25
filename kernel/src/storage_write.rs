@@ -103,6 +103,8 @@ const MAX_SCREENSHOT_CLUSTERS: usize = 16 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Door {
     Normal,
+    // Same narrow permissions as Normal, but creates a new name only.
+    NewFile,
     Account,
     Store,
     /// The trash doors at the bottom of this file only: fixed
@@ -1085,6 +1087,9 @@ impl State {
         let scan = self.scan_dir(parent, name)?;
         let existing = scan.found;
         if let Some(entry) = existing {
+            if door == Door::NewFile {
+                return Err("conflict: that name already exists; nothing replaced");
+            }
             if entry.attributes & 0x10 != 0 {
                 return Err("that is a folder, not a file");
             }
@@ -1932,6 +1937,44 @@ pub fn write_file(path: &[u8], data: &[u8]) -> Done {
         super::note_change(path);
     }
     result
+}
+
+/// Archive writes use this door rather than the editable-file door.
+/// The directory scan in write_file_inner rejects both long-name and
+/// short-name alias collisions, even when a prior listing was stale.
+pub fn write_new_file(path: &[u8], data: &[u8]) -> Done {
+    let result = state()?.write_file_inner(path, data, Door::NewFile);
+    if result.is_ok() {
+        super::note_change(path);
+    }
+    result
+}
+
+/// Archive input is narrower than the ordinary read_file door: no
+/// protected program, account, root-store or trashed files, even
+/// when accessed by a short alias. Read exactly the size listed.
+pub fn read_archive_source(path: &[u8], expected: usize, out: &mut [u8])
+    -> Result<usize, &'static str>
+{
+    guard_root_places(path, Door::Normal)?;
+    let state = state()?;
+    let entry = state.lookup(path).ok_or("ZIP refused: input file not found")?;
+    if entry.info.directory || protected(&entry.info.name[..entry.info.name_len], Some(&entry.short))
+        || account_short(&entry.short) || is_account_path(path) || is_trash_path(path)
+    {
+        return Err("ZIP refused: protected code, account files and folders are not archived");
+    }
+    let size = entry.info.size as usize;
+    if size != expected || size > out.len() {
+        return Err("ZIP refused: input size changed or is out of bounds");
+    }
+    if size > 0 && state.chain_len(entry.cluster)? < size.div_ceil(state.cluster_bytes()) {
+        return Err("ZIP refused: corrupt input cluster chain");
+    }
+    if size == 0 { return Ok(0); }
+    let got = state.read_at(path, 0, &mut out[..size]).ok_or("ZIP refused: disk read failed")?;
+    if got != size { return Err("ZIP refused: short read, nothing used"); }
+    Ok(got)
 }
 
 /// One chunk at an offset into an existing file, up to

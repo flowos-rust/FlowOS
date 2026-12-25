@@ -2737,7 +2737,7 @@ impl Desktop {
             .s(", plays ")
             .n(s.plays);
         self.push_line(b.as_str().as_bytes());
-        self.push_line(b"beep [Hz] [ms]   play <file.WAV>  (PCM16, 256 KiB at most)");
+        self.push_line(b"beep [Hz] [ms]   play <file.WAV/MP3>");
     }
 
     fn played_line(&mut self, what: &str, result: Result<audio::Played, &'static str>) {
@@ -3118,13 +3118,13 @@ impl Desktop {
             self.push_line(b"certcheck <host> <leaf.DER> <anchor.DER> [inter.DER]  (offline)");
             self.push_line(b"disks  usb  gpu  date  ticks  about  clear");
             self.push_line(b"lang ar|en  (system)   kbd ar|en  (keyboard only, like F2)");
-            self.push_line(b"power  sound  beep [Hz] [ms]  play <WAV>  shutdown  reboot");
+            self.push_line(b"power  sound  beep [Hz] [ms]  play <WAV/MP3>  shutdown  reboot");
             self.push_line(b"install [ahciN]  (QEMU only: blank AHCI, language, two phrases)");
             self.push_line(b"lock  (the account lock screen; make the account in Settings)");
             self.push_line(b"scan [file]  (Flow Shield: bounded EICAR + structure check)");
             self.push_line(b"tasks  taskmgr  kill exe  (scheduler table; EXE only)");
             self.push_line(b"notify <text>  notifications [clear]");
-            self.push_line(b"photos  music  video [file]  calendar  (picture viewer, WAV, Motion JPEG video, RTC)");
+            self.push_line(b"photos  music  video [file]  calendar  (picture viewer, WAV/MP3, Motion JPEG video, RTC)");
             self.push_line(b"store [list|install X|remove X confirm]  (local FLOWPKG, SHA-256)");
             self.push_line(b"backup [status|create|verify|restore [confirm]]  (same disk)");
             self.push_line(b"keys: Alt+Tab  Win  Win+D/E/I/L/R/S/V  Win+Tab  Ctrl+Shift+Esc  Alt+F4");
@@ -3310,6 +3310,13 @@ impl Desktop {
                     .n(u.key_reports)
                     .s("  mouse reports ")
                     .n(u.mouse_reports);
+                self.push_line(b.as_str().as_bytes());
+                let mut b = Buf::new();
+                b.s("USB BOT storage: ")
+                    .n(u.storage_detected as u64)
+                    .s(" detected; ")
+                    .n(u.storage_readable as u64)
+                    .s(" read probe passed (not mounted)");
                 self.push_line(b.as_str().as_bytes());
             }
         } else if is(b"gpu") {
@@ -3707,7 +3714,7 @@ impl Desktop {
             }
         } else if is(b"play") {
             if arg.is_empty() {
-                self.push_line(b"play <file.WAV>  (PCM16, 256 KiB at most, try TONE.WAV)");
+                self.push_line(b"play <file.WAV/MP3>  (try TONE.WAV)");
             } else {
                 let result = audio::play_file(arg);
                 self.played_line("played", result);
@@ -14082,6 +14089,12 @@ impl Desktop {
                 .n(u.mice as u64)
                 .s(" mice");
             row(self, "USB HID", "أجهزة USB HID", b.as_str(), &mut y);
+            let mut b = Buf::new();
+            b.n(u.storage_detected as u64)
+                .s(" BOT detected; ")
+                .n(u.storage_readable as u64)
+                .s(" read test passed, not mounted");
+            row(self, "USB storage", "تخزين USB", b.as_str(), &mut y);
         } else {
             row(self, "USB", "USB", "no xHCI controller found", &mut y);
         }
@@ -16499,10 +16512,6 @@ fn has_extension(name: &[u8], extension: &[u8]) -> bool {
 /// The second value says something was left out -- a root past the
 /// listing's 128 entries, or a seventeenth file of this kind --
 /// so the window can say its list is the first of them, not all.
-fn media_root(extension: &[u8], out: &mut [storage::FileInfo; 16]) -> (usize, bool) {
-    media_root_any(&[extension], out)
-}
-
 fn media_root_any(extensions: &[&[u8]], out: &mut [storage::FileInfo; 16]) -> (usize, bool) {
     let mut entries = [NO_FILE; storage::MAX_LISTED];
     let (count, mut more) = disk(|| storage::list_dir_limited(b"", &mut entries));
@@ -17032,17 +17041,17 @@ impl Desktop {
     // ---- Music ----------------------------------------------------------------
 
     fn refresh_music(&mut self) {
-        let (count, more) = media_root(b".WAV", &mut self.music_entries);
+        let (count, more) = media_root_any(&[b".WAV", b".MP3"], &mut self.music_entries);
         self.music_count = count;
         self.music_at = self.music_at.min(count.saturating_sub(1));
         self.music_status = if count == 0 {
-            "No WAV in the FLOWDATA root. PCM16 WAV only, 256 KiB at most."
+            "No WAV/MP3 in the FLOWDATA root."
         } else if more {
-            "First 16 WAVs of the FLOWDATA root; folders are not searched."
+            "First 16 audio files of the FLOWDATA root; folders are not searched."
         } else {
             ""
         };
-        serial::write(b"music: WAVs in the FLOWDATA root=");
+        serial::write(b"music: WAV/MP3 files in the FLOWDATA root=");
         serial::num(count as u64);
         serial::write(b"\n");
     }
@@ -17135,8 +17144,8 @@ impl Desktop {
                 Style::Ui,
                 lx + 18,
                 ly + 20,
-                "No WAV files in the FLOWDATA root.",
-                "ما في ملفات WAV في جذر FLOWDATA.",
+                "No WAV or MP3 files in the FLOWDATA root.",
+                "ما في ملفات WAV أو MP3 في جذر FLOWDATA.",
                 MUTED,
             );
         }
@@ -17205,8 +17214,8 @@ impl Desktop {
             Style::Small,
             w.x + 356,
             w.y + w.h - 58,
-            "PCM16 WAV, 256 KiB; no MP3 or streaming",
-            "WAV PCM16 لحد 256KiB؛ بلا MP3 ولا بث",
+            "WAV 256 KiB; MP3 up to 8 MiB",
+            "WAV لحد 256KiB؛ MP3 لحد 8MiB",
             MUTED,
         );
         if let Some((frames, rate, channels, ticks)) = self.music_played {

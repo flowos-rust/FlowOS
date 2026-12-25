@@ -1,4 +1,4 @@
-//! One deliberately small, original ZIP reader for Files.
+//! One deliberately bounded, original ZIP reader and writer for Files.
 //!
 //! This is not a general unzipper and does not pretend to be one.
 //! It accepts only a single-disk ZIP of at most 512 KiB, with at
@@ -19,6 +19,8 @@
 //! as every other file, so EXE/EFI/DLL and account names are refused
 //! there too.  BZip2, LZMA, AES and every other method are named as
 //! unsupported, never fed to a hopeful decoder.
+//! Creation uses bounded fixed-Huffman compression with STORE fallback;
+//! the resulting ZIP is parsed and CRC-checked before the desktop writes it.
 
 use super::browser;
 
@@ -75,7 +77,8 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// anything is listed as extractable.
 fn plain_83(name: &[u8]) -> bool {
     let (stem, ext) = match name.iter().position(|&b| b == b'.') {
-        Some(i) => (&name[..i], &name[i + 1..]),
+        Some(i) if i + 1 < name.len() => (&name[..i], &name[i + 1..]),
+        Some(_) => return false,
         None => (name, &[][..]),
     };
     if stem.is_empty() || stem.len() > 8 || ext.len() > 3 || ext.contains(&b'.') {
@@ -298,4 +301,254 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
         return Err("ZIP refused: over 8 MiB decompressed together");
     }
     Ok(total)
+}
+
+/// Bounded workspace for a simple fixed-Huffman DEFLATE encoder.
+/// One previous position per hash, avoiding an unbounded search.
+pub const ZIP_HASH_SLOTS: usize = 4096;
+const LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
+    12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+
+struct BitWriter<'a> {
+    out: &'a mut [u8],
+    len: usize,
+    pending: u32,
+    bits: u8,
+}
+
+impl BitWriter<'_> {
+    fn put(&mut self, value: u16, n: u8) -> Option<()> {
+        self.pending |= (value as u32) << self.bits;
+        self.bits += n;
+        while self.bits >= 8 {
+            *self.out.get_mut(self.len)? = self.pending as u8;
+            self.len += 1;
+            self.pending >>= 8;
+            self.bits -= 8;
+        }
+        Some(())
+    }
+
+    fn code(&mut self, canonical: u16, n: u8) -> Option<()> {
+        self.put(canonical.reverse_bits() >> (16 - n), n)
+    }
+
+    fn literal(&mut self, symbol: u16) -> Option<()> {
+        match symbol {
+            0..=143 => self.code(0x30 + symbol, 8),
+            144..=255 => self.code(0x190 + symbol - 144, 9),
+            256..=279 => self.code(symbol - 256, 7),
+            280..=287 => self.code(0xc0 + symbol - 280, 8),
+            _ => None,
+        }
+    }
+
+    fn pair(&mut self, len: usize, dist: usize) -> Option<()> {
+        let i = LENGTH_BASE.iter().rposition(|&base| base <= len)?;
+        self.literal(257 + i as u16)?;
+        self.put((len - LENGTH_BASE[i]) as u16, LENGTH_EXTRA[i])?;
+        let d = DIST_BASE.iter().rposition(|&base| base <= dist)?;
+        self.code(d as u16, 5)?;
+        self.put((dist - DIST_BASE[d]) as u16, DIST_EXTRA[d])
+    }
+
+    fn finish(mut self) -> Option<usize> {
+        if self.bits != 0 {
+            *self.out.get_mut(self.len)? = self.pending as u8;
+            self.len += 1;
+        }
+        Some(self.len)
+    }
+}
+
+fn zip_hash(bytes: &[u8], at: usize) -> usize {
+    let key = ((bytes[at] as u32) << 16) | ((bytes[at + 1] as u32) << 8)
+        | bytes[at + 2] as u32;
+    (key.wrapping_mul(0x1e35_a7bd) >> 20) as usize
+}
+
+/// One final fixed-Huffman DEFLATE block. Greedy matching remembers
+/// only the most recent position with a matching three-byte hash,
+/// checks the actual bytes, caps the distance at 32 KiB and length
+/// at 258, and never advances backwards. None means the bounded
+/// output ran out of room: callers may store the original bytes.
+fn deflate_fixed(bytes: &[u8], out: &mut [u8],
+                 slots: &mut [u32; ZIP_HASH_SLOTS]) -> Option<usize> {
+    slots.fill(0);
+    let mut writer = BitWriter { out, len: 0, pending: 0, bits: 0 };
+    writer.put(3, 3)?; // BFINAL=1, BTYPE=01 (fixed Huffman)
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut len = 0;
+        let mut dist = 0;
+        if at + 3 <= bytes.len() {
+            let hash = zip_hash(bytes, at);
+            let previous = slots[hash];
+            if previous != 0 {
+                let p = (previous - 1) as usize;
+                dist = at - p;
+                if dist <= 32768 {
+                    let max = 258.min(bytes.len() - at);
+                    while len < max && bytes[p + len] == bytes[at + len] {
+                        len += 1;
+                    }
+                }
+            }
+        }
+        if len >= 3 {
+            writer.pair(len, dist)?;
+        } else {
+            writer.literal(bytes[at] as u16)?;
+            len = 1;
+        }
+        // Record every consumed position, including inside matches.
+        for i in at..at + len {
+            if i + 3 <= bytes.len() {
+                slots[zip_hash(bytes, i)] = (i + 1) as u32;
+            }
+        }
+        at += len;
+    }
+    writer.literal(256)?;
+    writer.finish()
+}
+
+fn set16(b: &mut [u8], at: usize, n: u16) {
+    b[at..at + 2].copy_from_slice(&n.to_le_bytes());
+}
+fn set32(b: &mut [u8], at: usize, n: u32) {
+    b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+}
+
+/// One ZIP being assembled wholly in RAM, with the exact same
+/// limits and path rules as the reader. Each file uses actual
+/// fixed-Huffman DEFLATE if smaller, otherwise STORE (including an
+/// empty file). Nothing is sent to disk until finish + parse succeed.
+pub struct ZipBuilder<'a> {
+    out: &'a mut [u8],
+    entries: [Entry; MAX_ENTRIES],
+    count: usize,
+    at: usize,
+    central_size: usize,
+    total: usize,
+}
+
+impl<'a> ZipBuilder<'a> {
+    pub fn new(out: &'a mut [u8]) -> Self {
+        let size = out.len().min(MAX_ARCHIVE);
+        Self { out: &mut out[..size], entries: [NO_ENTRY; MAX_ENTRIES],
+            count: 0, at: 0, central_size: 0, total: 0 }
+    }
+
+    pub fn add_file(&mut self, name: &[u8], data: &[u8],
+                    slots: &mut [u32; ZIP_HASH_SLOTS]) -> Result<(), &'static str> {
+        if self.count == MAX_ENTRIES {
+            return Err("ZIP refused: 1 to 16 files only");
+        }
+        if !plain_83(name) {
+            return Err("ZIP refused: every name must be one plain 8.3 file, no paths");
+        }
+        if self.entries[..self.count].iter().any(|e|
+            e.name[..e.name_len].eq_ignore_ascii_case(name)) {
+            return Err("ZIP refused: duplicate names");
+        }
+        if data.len() > MAX_ENTRY {
+            return Err("ZIP refused: entry larger than 2 MiB");
+        }
+        if data.len() > MAX_TOTAL - self.total {
+            return Err("ZIP refused: over 8 MiB decompressed together");
+        }
+        let next_central = self.central_size + 46 + name.len();
+        let start = self.at + 30 + name.len();
+        // Reserve all central headers and the EOCD now, not after
+        // writing file data, so a successful add cannot strand them.
+        let end = self.out.len().checked_sub(next_central + 22)
+            .filter(|&end| start <= end)
+            .ok_or("ZIP refused: archive exceeds 512 KiB")?;
+        // Limit the compressed candidate to strictly less than the
+        // original size, as well as the space remaining in the ZIP.
+        let dest = &mut self.out[start..end];
+        let limit = dest.len().min(data.len().saturating_sub(1));
+        let (method, stored) = if let Some(n) = deflate_fixed(data, &mut dest[..limit], slots) {
+            (8, n)
+        } else if data.len() <= dest.len() {
+            dest[..data.len()].copy_from_slice(data);
+            (0, data.len())
+        } else {
+            return Err("ZIP refused: archive exceeds 512 KiB");
+        };
+        let crc = crc32(data);
+        let header = &mut self.out[self.at..start];
+        header.fill(0);
+        header[..4].copy_from_slice(b"PK\x03\x04");
+        set16(header, 4, 20); // extract version
+        set16(header, 8, method);
+        set16(header, 12, 33); // Jan 1, 1980 (no source clock claim)
+        set32(header, 14, crc);
+        set32(header, 18, stored as u32);
+        set32(header, 22, data.len() as u32);
+        set16(header, 26, name.len() as u16);
+        header[30..].copy_from_slice(name);
+        let mut entry = NO_ENTRY;
+        entry.name[..name.len()].copy_from_slice(name);
+        entry.name_len = name.len();
+        entry.size = data.len();
+        entry.at = start;
+        entry.method = method;
+        entry.stored = stored;
+        entry.crc = crc;
+        self.entries[self.count] = entry;
+        self.at = start + stored;
+        self.count += 1;
+        self.total += data.len();
+        self.central_size = next_central;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<usize, &'static str> {
+        if self.count == 0 {
+            return Err("ZIP refused: 1 to 16 files only");
+        }
+        let central_at = self.at;
+        for entry in &self.entries[..self.count] {
+            let end = self.at + 46 + entry.name_len;
+            let header = &mut self.out[self.at..end];
+            header.fill(0);
+            header[..4].copy_from_slice(b"PK\x01\x02");
+            set16(header, 4, 20); // DOS creator, ZIP 2.0
+            set16(header, 6, 20);
+            set16(header, 10, entry.method);
+            set16(header, 14, 33);
+            set32(header, 16, entry.crc);
+            set32(header, 20, entry.stored as u32);
+            set32(header, 24, entry.size as u32);
+            set16(header, 28, entry.name_len as u16);
+            set32(header, 42, (entry.at - 30 - entry.name_len) as u32);
+            header[46..].copy_from_slice(&entry.name[..entry.name_len]);
+            self.at = end;
+        }
+        let end = &mut self.out[self.at..self.at + 22];
+        end.fill(0);
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        set16(end, 8, self.count as u16);
+        set16(end, 10, self.count as u16);
+        set32(end, 12, self.central_size as u32);
+        set32(end, 16, central_at as u32);
+        Ok(self.at + 22)
+    }
 }

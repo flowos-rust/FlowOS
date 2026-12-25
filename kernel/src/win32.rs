@@ -18004,6 +18004,7 @@ fn module_by_name(state: &State, name: &[u8]) -> Option<u64> {
         (b"dwmapi.dll", pe::DWMAPI_BASE),
         (b"windowscodecs.dll", pe::WINDOWSCODECS_BASE),
         (b"shlwapi.dll", pe::SHLWAPI_BASE),
+        (b"ntdll.dll", pe::NTDLL_BASE),
     ] {
         if matches(dll) {
             return Some(base);
@@ -18017,7 +18018,7 @@ fn known_module(state: &State, module: u64) -> bool {
         || state.dlls[..state.dll_count]
             .iter()
             .any(|d| d.base == module && d.flags & pe::DLL_LOADED != 0)
-        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE].contains(&module)
+        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE].contains(&module)
 }
 
 /// The full name GetModuleFileNameA reports: Flow's C: mapping of
@@ -18047,6 +18048,7 @@ fn module_full_name(state: &State, module: u64, out: &mut [u8; 100]) -> Option<u
             pe::DWMAPI_BASE => b"DWMAPI.DLL",
             pe::WINDOWSCODECS_BASE => b"WINDOWSCODECS.DLL",
             pe::SHLWAPI_BASE => b"SHLWAPI.DLL",
+            pe::NTDLL_BASE => b"NTDLL.DLL",
             _ => return None,
         };
         out[..plain.len()].copy_from_slice(plain);
@@ -18107,6 +18109,37 @@ fn module_handle_a(process: usize, state: &mut State, at: u64, load: bool) -> u6
     load_by_name(process, state, &name[..n], true)
 }
 
+/// RtlGetVersion returns NTSTATUS, and does not make a Win32 last-error call.
+/// Only the two documented layouts are accepted; commit the whole checked
+/// output at once. The profile is kernel-owned, not copied from the user PEB.
+fn rtl_get_version(process: usize, output: u64) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const BASIC_SIZE: u32 = 276;
+    const EXTENDED_SIZE: u32 = 284;
+    let mut raw_size = [0u8; 4];
+    if !copy_from_user(process, output, &mut raw_size) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let size = u32::from_le_bytes(raw_size);
+    if !matches!(size, BASIC_SIZE | EXTENDED_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut raw = [0u8; EXTENDED_SIZE as usize];
+    for (i, field) in [size, pe::WIN_MAJOR, pe::WIN_MINOR, pe::WIN_BUILD as u32, pe::WIN_PLATFORM]
+        .into_iter().enumerate()
+    {
+        raw[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
+    }
+    // No service pack or server roles are advertised.
+    raw[282] = 1; // VER_NT_WORKSTATION in RTL_OSVERSIONINFOEXW
+    if copy_to_user(process, output, &raw[..size as usize]) {
+        0 // STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
+    }
+}
+
 fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if !known_module(state, a[0]) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
@@ -18136,6 +18169,7 @@ fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
         pe::DWMAPI_BASE => Some(b"dwmapi.dll"),
         pe::WINDOWSCODECS_BASE => Some(b"windowscodecs.dll"),
         pe::SHLWAPI_BASE => Some(b"shlwapi.dll"),
+        pe::NTDLL_BASE => Some(b"ntdll.dll"),
         _ => None,
     };
     let found = match system {
@@ -19615,6 +19649,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 fail(state, ERROR_INVALID_HANDLE, 0) // FILE_TYPE_UNKNOWN
             }
         }
+        469 => rtl_get_version(process, a[0]),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

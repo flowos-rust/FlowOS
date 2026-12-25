@@ -94,7 +94,7 @@ pub fn dll_slot_base(index: usize) -> u64 {
     DLL_BASE + index as u64 * DLL_STRIDE
 }
 const COMPAT: u64 = 0x0000_6000_0000_0000;
-/// Module handles for the four system subsets.  kernel32's is the
+/// Module handles for the built-in DLL subsets.  kernel32's is the
 /// compatibility pages themselves, where its functions really
 /// live; user32 and gdi32 are page-sized tokens after them -- there
 /// is no PE image behind them and the README says so.  GetProcAddress
@@ -115,6 +115,14 @@ pub const DWRITE_BASE: u64 = COMPAT + 0x1_6000;
 pub const DWMAPI_BASE: u64 = COMPAT + 0x1_7000;
 pub const WINDOWSCODECS_BASE: u64 = COMPAT + 0x1_8000;
 pub const SHLWAPI_BASE: u64 = COMPAT + 0x1_9000;
+pub const NTDLL_BASE: u64 = COMPAT + 0x1_a000;
+
+// Flow's Win32 compatibility profile, shared by the PEB and RtlGetVersion.
+// It is not a claim to implement Windows 10 or any of its builds.
+pub const WIN_MAJOR: u32 = 10;
+pub const WIN_MINOR: u32 = 0;
+pub const WIN_BUILD: u16 = 0;
+pub const WIN_PLATFORM: u32 = 2; // VER_PLATFORM_WIN32_NT
 /// COM, in the process's own tables: four read-only pages of
 /// vtables (built by the kernel at load, pointing only at
 /// compatibility trampolines) and four read/write NX pages of
@@ -1172,6 +1180,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"SystemTimeToFileTime", 466, 2),
     (b"kernel32.dll", b"FileTimeToSystemTime", 467, 2),
     (b"kernel32.dll", b"GetFileType", 468, 1),
+    (b"ntdll.dll", b"RtlGetVersion", 469, 1),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2039,6 +2048,7 @@ global_asm!(
     FLOW_WIN32 466, 2
     FLOW_WIN32 467, 2
     FLOW_WIN32 468, 1
+    FLOW_WIN32 469, 1
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -3805,6 +3815,7 @@ fn system_dll(name: &[u8]) -> bool {
         b"dwmapi.dll",
         b"windowscodecs.dll",
         b"shlwapi.dll",
+        b"ntdll.dll",
     ]
     .iter()
     .any(|d| name.eq_ignore_ascii_case(d))

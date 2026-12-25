@@ -17,7 +17,16 @@ cargo build --locked --release --target x86_64-unknown-uefi \
 ```
 
 Copy `apps/flow-avc-preview/target/x86_64-pc-windows-msvc/release/flowavc.exe`
-and a supported clip to the `FLOWDATA` root. In the Flow Terminal, enter
+and a supported clip to the `FLOWDATA` root. For a reproducible installer trial,
+
+```sh
+python3 scripts/stage-flowavc.py input-trial.img flowavc.exe output-trial.img \
+  --trial-sha256 EXPECTED_TRIAL_SHA --player-sha256 EXPECTED_PLAYER_SHA
+```
+
+The script creates
+a separate verified image, refusing duplicate player names and preserving the
+original trial and all bytes outside FLOWDATA. In the Flow Terminal, enter
 `run flowavc.exe clip.mp4`. Space pauses or resumes while the window is
 focused. Use the red window control to close it.
 

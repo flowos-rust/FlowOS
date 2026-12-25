@@ -1,6 +1,7 @@
 //! Files: tabs, two panes, instant search and a Space preview.
 //!
-//! Each pane sits on C: (FLOWDATA, writable) or D: (NTFS,
+//! USB is a separate, bounded read-only FAT root with small text previews.
+//! Each other pane sits on C: (FLOWDATA, writable) or D: (NTFS,
 //! read-only, C:/D: chips in the pane header when an NTFS
 //! volume mounted; the D: title shows D:/... and the volume
 //! label at its root).  Nothing writes to D: -- edit, new,
@@ -135,10 +136,33 @@ const FX_COPY_BIG: &str =
     "Copying off D: holds at most 32 MiB a file; that one is larger, nothing copied.";
 const FX_COPY_NAME: &str =
     "That name cannot be written on C: (long/Arabic up to 128 bytes is fine); nothing copied, nothing replaced.";
+const USB_DRIVE: u8 = 2;
+const FX_USB_RO: &str = "USB is read-only: root listing and small text previews only.";
+const FX_USB_PARTIAL: &str = "USB root listing limited to 32 short-name entries; more may exist.";
+const FX_USB_ERROR: &str = "USB FAT root could not be read; return to C: or retry USB.";
+const FX_USB_DIR: &str = "USB subfolders are not supported yet; stay at the root.";
+const FX_USB_PREVIEW: &str = "USB preview supports root text files up to 2048 bytes.";
+fn drive_name(drive: u8) -> &'static str {
+    match drive { 0 => "C:", 1 => "D:", _ => "USB" }
+}
+fn drive_visible(drive:u8) -> bool {
+    match drive { 0=>true, 1=>storage::ntfs_volume().is_some(), USB_DRIVE=>usb::status().storage_readable>0, _=>false }
+}
+fn drive_slots() -> usize {
+    usize::from(drive_visible(1)) + usize::from(drive_visible(USB_DRIVE)) + 1
+}
+fn drive_prefix(drive:u8) -> &'static [u8] {
+    match drive { 0=>b"C:/",1=>b"D:/",_=>b"USB:/" }
+}
 const FX_NO_NTFS: &str = "No NTFS volume is mounted, so there is no D: to show.";
 
 fn fx_status_ar(en: &str) -> Option<&'static str> {
     Some(match en {
+        FX_USB_RO => "USB للقراءة فقط: عرض الجذر ومعاينة النصوص الصغيرة فقط.",
+        FX_USB_PARTIAL => "عرض USB محدود بـ 32 اسماً قصيراً؛ قد توجد عناصر أخرى.",
+        FX_USB_ERROR => "تعذرت قراءة USB FAT؛ ارجع إلى C: أو أعد المحاولة.",
+        FX_USB_DIR => "المجلدات الفرعية في USB غير مدعومة بعد.",
+        FX_USB_PREVIEW => "معاينة نصوص USB في الجذر حتى 2048 بايت.",
         FX_RO => "القرص D: للقراءة فقط (NTFS): ما بينكتب ولا بيتنقل ولا بينحذف منه شي.",
         FX_RO_MOVE => "النقل من D: بيحذف المصدر وD: للقراءة فقط؛ انسخ إلى C: بدلاً من هيك.",
         FX_RO_PASTE => "ما في لصق داخل D: لأنه للقراءة فقط (NTFS). الصق بمجلد على C:.",
@@ -428,7 +452,8 @@ fn files_visible(w: Window) -> usize {
 /// on that drive's root.
 fn drive_rect(w: Window, pane: usize, i: usize) -> (i32, i32, i32, i32) {
     let (px, py, pw, _) = pane_rect(w, pane);
-    (px + pw - 88 + i as i32 * 40, py + 9, 36, 22)
+    let slot = (0..i).filter(|&d| drive_visible(d as u8)).count() as i32;
+    (px + pw - (drive_slots() as i32 * 40 + 8) + slot * 40, py + 9, 36, 22)
 }
 
 /// Page bar buttons inside a pane's foot: 0 prev, 1 next.
@@ -665,7 +690,11 @@ impl Desktop {
     /// Refuse a write-shaped action on D: in the system language.
     /// True when refused; callers stop there, nothing half-done.
     fn fx_readonly_refused(&mut self, pane: usize) -> bool {
-        if self.fx_drive(pane) == 1 {
+        if self.fx_drive(pane) == USB_DRIVE {
+            self.files_status = FX_USB_RO;
+            serial::write(b"files: USB read-only refusal\n");
+            true
+        } else if self.fx_drive(pane) != 0 {
             self.files_status = FX_RO;
             serial::write(b"files: D: read-only refusal\n");
             true
@@ -752,7 +781,37 @@ impl Desktop {
         // on its real last page instead of an empty lie.
         loop {
             let meta = self.fx_meta(pane);
-            let (written, total) = if meta.drive == 1 {
+            let (written, total) = if meta.drive == USB_DRIVE {
+                match usb::list_storage() {
+                    Ok(list) => {
+                        self.files_status = if list.truncated { FX_USB_PARTIAL } else { FX_USB_RO };
+                        let mut n = 0;
+                        let needle = &meta.query[..meta.query_len];
+                        for e in &list.entries[..list.count] {
+                            let name = &e.name[..e.name_len];
+                            if !needle.is_empty() && !name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle)) { continue; }
+                            let mut row = NO_FX_ENTRY;
+                            row.name[..name.len()].copy_from_slice(name);
+                            row.name_len = name.len();
+                            row.size = e.size as u64;
+                            row.directory = e.directory;
+                            self.fx_entries[pane][n] = row;
+                            n += 1;
+                        }
+                        self.fx_entries[pane][..n].sort_unstable_by(|a,b| {
+                            let an = &a.name[..a.name_len]; let bn = &b.name[..b.name_len];
+                            let order = match meta.sort {
+                                1 => a.size.cmp(&b.size),
+                                2 => extension(an).cmp(extension(bn)),
+                                _ => an.cmp(bn),
+                            }.then_with(|| an.cmp(bn));
+                            b.directory.cmp(&a.directory).then(if meta.desc { order.reverse() } else { order })
+                        });
+                        (n,n)
+                    }
+                    Err(_) => { self.files_status = FX_USB_ERROR; (0,0) }
+                }
+            } else if meta.drive == 1 {
                 let mut page = [storage::NO_NTFS_ENTRY; FX_PAGE];
                 let got = disk(|| {
                     storage::ntfs_list_dir_sorted_page(
@@ -896,7 +955,7 @@ impl Desktop {
         serial::write(b"files: page pane=");
         serial::num(pane as u64);
         serial::write(b" drive=");
-        serial::write(if meta.drive == 1 { b"D" } else { b"C" });
+        serial::write(match meta.drive { 0 => b"C", 1 => b"D", _ => b"USB" });
         serial::write(b" page=");
         serial::num((next + 1) as u64);
         serial::write(b"/");
@@ -909,8 +968,8 @@ impl Desktop {
     /// Switch the focused pane to a drive's root: C: FLOWDATA or
     /// D: NTFS (read-only, volume label in the pane title).
     fn fx_go_drive(&mut self, pane: usize, drive: u8) {
-        if drive == 1 && storage::ntfs_volume().is_none() {
-            self.files_status = FX_NO_NTFS;
+        if !drive_visible(drive) {
+            self.files_status = if drive == USB_DRIVE { FX_USB_ERROR } else { FX_NO_NTFS };
             return;
         }
         let meta = &mut self.fx_tabs[self.fx_tab].panes[pane];
@@ -925,7 +984,9 @@ impl Desktop {
         self.rename_open = false;
         self.fx_preview_open = false;
         self.fx_last_click = None;
-        self.files_status = if drive == 1 { FX_RO } else { "" };
+        if drive != USB_DRIVE {
+            self.files_status = if drive == 1 { FX_RO } else { "" };
+        }
         self.fx_log_panes(b"drive switched;");
     }
 
@@ -955,7 +1016,7 @@ impl Desktop {
         for pane in 0..2 {
             let meta = self.fx_meta(pane);
             serial::write(if pane == 0 { b" left=" } else { b" right=" });
-            serial::write(if meta.drive == 1 { b"D:/" } else { b"C:/" });
+            serial::write(drive_prefix(meta.drive));
             serial::write(&meta.path[..meta.path_len]);
             serial::write(b" (");
             serial::num(self.fx_counts[pane] as u64);
@@ -969,6 +1030,10 @@ impl Desktop {
     }
 
     fn fx_go(&mut self, pane: usize, path: &[u8]) {
+        if self.fx_drive(pane) == USB_DRIVE && !path.is_empty() {
+            self.files_status = FX_USB_DIR;
+            return;
+        }
         let limit = 192;
         if path.len() > limit {
             self.files_status = FX_PATH_LONG;
@@ -1012,6 +1077,11 @@ impl Desktop {
         };
         if entry.truncated {
             self.files_status = FX_TRUNCATED;
+            return;
+        }
+        if self.fx_drive(pane) == USB_DRIVE {
+            if entry.directory { self.files_status=FX_USB_DIR; }
+            else { self.fx_open_preview(); }
             return;
         }
         if entry.directory {
@@ -1151,7 +1221,7 @@ impl Desktop {
     /// loader.  A D: row never reaches the loader.
     pub(super) fn fx_selected_path(&self, out: &mut [u8; 96]) -> Option<usize> {
         let pane = self.fx_active();
-        if self.fx_drive(pane) == 1 {
+        if self.fx_drive(pane) != 0 {
             return None;
         }
         let entry = self.fx_selected(pane)?;
@@ -1258,6 +1328,31 @@ impl Desktop {
         let n = self.fx_path(pane, &entry.name[..entry.name_len], &mut out);
         let name = &entry.name[..entry.name_len];
 
+        if self.fx_preview_drive == USB_DRIVE {
+            self.fx_preview_note = FX_USB_PREVIEW;
+            if entry.directory {
+                self.fx_preview_text(FX_USB_DIR.as_bytes());
+            } else if matches!(fx_kind(name, false), FxKind::Text) && entry.size <= 2048 {
+                match usb::preview_storage(name) {
+                    Ok(data) if data.count as u64 == entry.size => {
+                        // USB contents are untrusted: never execute or parse rich formats.
+                        // Keep only printable ASCII, tabs and line endings.
+                        for &b in &data.bytes[..data.count] {
+                            self.preview[self.preview_len] = match b {
+                                0x20..=0x7e | b'\n' | b'\r' | b'\t' => b,
+                                _ => b'.',
+                            };
+                            self.preview_len += 1;
+                        }
+                        if self.preview_len == 0 { self.fx_preview_text(b"(empty file)"); }
+                        serial::write(b"files: USB preview passed\n");
+                    }
+                    _ => self.fx_preview_text(FX_USB_ERROR.as_bytes()),
+                }
+            } else { self.fx_preview_text(FX_USB_PREVIEW.as_bytes()); }
+            self.fx_preview_open = true;
+            return;
+        }
         if entry.directory {
             // One page of the folder, either drive, with the
             // exact total named when the page is not the whole.
@@ -1563,6 +1658,7 @@ impl Desktop {
             return;
         }
         let (a, b) = (self.fx_meta(pane), self.fx_meta(other));
+        if a.drive == USB_DRIVE || b.drive == USB_DRIVE { self.files_status = FX_USB_RO; serial::write(b"files: USB transfer refused\n"); return; }
         if b.drive == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: transfer into D: refused, read-only\n");
@@ -2199,6 +2295,7 @@ impl Desktop {
             return;
         }
         let meta = self.fx_meta(pane);
+        if meta.drive == USB_DRIVE { self.files_status = FX_USB_RO; serial::write(b"files: USB clipboard refused\n"); return; }
         if meta.drive == 1 && cut {
             self.files_status = FX_RO_MOVE;
             serial::write(b"files: cut off D: refused, read-only\n");
@@ -2304,6 +2401,7 @@ impl Desktop {
     /// the file clipboard since they were copied -- the program's
     /// own CF_HDROP list is what pastes, below.
     pub(super) fn fx_paste(&mut self) {
+        if self.fx_drive(self.fx_active()) == USB_DRIVE { self.files_status = FX_USB_RO; serial::write(b"files: USB paste refused\n"); return; }
         if self.fx_drive(self.fx_active()) == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: paste into D: refused, read-only\n");
@@ -2338,6 +2436,7 @@ impl Desktop {
         let waiting = self.fx_clip;
         let count = self.fx_clip_count;
         let cut = self.fx_clip_cut;
+        if self.fx_clip_drive == USB_DRIVE { self.files_status=FX_USB_RO; return; }
         if self.fx_clip_drive == 1 {
             // A D: copy pastes into this C: folder through the
             // same checked NTFS copy as the Copy button; it
@@ -2409,6 +2508,7 @@ impl Desktop {
             return false;
         }
         let meta = self.fx_meta(self.fx_active());
+        if meta.drive == USB_DRIVE { self.files_status = FX_USB_RO; return true; }
         if meta.drive == 1 {
             self.files_status = FX_RO_PASTE;
             return true;
@@ -2534,6 +2634,12 @@ impl Desktop {
         let Some((pane, entry, sx, sy, active, held, marked)) = self.fx_drag else {
             return;
         };
+        if self.fx_drive(pane) == USB_DRIVE && ((x-sx).abs()>=6 || (y-sy).abs()>=6) {
+            self.fx_drag=None;
+            self.fx_last_click=None;
+            self.files_status=FX_USB_RO;
+            return;
+        }
         if !active && ((x - sx).abs() >= 6 || (y - sy).abs() >= 6) {
             self.fx_drag = Some((pane, entry, sx, sy, true, held, marked));
             self.ole_begin_failed = false;
@@ -2573,6 +2679,7 @@ impl Desktop {
             return None;
         }
         let meta = self.fx_meta(pane);
+        if meta.drive == USB_DRIVE { self.files_status=FX_USB_RO; return None; }
         if meta.drive == 1 {
             self.files_status =
                 "A program drop names FLOWDATA paths; D: rows copy to C: first, nothing was sent.";
@@ -3147,6 +3254,7 @@ impl Desktop {
         if count == 0 {
             return;
         }
+        if self.fx_drive(pane)==USB_DRIVE { self.files_status=FX_USB_RO; return; }
         if self.fx_drop_on_program(pane, &rows[..count], x, y) {
             return;
         }
@@ -3170,6 +3278,7 @@ impl Desktop {
             serial::write(b"files: drop D: rows on trash refused, read-only\n");
             return;
         }
+        if !trash && self.fx_drive(dest_pane) == USB_DRIVE { self.files_status=FX_USB_RO; return; }
         if !trash && self.fx_drive(dest_pane) == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: drop into D: refused, read-only\n");
@@ -3358,6 +3467,11 @@ impl Desktop {
     fn fx_create_archive(&mut self) {
         let pane = self.fx_active();
         let other = 1 - pane;
+        if self.fx_drive(pane) == USB_DRIVE || self.fx_drive(other) == USB_DRIVE {
+            self.files_status=FX_USB_RO;
+            serial::write(b"files: USB archive refused\n");
+            return;
+        }
         if self.fx_drive(pane) == 1 || self.fx_drive(other) == 1 {
             self.files_status = FX_RO;
             return;
@@ -3502,6 +3616,11 @@ impl Desktop {
         }
         let pane = self.fx_active();
         let other = 1 - pane;
+        if self.fx_drive(pane) == USB_DRIVE || self.fx_drive(other) == USB_DRIVE {
+            self.files_status=FX_USB_RO;
+            serial::write(b"files: USB archive refused\n");
+            return;
+        }
         if self.fx_drive(pane) == 1 || self.fx_drive(other) == 1 {
             self.files_status = FX_RO;
             serial::write(b"files: extract with D: refused, read-only\n");
@@ -3942,7 +4061,8 @@ impl Desktop {
         let meta = self.fx_meta(pane);
         serial::write(b"files: search '");
         serial::write(&meta.query[..meta.query_len]);
-        serial::write(if meta.drive == 1 { b"' in D:/" } else { b"' in C:/" });
+        serial::write(b"' in ");
+        serial::write(drive_prefix(meta.drive));
         serial::write(&meta.path[..meta.path_len]);
         serial::write(b" matches=");
         serial::num(meta.total as u64);
@@ -4298,11 +4418,12 @@ impl Desktop {
                 self.fx_log_panes(b"pane focused;");
             }
             let meta = self.fx_meta(pane);
-            if storage::ntfs_volume().is_some() {
-                for drive in 0..2u8 {
+            if drive_slots() > 1 {
+                for drive in 0..=USB_DRIVE {
+                    if !drive_visible(drive) { continue; }
                     let (cx, cy, cw, ch) = drive_rect(w, pane, drive as usize);
                     if inside(x, y, cx, cy, cw, ch) {
-                        if meta.drive != drive {
+                        if meta.drive != drive || drive == USB_DRIVE {
                             self.fx_go_drive(pane, drive);
                         }
                         return;
@@ -4405,7 +4526,8 @@ impl Desktop {
                         self.fx_last_click = Some((pane, entry, now));
                         let e = self.fx_entries[pane][entry];
                         serial::write(b"files: selected ");
-                        serial::write(&e.name[..e.name_len]);
+                        if self.fx_drive(pane) == USB_DRIVE { serial::write(b"USB entry"); }
+                        else { serial::write(&e.name[..e.name_len]); }
                         serial::write(b" pane=");
                         serial::num(pane as u64);
                         serial::write(b"\n");
@@ -4450,11 +4572,11 @@ impl Desktop {
         let t = self.fx_tabs[tab];
         let meta = t.panes[t.active.min(1)];
         let mut n = 0;
-        let prefix: &[u8] = if meta.drive == 1 { b"D: " } else { b"C: " };
+        let prefix: &[u8] = match meta.drive { 1=>b"D: ", USB_DRIVE=>b"USB: ", _=>b"C: " };
         out[..prefix.len()].copy_from_slice(prefix);
         n += prefix.len();
         if meta.path_len == 0 {
-            let root: &[u8] = if meta.drive == 1 {
+            let root: &[u8] = if meta.drive == USB_DRIVE { b"FAT" } else if meta.drive == 1 {
                 match storage::ntfs_volume() {
                     Some(volume) if volume.label_len > 0 => {
                         let take = volume.label_len.min(out.len() - n);
@@ -4542,7 +4664,7 @@ impl Desktop {
         // read-only fact in words, not a colour alone.
         let mut path = [0u8; 320];
         let mut path_len = 0;
-        let head: &[u8] = if meta.drive == 1 { b"D:/" } else { b"C:/" };
+        let head = drive_prefix(meta.drive);
         path[..head.len()].copy_from_slice(head);
         path_len += head.len();
         path[path_len..path_len + meta.path_len]
@@ -4560,8 +4682,9 @@ impl Desktop {
                 }
             }
         }
-        let has_drives = storage::ntfs_volume().is_some();
-        let title_room = pw - (text_x - x) - if has_drives { 196 } else { 104 };
+        let has_drives = drive_slots()>1;
+        let extra = if has_drives { (drive_slots() as i32-2)*40 } else { 0 };
+        let title_room = pw - (text_x - x) - if has_drives { 196+extra } else { 104 };
         draw_fx_name(
             c,
             text_x + 32,
@@ -4574,11 +4697,12 @@ impl Desktop {
         // Exact matching total, then the C:/D: chips.
         let mut count = Buf::new();
         count.n(meta.total as u64);
-        let count_x = x + pw - if has_drives { 96 } else { 16 }
+        let count_x = x + pw - if has_drives { 96+extra } else { 16 }
             - text_width(Style::Small, count.as_str(), false);
         draw_text(c, Style::Small, count_x, y + 14, count.as_str(), MUTED, false);
         if has_drives {
-            for drive in 0..2u8 {
+            for drive in 0..=USB_DRIVE {
+                if !drive_visible(drive) { continue; }
                 let (cx, cy, cw, ch) = drive_rect(w, pane, drive as usize);
                 let here = meta.drive == drive;
                 c.rounded_rect(
@@ -4594,7 +4718,7 @@ impl Desktop {
                     Style::SmallBold,
                     cx + 9,
                     cy + 5,
-                    if drive == 1 { "D:" } else { "C:" },
+                    drive_name(drive),
                     if here { Color::hex(0x041630) } else { MUTED },
                     false,
                 );
@@ -4759,7 +4883,10 @@ impl Desktop {
             en.s(" - selection: page");
             ar.s(" - الاختيار: الصفحة");
         }
-        if meta.drive == 1 {
+        if meta.drive == USB_DRIVE {
+            en.s(" - USB read-only (max 32)");
+            ar.s(" - USB قراءة فقط (32)");
+        } else if meta.drive == 1 {
             en.s(" - D: read-only");
             ar.s(" - D: قراءة فقط");
         }
@@ -4819,7 +4946,7 @@ impl Desktop {
             WHITE,
         );
         let mut meta = Buf::new();
-        let drive = if self.fx_preview_drive == 1 {
+        let drive = if self.fx_preview_drive == USB_DRIVE { "USB (FAT, read-only)" } else if self.fx_preview_drive == 1 {
             "D: (NTFS, read-only)"
         } else {
             "C: (FLOWDATA)"
@@ -4881,9 +5008,9 @@ impl Desktop {
                 Style::Small,
                 x + 24,
                 note_y,
-                self.fx_preview_note,
+                if self.arabic && self.fx_preview_drive == USB_DRIVE { fx_status_ar(self.fx_preview_note).unwrap_or(self.fx_preview_note) } else { self.fx_preview_note },
                 ACCENT,
-                false,
+                self.arabic && self.fx_preview_drive == USB_DRIVE && fx_status_ar(self.fx_preview_note).is_some(),
             );
         } else {
             label(
@@ -5249,7 +5376,10 @@ impl Desktop {
             label(c, self.arabic, Style::Small, w.x + 18, w.y + w.h - 94,
                   en.as_str(), ar.as_str(), INK);
         } else {
-            if meta.drive == 1 {
+            if meta.drive == USB_DRIVE {
+                label(c, self.arabic, Style::Small, w.x+18,w.y+w.h-94,
+                    FX_USB_RO, "USB للقراءة فقط: الجذر ومعاينة النصوص.", MUTED);
+            } else if meta.drive == 1 {
                 label(
                     c,
                     self.arabic,

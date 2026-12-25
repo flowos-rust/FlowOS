@@ -957,7 +957,7 @@ fn enumerate(x: &mut Xhci, frames: &mut Frames, port: usize) -> Option<Hid> {
                 STORAGE_READABLE.fetch_add(1, Ordering::SeqCst);
                 serial::write(b"USB BOT read-only probe passed: INQUIRY, READ CAPACITY(10), READ(10) LBA 0; sectors=");
                 serial::num(sectors);
-                serial::write(b" (read-only Terminal access, not mounted)\n");
+                serial::write(b" (read-only Files/Terminal access, not mounted)\n");
                 x.storage = Some(UsbStorage { bot, sectors, portsc });
                 STORAGE_AVAILABLE.store(true, Ordering::SeqCst);
                 return None; // keep storage slot, not a HID device

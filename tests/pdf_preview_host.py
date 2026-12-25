@@ -208,3 +208,105 @@ with tempfile.TemporaryDirectory(prefix="flow-pdf-host-") as name:
     print(f"{len(rows)} multi-page checks passed (tree order, accurate count, nested pages, page-local refusals, duplicate/cycle/parent/depth limits)")
     subprocess.run([str(exe),*[f"1|{p}" for p in d.glob("fuzz-*.pdf")]],check=True,stdout=subprocess.DEVNULL)
     print("200 deterministic damaged PDF mutations on a non-first page completed with no panic")
+
+    # Real-world PDF producers often use ASCII85 followed by Flate. The
+    # fixture construction below includes compressed/ASCII armoured content,
+    # null DecodeParms, escaped names, and indirect stream-array objects.
+    import base64
+    raw=b"BT /F1 14 Tf (Practical PDF) Tj ET"
+    ascii85=lambda b:base64.a85encode(b)+b"~>"
+    asciihex=lambda b:b.hex().encode()+b">"
+    def custom_stream(body,filters=b"",params=b""):
+        return b"<< /Length "+str(len(body)).encode()+filters+params+b" >>\nstream\n"+body+b"\nendstream"
+    def custom_pdf(body,filters=b"",params=b"",extras=b""):
+        return pack_pdf([
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+            custom_stream(body,filters,params),
+        ],extras)
+    want=b"Practical PDF\n"
+    practical={
+        "a85.pdf":(custom_pdf(ascii85(raw),b" /Filter /ASCII85Decode"),want),
+        "a85-flate.pdf":(custom_pdf(ascii85(zlib.compress(raw)),b" /Filter [/ASCII85Decode /FlateDecode]",b" /DecodeParms [null null]"),want),
+        "hex.pdf":(custom_pdf(asciihex(raw),b" /Filter /ASCIIHexDecode"),want),
+        "hex-flate.pdf":(custom_pdf(asciihex(zlib.compress(raw)),b" /Filter [/ASCIIHexDecode /FlateDecode]"),want),
+        "flate-array.pdf":(custom_pdf(zlib.compress(raw),b" /Filter [/FlateDecode]",b" /DecodeParms null"),want),
+        "null-filter.pdf":(custom_pdf(raw,b" /Filter null"),want),
+        "no-filters.pdf":(custom_pdf(raw,b" /Filter []"),want),
+        "escaped-filter.pdf":(custom_pdf(zlib.compress(raw),b" /Fil#74er /Flate#44ecode"),want),
+        "escaped-operation-name.pdf":(custom_pdf(b"BT /F#31 12 Tf (Practical PDF) Tj ET"),want),
+        "a85-whitespace.pdf":(custom_pdf(b" ".join([ascii85(raw)[:20],ascii85(raw)[20:]]),b" /Filter /ASCII85Decode"),want),
+        "a85-z.pdf":(custom_pdf(ascii85(b"\x00\x00\x00\x00"+raw),b" /Filter /ASCII85Decode"),want),
+        "a85-nomarker.pdf":(custom_pdf(ascii85(raw)[:-2],b" /Filter /ASCII85Decode"),None),
+        "a85-overflow.pdf":(custom_pdf(b"uuuuu~>",b" /Filter /ASCII85Decode"),None),
+        "a85-digit-tail.pdf":(custom_pdf(b"!~>",b" /Filter /ASCII85Decode"),None),
+        "a85-bad-z.pdf":(custom_pdf(b"!z~>",b" /Filter /ASCII85Decode"),None),
+        "a85-trailing.pdf":(custom_pdf(ascii85(raw)+b"BB",b" /Filter /ASCII85Decode"),None),
+        "hex-nomarker.pdf":(custom_pdf(asciihex(raw)[:-1],b" /Filter /ASCIIHexDecode"),None),
+        "hex-invalid.pdf":(custom_pdf(b"4g>",b" /Filter /ASCIIHexDecode"),None),
+        "hex-odd.pdf":(custom_pdf(asciihex(raw)[:-1]+b"0>",b" /Filter /ASCIIHexDecode"),want),
+        "unsupported-predictor.pdf":(custom_pdf(zlib.compress(raw),b" /Filter /FlateDecode",b" /DecodeParms << /Predictor 12 >>"),None),
+        "wrong-param-count.pdf":(custom_pdf(ascii85(zlib.compress(raw)),b" /Filter [/ASCII85Decode /FlateDecode]",b" /DecodeParms [null]"),None),
+        "reverse-order.pdf":(custom_pdf(ascii85(zlib.compress(raw)),b" /Filter [/FlateDecode /ASCII85Decode]"),None),
+        "three-filters.pdf":(custom_pdf(raw,b" /Filter [/ASCII85Decode /FlateDecode /ASCIIHexDecode]"),None),
+        "escaped-encryption.pdf":(custom_pdf(raw,extras=b" /#45ncrypt 8 0 R"),None),
+        "escaped-duplicate-root.pdf":(custom_pdf(raw,extras=b" /R#6Fot 4 0 R"),None),
+        "duplicate-filter.pdf":(custom_pdf(raw,b" /Filter /FlateDecode /Filt#65r null"),None),
+        "invalid-escape.pdf":(custom_pdf(raw,b" /Fi#zzlter null"),None),
+        "nul-name.pdf":(custom_pdf(raw,b" /Fi#00lter null"),None),
+        "armour-budget.pdf":(custom_pdf(b"z"*17000+b"~>",b" /Filter /ASCII85Decode"),None),
+        "a85-flate-bomb.pdf":(custom_pdf(ascii85(zlib.compress(b"\0"*65536)),b" /Filter [/ASCII85Decode /FlateDecode]"),None),
+    }
+    # The page tree names are also compared after unescaping.
+    practical["escaped-tree.pdf"]=(pack_pdf([
+        b"<< /#54ype /Cat#61log /P#61ges 2 0 R >>",
+        b"<< /Type /Pa#67es /C#6Funt 1 /Kids [3 0 R] >>",
+        b"<< /Type /Pa#67e /Par#65nt 2 0 R /Contents 4 0 R >>",
+        custom_stream(raw),
+    ]),want)
+    practical["indirect-content-array.pdf"]=(pack_pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        b"[5 0 R 6 0 R]",
+        custom_stream(b"BT (Practical PDF) Tj"),custom_stream(b"ET"),
+    ]),want)
+    files=[]
+    for name,(data,_) in practical.items():
+        path=d/name;path.write_bytes(data);files.append(str(path))
+    rows=subprocess.check_output([str(exe),*files],text=True).splitlines()
+    assert len(rows)==len(practical)
+    for row in rows:
+        name,status,detail=row.split(" ",2)
+        desired=practical[name][1]
+        if desired is None: assert status=="ERR",row
+        else: assert status=="OK" and bytes.fromhex(detail)==desired,row
+    print(f"{len(rows)} practical filter/name/array and rejection checks passed")
+    for i in range(200):
+        damaged=bytearray(practical["a85-flate.pdf"][0])
+        for _ in range(rng.randint(1,6)):
+            damaged[rng.randrange(len(damaged))]=rng.randrange(256)
+        path=d/f"armour-fuzz-{i}.pdf";path.write_bytes(damaged)
+    subprocess.run([str(exe),*[str(p) for p in d.glob("armour-fuzz-*.pdf")]],check=True,stdout=subprocess.DEVNULL)
+    print("200 deterministic ASCII85+Flate damaged PDF mutations completed with no panic")
+
+    # Optional independent producer, not required for the pure stdlib suite.
+    try:
+        from reportlab.pdfgen.canvas import Canvas
+    except ImportError:
+        print("ReportLab not available; independent producer smoke skipped")
+    else:
+        path=d/"reportlab-generated.pdf"
+        pdf=Canvas(str(path),pageCompression=1)
+        for msg in ("Independent first page","Independent second page"):
+            pdf.drawString(72,700,msg)
+            pdf.showPage()
+        pdf.save()
+        assert b"/ASCII85Decode /FlateDecode" in path.read_bytes()
+        rows=subprocess.check_output([str(exe),f"0|{path}",f"1|{path}"],text=True).splitlines()
+        for i,row in enumerate(rows):
+            name,page,status,count,detail=row.split(" ",4)
+            expect=(b"Independent first page\n",b"Independent second page\n")[i]
+            assert (status,count,bytes.fromhex(detail))==("PAGE_OK","2",expect),row
+        print("Independent ReportLab compressed PDF: both pages read exactly")

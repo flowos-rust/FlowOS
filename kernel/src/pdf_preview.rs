@@ -1,6 +1,6 @@
 //! A bounded, read-only multi-page text-operator preview, not a PDF renderer.
 //! Classic single-revision xref tables, ordinary page trees, direct or indirect
-//! stream lengths, unfiltered or zlib /FlateDecode page content. ASCII strings
+//! stream lengths, unfiltered, zlib FlateDecode, ASCII85/ASCIIHex page content. ASCII strings
 //! in BT/ET Tj, TJ, ' and " are extracted in stream order; font encodings,
 //! positioning, images, XObjects, encryption and rendering are not supported.
 //! Never executes anything from a PDF. All input and scratch are caller-bounded.
@@ -26,6 +26,37 @@ fn number(b: &[u8]) -> R<usize> {
 }
 fn hex(b: u8) -> R<u8> {
     match b { b'0'..=b'9'=>Ok(b-b'0'),b'A'..=b'F'=>Ok(b-b'A'+10),b'a'..=b'f'=>Ok(b-b'a'+10),_=>Err(BAD) }
+}
+// PDF names can encode any non-NUL byte as #hh. Validate every name
+// during lexing and compare decoded spellings, including security keys.
+fn name_valid(b:&[u8])->R<()> {
+    if b.first()!=Some(&b'/'){return Err(BAD)}
+    let mut i=1;
+    while i<b.len(){
+        if b[i]==b'#' {
+            let h=hex(*b.get(i+1).ok_or(BAD)?)?;
+            let l=hex(*b.get(i+2).ok_or(BAD)?)?;
+            if h<<4|l==0{return Err(BAD)}
+            i+=3;
+        }else{i+=1;}
+    }
+    Ok(())
+}
+fn name_eq(b:&[u8],expected:&[u8])->bool{
+    if b.first()!=Some(&b'/')||expected.first()!=Some(&b'/'){return false}
+    let (mut i,mut j)=(1,1);
+    while i<b.len(){
+        let mut d=b[i];i+=1;
+        if d==b'#' {
+            let Some(&h)=b.get(i)else{return false};
+            let Some(&l)=b.get(i+1)else{return false};
+            let (Ok(h),Ok(l))=(hex(h),hex(l))else{return false};
+            d=h<<4|l;i+=2;
+        }
+        if expected.get(j)!=Some(&d){return false}
+        j+=1;
+    }
+    j==expected.len()
 }
 #[derive(Clone, Copy)]
 struct Lex<'a> { b: &'a [u8], at: usize }
@@ -76,7 +107,7 @@ impl<'a> Lex<'a> {
             b')' | b'{' | b'}' => return Err(BAD),
             _ => {
                 while self.b.get(self.at).is_some_and(|&x| !delim(x)) { self.at+=1; }
-                if c==b'/' && self.b[start..self.at].contains(&b'#') { return Err(BAD) }
+                if c==b'/' {name_valid(&self.b[start..self.at])?;}
             }
         }
         Ok(&self.b[start..self.at])
@@ -118,7 +149,7 @@ fn dict_get<'a>(dict: &'a [u8], name: &[u8]) -> R<Option<&'a [u8]>> {
         if key==b">>" { return Ok(found) }
         if key.len()<2 || key[0]!=b'/' { return Err(BAD) }
         let v=p.value(1)?;
-        if key==name {
+        if name_eq(key,name) {
             if found.is_some() { return Err(BAD) }
             found=Some(v);
         }
@@ -207,13 +238,13 @@ impl<'a> Pdf<'a> {
         let actual_parent=dict_get(dict,b"/Parent")?.map(reference).transpose()?;
         if actual_parent!=parent{return Err(BAD)}
         match field(dict,b"/Type")? {
-            b"/Page"=>{
+            kind if name_eq(kind,b"/Page")=>{
                 if parent.is_none() || dict_get(dict,b"/Kids")?.is_some(){return Err(BAD)}
                 if *total>=MAX_PAGES{return Err(TREE_LIMIT)}
                 if *total==wanted{*selected=Some(node)}
                 *total+=1;
             }
-            b"/Pages"=>{
+            kind if name_eq(kind,b"/Pages")=>{
                 let count=number(field(dict,b"/Count")?)?;
                 if count>MAX_PAGES{return Err(TREE_LIMIT)}
                 let mut kids=Lex::new(field(dict,b"/Kids")?);
@@ -234,7 +265,7 @@ impl<'a> Pdf<'a> {
     }
     fn page(&self,wanted:usize)->R<(&'a[u8],usize)>{
         let root=self.plain(self.root)?;
-        if field(root,b"/Type")?!=b"/Catalog"{return Err(BAD)}
+        if !name_eq(field(root,b"/Type")?,b"/Catalog"){return Err(BAD)}
         let pages=reference(field(root,b"/Pages")?)?;
         let mut seen=[false;MAX_OBJS];
         let mut selected=None;
@@ -243,24 +274,131 @@ impl<'a> Pdf<'a> {
         let selected=selected.ok_or(PAGE_RANGE)?;
         Ok((self.plain(selected)?,total))
     }
-    fn content(&self,r:Ref)->R<(&'a [u8],bool)>{
+    fn content(&self,r:Ref)->R<(&'a [u8],Filters)>{
         let (dict,mut p)=self.object(r)?;
         let len=field(dict,b"/Length")?;
         let n=if let Ok(n)=number(len) { n } else {number(self.plain(reference(len)?)?)?};
         if n>MAX_CONTENT {return Err(LIMIT)}
-        if dict_get(dict,b"/DecodeParms")?.is_some() {return Err(STREAM)}
-        let deflate=match dict_get(dict,b"/Filter")? {
-            None=>false,Some(b"/FlateDecode")=>true,_=>return Err(STREAM)
-        };
+        let filters=Filters::parse(dict_get(dict,b"/Filter")?)?;
+        filters.check_params(dict_get(dict,b"/DecodeParms")?)?;
         p.expect(b"stream")?;
         match p.b.get(p.at..p.at+2) {
             Some(b"\r\n")=>p.at+=2,_ if p.b.get(p.at)==Some(&b'\n')=>p.at+=1,_=>return Err(STREAM)
         }
         let bytes=p.b.get(p.at..p.at+n).ok_or(STREAM)?;
         p.at+=n; p.expect(b"endstream")?;p.expect(b"endobj")?;
-        Ok((bytes,deflate))
+        Ok((bytes,filters))
     }
 }
+#[derive(Clone,Copy,PartialEq)]
+enum Filter{Flate,Ascii85,AsciiHex}
+fn filter_name(n:&[u8])->R<Filter>{
+    if name_eq(n,b"/FlateDecode"){Ok(Filter::Flate)}
+    else if name_eq(n,b"/ASCII85Decode"){Ok(Filter::Ascii85)}
+    else if name_eq(n,b"/ASCIIHexDecode"){Ok(Filter::AsciiHex)}
+    else{Err(STREAM)}
+}
+struct Filters{first:Option<Filter>,second:Option<Filter>}
+impl Filters{
+    fn parse(v:Option<&[u8]>)->R<Self>{
+        let mut f=Self{first:None,second:None};
+        let Some(v)=v else{return Ok(f)};
+        if v==b"null"{return Ok(f)}
+        if v.starts_with(b"[") {
+            let mut p=Lex::new(v);p.expect(b"[")?;
+            let t=p.next()?;
+            if t!=b"]"{
+                f.first=Some(filter_name(t)?);
+                let t=p.next()?;
+                if t!=b"]"{
+                    f.second=Some(filter_name(t)?);
+                    p.expect(b"]")?;
+                }
+            }
+        }else{f.first=Some(filter_name(v)?);}
+        // Deliberately accept only the supported order and depth.
+        if f.second.is_some() && (f.first==Some(Filter::Flate)||f.second!=Some(Filter::Flate)){
+            return Err(STREAM)
+        }
+        Ok(f)
+    }
+    fn check_params(&self,v:Option<&[u8]>)->R<()>{
+        let Some(v)=v else{return Ok(())};
+        if v==b"null"{return Ok(())}
+        let count=self.first.is_some() as usize+self.second.is_some() as usize;
+        let mut p=Lex::new(v);p.expect(b"[").map_err(|_|STREAM)?;
+        for _ in 0..count{p.expect(b"null").map_err(|_|STREAM)?;}
+        p.expect(b"]").map_err(|_|STREAM)?;
+        Ok(())
+    }
+    fn decode(&self,input:&[u8],out:&mut[u8])->R<usize>{
+        match (self.first,self.second){
+            (None,None)=>{out.get_mut(..input.len()).ok_or(LIMIT)?.copy_from_slice(input);Ok(input.len())}
+            (Some(Filter::Flate),None)=>zlib_decode(input,out),
+            (Some(a @ (Filter::Ascii85|Filter::AsciiHex)),None)=>ascii_decode(a,input,|n,b|{
+                *out.get_mut(n).ok_or(LIMIT)?=b;Ok(())
+            }),
+            (Some(a @ (Filter::Ascii85|Filter::AsciiHex)),Some(Filter::Flate))=>{
+                // Use the existing fixed scratch; count/validate the
+                // intermediate first, decode into its tail, then inflate
+                // into the disjoint prefix. No additional kernel stack buffer.
+                let n=ascii_decode(a,input,|_,_|Ok(()))?;
+                let split=out.len().checked_sub(n).ok_or(LIMIT)?;
+                let (dst,tmp)=out.split_at_mut(split);
+                ascii_decode(a,input,|i,b|{tmp[i]=b;Ok(())})?;
+                zlib_decode(tmp,dst)
+            }
+            _=>Err(STREAM)
+        }
+    }
+}
+fn ascii_decode(kind:Filter,input:&[u8],mut emit:impl FnMut(usize,u8)->R<()>)->R<usize>{
+    let mut n=0usize;
+    let mut push=|b|{if n==MAX_CONTENT{return Err(LIMIT)}emit(n,b)?;n+=1;Ok(())};
+    let mut chars=input.iter().copied().filter(|&b|!white(b));
+    match kind{
+        Filter::AsciiHex=>{
+            let mut high=None;
+            loop{
+                let c=chars.next().ok_or(STREAM)?;
+                if c==b'>'{if let Some(h)=high{push(h<<4)?}break}
+                let d=hex(c).map_err(|_|STREAM)?;
+                if let Some(h)=high.take(){push(h<<4|d)?}else{high=Some(d)}
+            }
+        }
+        Filter::Ascii85=>{
+            let (mut group,mut digits)=(0u64,0usize);
+            loop{
+                let c=chars.next().ok_or(STREAM)?;
+                if c==b'~'{
+                    if chars.next()!=Some(b'>')||digits==1{return Err(STREAM)}
+                    if digits!=0{
+                        for _ in digits..5{group=group*85+84;}
+                        let value=u32::try_from(group).map_err(|_|STREAM)?;
+                        for b in &value.to_be_bytes()[..digits-1]{push(*b)?;}
+                    }
+                    break;
+                }
+                if c==b'z'{
+                    if digits!=0{return Err(STREAM)}
+                    for _ in 0..4{push(0)?;}
+                    continue;
+                }
+                if !(b'!'..=b'u').contains(&c){return Err(STREAM)}
+                group=group*85+(c-b'!') as u64;digits+=1;
+                if digits==5{
+                    let value=u32::try_from(group).map_err(|_|STREAM)?;
+                    for b in value.to_be_bytes(){push(b)?;}
+                    group=0;digits=0;
+                }
+            }
+        }
+        _=>return Err(STREAM)
+    }
+    if chars.next().is_some(){return Err(STREAM)}
+    Ok(n)
+}
+
 fn zlib_decode(input:&[u8],out:&mut [u8])->R<usize>{
     if input.len()<6 || input[0]&15!=8 || input[0]>>4>7
         || (u16::from_be_bytes([input[0],input[1]]))%31!=0 || input[1]&32!=0 {return Err(STREAM)}
@@ -373,17 +511,20 @@ fn page_content(pdf:&Pdf<'_>,page:&[u8],scratch:&mut [u8],out:&mut[u8])->R<usize
     // Concatenate all bounded streams before lexing, as one page content
     // program. BT/ET, graphics state and operands may span adjacent streams.
     let mut extract=|r|->R<()> {
-        let (stream,compressed)=pdf.content(r)?;
+        let (stream,filters)=pdf.content(r)?;
         if total>0{
             *scratch.get_mut(total).ok_or(LIMIT)?=b'\n';
             total+=1;
         }
         let dst=&mut scratch[total..];
-        let n=if compressed {zlib_decode(stream,dst)?} else {
-            dst.get_mut(..stream.len()).ok_or(LIMIT)?.copy_from_slice(stream);stream.len()
-        };
+        let n=filters.decode(stream,dst)?;
         total+=n;
         Ok(())
+    };
+    let contents=if contents.starts_with(b"["){contents}else{
+        let r=reference(contents)?;
+        let (obj,mut rest)=pdf.object(r)?;
+        if obj.starts_with(b"["){rest.expect(b"endobj")?;obj}else{contents}
     };
     if contents.starts_with(b"["){
         let mut p=Lex::new(contents);p.expect(b"[")?;

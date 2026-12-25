@@ -857,7 +857,7 @@ const COLS: usize = 92;
 /// tab is shown, so no tab can present a folder as it used to be.
 #[derive(Clone, Copy)]
 struct PaneMeta {
-    /// 0 = C: (FLOWDATA, writable), 1 = D: (NTFS, read-only).
+    /// 0 = C: (FLOWDATA), 1 = D: (NTFS, read-only), 2 = USB FAT (root, read-only).
     drive: u8,
     /// Folder under the drive root, no drive letter: empty is the
     /// root.  192 bytes hold a real NTFS path of Arabic folders;
@@ -1151,7 +1151,7 @@ pub struct Desktop {
     fx_preview_name_len: usize,
     fx_preview_size: u64,
     fx_preview_dir: bool,
-    /// Drive the previewed row lives on (0 C:, 1 D: read-only).
+    /// Drive the previewed row lives on (0 C:, 1 D:, 2 USB; D:/USB read-only).
     fx_preview_drive: u8,
     fx_preview_note: &'static str,
     /// Verified PDF page count; zero means the preview is not navigable.
@@ -14146,7 +14146,7 @@ impl Desktop {
                 .s(" BOT detected; ")
                 .n(u.storage_readable as u64)
                 .s(" passed; ")
-                .s(if u.storage_available { "Terminal read only" } else { "unavailable" });
+                .s(if u.storage_available { "Files/Terminal RO" } else { "unavailable" });
             row(self, "USB storage", "تخزين USB", b.as_str(), &mut y);
         } else {
             row(self, "USB", "USB", "no xHCI controller found", &mut y);

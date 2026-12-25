@@ -40,7 +40,17 @@ budget. A disconnected or changed port, transport failure or
 inconsistent transfer quarantines the storage slot until reboot; its
 DMA page is never reused after a failed transaction.
 
-This is **not yet a Files-manager drive mount**, USB disk install target,
+Files now exposes a separate **USB** chip in each pane when a read-only
+storage probe succeeded. A click reads the FAT root; clicking the USB
+chip again refreshes it. Search and sort filter the bounded 32-entry
+root listing. Space or Enter previews root text files up to 2048 bytes
+as sanitized ASCII, with no rich rendering or execution. Subfolders are
+listed but cannot be entered. All edit, rename, create, delete, trash,
+move, copy, archive, clipboard, program launch and drag/drop paths
+refuse USB; C: and D: are not aliases for USB. When a storage slot is
+unavailable or the FAT parser refuses the media, Files reports an
+error and remains on the USB pane until the user switches back.
+This is **not a writable USB mount**, USB disk install target,
 copy/write capability, or a replacement for FLOWDATA. AHCI/NVMe mount
 and guarded-write behavior is unchanged. Long filenames, recursive
 directories, FAT12, exFAT, NTFS, larger files, multiple USB storage
@@ -72,6 +82,12 @@ python3 tests/usb_fat_qemu.py \
   --trial /path/to/rebuilt-trial.img --usb /path/to/disposable-usb.img \
   --out /path/to/new-test-output-directory
 ```
+
+The corresponding native Files UI test uses the same inputs and
+separately verifies the USB chip, actual text preview, refusal of
+destructive/transfer actions, and returning to C:. Run the command
+above using `tests/usb_files_qemu.py` instead, with a new output directory.
+It expects the standard 1280x800 trial window layout and one USB file.
 
 ## Verified results
 

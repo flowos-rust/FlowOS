@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Guest smoke test for the native three-page PDF viewer; no real disks.
+"""Guest smoke test for the native multi-page PDF viewer; no real disks.
 
 A new private copy of the supplied trial is populated with a synthetic PDF.
+Use --reportlab to test independent ASCII85+Flate compressed PDF generation.
 All QEMU writes are snapshots and the original trial is hashed before/after.
 The serial log proves page transitions; screenshots/OCR prove visible text.
 The test output is intentionally kept for review, even if a check fails.
@@ -19,6 +20,7 @@ from usb_fat_qemu import Qmp, digest, regular
 NAME = "PDNAVTST.PDF"
 DATA_OFFSET = 133120 * 512
 WORDS = {1: "ALPHA ORCHARD", 2: "BRAVO GARDEN", 3: "CHARLIE FOREST"}
+REPORTLAB_WORDS = {1: "DELTA RIVER", 2: "ECHO MEADOW"}
 
 
 def pack_pdf(objs, extras=b""):
@@ -52,6 +54,17 @@ def fixture():
     ])
 
 
+def reportlab_fixture(path):
+    from reportlab.pdfgen.canvas import Canvas
+    pdf=Canvas(str(path),pageCompression=1)
+    for msg in REPORTLAB_WORDS.values():
+        pdf.drawString(72,700,msg)
+        pdf.showPage()
+    pdf.save()
+    if b"/ASCII85Decode /FlateDecode" not in path.read_bytes():
+        raise ValueError("ReportLab did not generate the intended ASCII85+Flate filter chain")
+
+
 def wait_new(serial, text, prior=0, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -65,7 +78,7 @@ def normalized(s):
     return " ".join(re.findall(r"[A-Z0-9]+", s.upper()))
 
 
-def screenshot(q, out, label, page, tesseract):
+def screenshot(q, out, label, page, tesseract, words=WORDS):
     """Assert the active page's own marker, no other page's marker."""
     from PIL import Image
     target = out / (label + ".ppm")
@@ -80,11 +93,11 @@ def screenshot(q, out, label, page, tesseract):
                             check=True,capture_output=True,text=True,timeout=30)
     (out/(label+".ocr.txt")).write_text(result.stdout)
     visible = normalized(result.stdout)
-    if WORDS[page] not in visible or any(v in visible for p,v in WORDS.items() if p != page):
-        raise AssertionError(f"{label}: expected only {WORDS[page]!r}, OCR recorded in {label}.ocr.txt")
-    if not re.search(rf"(?<!\d){page}\s*[/|]\s*3(?!\d)",result.stdout):
+    if words[page] not in visible or any(v in visible for p,v in words.items() if p != page):
+        raise AssertionError(f"{label}: expected only {words[page]!r}, OCR recorded in {label}.ocr.txt")
+    if not re.search(rf"(?<!\d){page}\s*[/|]\s*{len(words)}(?!\d)",result.stdout):
         raise AssertionError(f"{label}: visible page counter not recognized; inspect screenshot and OCR")
-    print(f"{label}: visible caption {WORDS[page]}, counter {page}/3", flush=True)
+    print(f"{label}: visible caption {words[page]}, counter {page}/{len(words)}", flush=True)
 
 
 def main():
@@ -93,7 +106,10 @@ def main():
         ap.add_argument("--"+arg, required=True, type=Path)
     ap.add_argument("--mcopy",default="mcopy")
     ap.add_argument("--tesseract",default="tesseract")
+    ap.add_argument("--reportlab",action="store_true",help="Use a genuine two-page ReportLab ASCII85+Flate PDF")
     a = ap.parse_args()
+    words=REPORTLAB_WORDS if a.reportlab else WORDS
+    page_count=len(words)
     trial = regular(a.trial)
     a.out.mkdir(parents=True,exist_ok=False)
     out = a.out.resolve()
@@ -107,7 +123,10 @@ def main():
     if b[71:82] != b"FLOWDATA   " or b[510:512] != b"\x55\xaa":
         raise ValueError("Expected fixed FLOWDATA FAT32 layout; no fixture inserted")
     pdf = out/NAME
-    pdf.write_bytes(fixture())
+    if a.reportlab:
+        reportlab_fixture(pdf)
+    else:
+        pdf.write_bytes(fixture())
     img = f"{data_copy}@@{DATA_OFFSET}"
     subprocess.run([a.mcopy,"-i",img,"-o",str(pdf),"::/"+NAME],check=True)
     readback = out/"fixture-readback.pdf"
@@ -147,22 +166,24 @@ def main():
             q.key("spc")
             visits=Counter()
             def verify(page,label):
-                event=f"files: PDF page {page}/3 shown="
+                event=f"files: PDF page {page}/{page_count} shown="
                 wait_new(serial,event,visits[page])
                 visits[page]+=1
                 time.sleep(2)
-                screenshot(q,out,label,page,a.tesseract)
+                screenshot(q,out,label,page,a.tesseract,words)
             verify(1,"01-first")
-            q.key("right"); verify(2,"02-next")
-            q.key("right"); verify(3,"03-last")
+            for page in range(2,page_count+1):
+                q.key("right")
+                verify(page,"02-next" if page<page_count else "03-last")
             q.key("right"); time.sleep(2)
-            assert serial.read_text(errors="replace").count("files: PDF page 3/3 shown=")==1
-            screenshot(q,out,"04-last-boundary",3,a.tesseract)
-            q.key("left"); verify(2,"05-prev")
-            q.key("left"); verify(1,"06-first-again")
+            assert serial.read_text(errors="replace").count(f"files: PDF page {page_count}/{page_count} shown=")==1
+            screenshot(q,out,"04-last-boundary",page_count,a.tesseract,words)
+            for page in range(page_count-1,0,-1):
+                q.key("left")
+                verify(page,"05-prev" if page>1 else "06-first-again")
             q.key("left"); time.sleep(2)
-            assert serial.read_text(errors="replace").count("files: PDF page 1/3 shown=")==2
-            screenshot(q,out,"07-first-boundary",1,a.tesseract)
+            assert serial.read_text(errors="replace").count(f"files: PDF page 1/{page_count} shown=")==2
+            screenshot(q,out,"07-first-boundary",1,a.tesseract,words)
             q.key("esc")
             time.sleep(1)
             q.shot(out/"08-closed.ppm")
@@ -174,7 +195,7 @@ def main():
                 except subprocess.TimeoutExpired: proc.kill(); proc.wait()
             if digest(trial) != original_sha or digest(data_copy) != disk_sha:
                 raise RuntimeError("Trial image unexpectedly changed")
-    print("Guest navigation passed: 1→2→3→3→2→1→1; trial SHA-256 unchanged:", original_sha)
+    print(f"Guest navigation passed ({page_count} pages, both boundaries); trial SHA-256 unchanged:", original_sha)
 
 if __name__ == "__main__":
     main()

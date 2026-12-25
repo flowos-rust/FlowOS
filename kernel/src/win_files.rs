@@ -1,0 +1,1139 @@
+// Drives, huge folders, change watching and shell icons for
+// Windows programs (included into win32.rs, same module).
+//
+// C: is FLOWDATA exactly as before.  D: is the read-only NTFS
+// volume (storage_ntfs.rs) when this machine has one: a program
+// can list it, open and read its files -- Arabic and long names
+// included, through both the A (UTF-8) and W (UTF-16) doors --
+// and every write door refuses it with ERROR_WRITE_PROTECT
+// before anything is touched.  There is no NTFS write path in
+// the kernel at all, so this guard is a second lock, not the
+// only one.
+//
+// FindFirstFile/FindNextFile stream: the search holds its folder
+// and pattern and rescans in pages, so a folder with thousands
+// of rows enumerates whole instead of stopping at 128.  The old
+// snapshot semantics changed with it, stated plainly: entries
+// are the folder as it is when each page is read, which is also
+// all Windows itself promises.
+//
+// FindFirstChangeNotification watches a FLOWDATA folder through
+// the storage change generation: creating, deleting, renaming
+// or writing at or under it signals the handle, WaitForSingle
+// Object and WaitForMultipleObjects included, and
+// FindNextChangeNotification re-arms it.
+//
+// Shell icons are Flow's own drawings by file type:
+// SHGetFileInfoA/W and ExtractIconA hand out an HICON and a type
+// index and name, DrawIcon paints it, DestroyIcon frees it.  No
+// Microsoft icon, code or SDK anywhere.
+
+const DRIVE_C: u8 = 0;
+const DRIVE_D: u8 = 1;
+const PATH_MAX: usize = 192;
+
+#[derive(Clone, Copy)]
+struct ChangeWatch {
+    used: bool,
+    generation: u32,
+    path: [u8; 96],
+    path_len: usize,
+    seen: u64,
+    subtree: bool,
+}
+
+const NO_WATCH: ChangeWatch = ChangeWatch {
+    used: false,
+    generation: 0,
+    path: [0; 96],
+    path_len: 0,
+    seen: 0,
+    subtree: false,
+};
+
+#[derive(Clone, Copy)]
+struct IconSlot {
+    used: bool,
+    generation: u32,
+    kind: u8,
+}
+
+const NO_ICON: IconSlot = IconSlot {
+    used: false,
+    generation: 0,
+    kind: 0,
+};
+
+fn watch_handle(slot: usize, generation: u32) -> u64 {
+    0x6000_0000 + ((generation as u64 & 0xffff) << 8) + (slot as u64 + 1) * 4
+}
+
+fn icon_handle(slot: usize, generation: u32) -> u64 {
+    0x6100_0000 + ((generation as u64 & 0xffff) << 8) + (slot as u64 + 1) * 4
+}
+
+fn find_watch(state: &State, handle: u64) -> Option<usize> {
+    state
+        .watches
+        .iter()
+        .enumerate()
+        .position(|(i, w)| w.used && watch_handle(i, w.generation) == handle)
+}
+
+/// A path with its drive: `C:\x` and `\x` are FLOWDATA from the
+/// root, `D:\x` is the NTFS volume, a plain relative name joins
+/// the current folder on C:.  UTF-8 bytes pass (Arabic NTFS
+/// names); control and Windows-forbidden characters do not.
+fn normalize_drive(
+    input: &[u8],
+    cwd: &[u8],
+    out: &mut [u8; PATH_MAX],
+    allow_root: bool,
+) -> Result<(u8, usize), u32> {
+    let mut path = input;
+    let mut drive = DRIVE_C;
+    let mut absolute = false;
+    if path.len() >= 2 && path[1] == b':' {
+        drive = match path[0].to_ascii_uppercase() {
+            b'C' => DRIVE_C,
+            b'D' => DRIVE_D,
+            _ => return Err(ERROR_PATH_NOT_FOUND),
+        };
+        path = &path[2..];
+        absolute = matches!(path.first(), Some(b'/' | b'\\'));
+        if drive == DRIVE_D && !absolute && !path.is_empty() {
+            // D:foo is drive-relative on Windows; Flow has no
+            // per-drive current folder, so it is refused rather
+            // than guessed at the root.
+            return Err(ERROR_PATH_NOT_FOUND);
+        }
+        if drive == DRIVE_D {
+            absolute = true;
+        }
+    } else if matches!(path.first(), Some(b'/' | b'\\')) {
+        absolute = true;
+    }
+    while matches!(path.first(), Some(b'/' | b'\\')) {
+        path = &path[1..];
+    }
+    if drive == DRIVE_D && storage::ntfs_volume().is_none() {
+        return Err(ERROR_PATH_NOT_FOUND);
+    }
+    if path.is_empty() {
+        if !allow_root {
+            return Err(ERROR_INVALID_NAME);
+        }
+        let base = if absolute { &[][..] } else { cwd };
+        out[..base.len()].copy_from_slice(base);
+        return Ok((drive, base.len()));
+    }
+    for component in path.split(|&b| b == b'/' || b == b'\\') {
+        if component.is_empty()
+            || component == b"."
+            || component == b".."
+            || component
+                .iter()
+                .any(|&b| b < 0x20 || b == 0x7f || b"<>:\\\"|?*".contains(&b))
+        {
+            return Err(ERROR_INVALID_NAME);
+        }
+    }
+    let base = if absolute { &[][..] } else { cwd };
+    let total = base.len() + usize::from(!base.is_empty()) + path.len();
+    if total >= out.len() {
+        return Err(ERROR_INVALID_NAME);
+    }
+    out[..base.len()].copy_from_slice(base);
+    let mut at = base.len();
+    if at > 0 {
+        out[at] = b'/';
+        at += 1;
+    }
+    for &b in path {
+        out[at] = if b == b'\\' { b'/' } else { b };
+        at += 1;
+    }
+    Ok((drive, at))
+}
+
+/// A W path as UTF-8: real UTF-16, Arabic included, proved whole
+/// before anything is touched.  An unpaired surrogate is 1113.
+fn wide_path_utf8(process: usize, at: u64, out: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+    let (_, hi, _) = *regions(process)
+        .iter()
+        .find(|(lo, hi, _)| at >= *lo && at < *hi)
+        .ok_or(ERROR_NOACCESS)?;
+    let available = ((hi - at) / 2) as usize;
+    let scan = available.min(PATH_MAX);
+    let mut bytes = [0u8; PATH_MAX * 2];
+    if scan == 0 || !copy_from_user(process, at, &mut bytes[..scan * 2]) {
+        return Err(ERROR_NOACCESS);
+    }
+    let Some(count) = (0..scan).find(|&i| unit_at(&bytes, i) == 0) else {
+        return Err(if scan == PATH_MAX {
+            ERROR_INVALID_NAME
+        } else {
+            ERROR_NOACCESS
+        });
+    };
+    if count == 0 {
+        return Err(ERROR_INVALID_NAME);
+    }
+    let (mut i, mut n) = (0, 0);
+    while i < count {
+        let scalar =
+            decode_utf16(&bytes, count, &mut i).ok_or(ERROR_NO_UNICODE_TRANSLATION)?;
+        let mut tmp = [0u8; 4];
+        let encoded = encode_utf8_scalar(scalar, &mut tmp);
+        if n + encoded >= out.len() {
+            return Err(ERROR_INVALID_NAME);
+        }
+        out[n..n + encoded].copy_from_slice(&tmp[..encoded]);
+        n += encoded;
+    }
+    Ok(n)
+}
+
+fn encode_utf8_scalar(scalar: u32, out: &mut [u8; 4]) -> usize {
+    if scalar < 0x80 {
+        out[0] = scalar as u8;
+        1
+    } else if scalar < 0x800 {
+        out[0] = 0xc0 | (scalar >> 6) as u8;
+        out[1] = 0x80 | (scalar & 0x3f) as u8;
+        2
+    } else if scalar < 0x10000 {
+        out[0] = 0xe0 | (scalar >> 12) as u8;
+        out[1] = 0x80 | ((scalar >> 6) & 0x3f) as u8;
+        out[2] = 0x80 | (scalar & 0x3f) as u8;
+        3
+    } else {
+        out[0] = 0xf0 | (scalar >> 18) as u8;
+        out[1] = 0x80 | ((scalar >> 12) & 0x3f) as u8;
+        out[2] = 0x80 | ((scalar >> 6) & 0x3f) as u8;
+        out[3] = 0x80 | (scalar & 0x3f) as u8;
+        4
+    }
+}
+
+/// One path argument with its drive, A or W.
+fn drive_path_argument(
+    process: usize,
+    state: &State,
+    at: u64,
+    wide: bool,
+    allow_root: bool,
+    out: &mut [u8; PATH_MAX],
+) -> Result<(u8, usize), u32> {
+    let mut raw = [0u8; PATH_MAX];
+    let n = if wide {
+        wide_path_utf8(process, at, &mut raw)?
+    } else {
+        user_path(process, at, &mut raw).ok_or(ERROR_NOACCESS)?
+    };
+    normalize_drive(&raw[..n], &state.cwd[..state.cwd_len], out, allow_root)
+}
+
+/// Existence, folder-ness and size on either drive.
+fn drive_path_info(drive: u8, path: &[u8]) -> Option<(bool, u64)> {
+    if drive == DRIVE_D {
+        if path.is_empty() {
+            return Some((true, 0));
+        }
+        let entry = storage::ntfs_path_info(path)?;
+        Some((entry.directory, entry.size))
+    } else if path.is_empty() {
+        Some((true, 0))
+    } else {
+        storage::path_info(path).map(|(directory, size)| (directory, size as u64))
+    }
+}
+
+// ---- streaming FindFirstFile / FindNextFile -----------------------------------
+
+#[derive(Clone, Copy)]
+struct FindEntry {
+    name: [u8; 128],
+    name_len: usize,
+    short: [u8; 12],
+    short_len: usize,
+    size: u64,
+    directory: bool,
+    modified: u64, // FILETIME, 0 when unknown
+}
+
+const NO_FIND_ENTRY: FindEntry = FindEntry {
+    name: [0; 128],
+    name_len: 0,
+    short: [0; 12],
+    short_len: 0,
+    size: 0,
+    directory: false,
+    modified: 0,
+};
+
+/// The next raw entry of the search's folder at or after `skip`
+/// that matches the pattern, with the raw index just past it.
+/// Pages through storage in chunks; the folder is never held.
+fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
+    let mut at = skip;
+    loop {
+        if find.drive == DRIVE_D {
+            let mut page = [storage::NO_NTFS_ENTRY; 32];
+            let (written, total) =
+                storage::ntfs_list_dir(&find.dir[..find.dir_len], at, &mut page);
+            if written == 0 {
+                return None;
+            }
+            for (i, entry) in page[..written].iter().enumerate() {
+                if wildcard(
+                    &find.pattern[..find.pattern_len],
+                    &entry.name[..entry.name_len],
+                ) {
+                    return Some((
+                        FindEntry {
+                            name: entry.name,
+                            name_len: entry.name_len,
+                            short: [0; 12],
+                            short_len: 0,
+                            size: entry.size,
+                            directory: entry.directory,
+                            modified: entry.modified,
+                        },
+                        at + i + 1,
+                    ));
+                }
+            }
+            at += written;
+            if at >= total {
+                return None;
+            }
+        } else {
+            let mut page = [storage::NO_FILE; 32];
+            let (written, total) =
+                storage::list_dir_page(&find.dir[..find.dir_len], at, &mut page);
+            if written == 0 {
+                return None;
+            }
+            for (i, entry) in page[..written].iter().enumerate() {
+                if wildcard(
+                    &find.pattern[..find.pattern_len],
+                    &entry.name[..entry.name_len],
+                ) {
+                    let mut name = [0u8; 128];
+                    name[..entry.name_len].copy_from_slice(&entry.name[..entry.name_len]);
+                    return Some((
+                        FindEntry {
+                            name,
+                            name_len: entry.name_len,
+                            short: entry.short_name,
+                            short_len: entry.short_len,
+                            size: entry.size as u64,
+                            directory: entry.directory,
+                            modified: fat_filetime(
+                                entry.modified_date,
+                                entry.modified_time,
+                            ),
+                        },
+                        at + i + 1,
+                    ));
+                }
+            }
+            at += written;
+            if at >= total {
+                return None;
+            }
+        }
+    }
+}
+
+/// WIN32_FIND_DATAA (320 bytes) or WIN32_FIND_DATAW (592 bytes:
+/// the same head, then 260 UTF-16 name units and 14 alternate).
+fn put_find_data(process: usize, at: u64, entry: &FindEntry, wide: bool) -> bool {
+    let attributes: u32 = if entry.directory { 0x10 } else { 0x80 };
+    if !wide {
+        let mut out = [0u8; 320];
+        out[..4].copy_from_slice(&attributes.to_le_bytes());
+        out[20..28].copy_from_slice(&entry.modified.to_le_bytes());
+        out[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+        let take = entry.name_len.min(259);
+        out[44..44 + take].copy_from_slice(&entry.name[..take]);
+        // The 8.3 alias, when it differs from the long name.
+        if entry.short_len > 0
+            && entry.short[..entry.short_len] != entry.name[..entry.name_len]
+        {
+            let take = entry.short_len.min(13);
+            out[304..304 + take].copy_from_slice(&entry.short[..take]);
+        }
+        copy_to_user(process, at, &out)
+    } else {
+        let mut out = [0u8; 592];
+        out[..4].copy_from_slice(&attributes.to_le_bytes());
+        out[20..28].copy_from_slice(&entry.modified.to_le_bytes());
+        out[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+        // UTF-8 name back to UTF-16 units.
+        let name = &entry.name[..entry.name_len];
+        let mut units = 0usize;
+        let mut i = 0usize;
+        while i < name.len() && units < 259 {
+            let (scalar, used) = decode_utf8_scalar(&name[i..]);
+            i += used;
+            if scalar >= 0x10000 {
+                if units + 2 > 259 {
+                    break;
+                }
+                let v = scalar - 0x10000;
+                out[44 + units * 2..46 + units * 2]
+                    .copy_from_slice(&(0xd800 + (v >> 10) as u16).to_le_bytes());
+                units += 1;
+                out[44 + units * 2..46 + units * 2]
+                    .copy_from_slice(&(0xdc00 + (v & 0x3ff) as u16).to_le_bytes());
+                units += 1;
+            } else {
+                out[44 + units * 2..46 + units * 2]
+                    .copy_from_slice(&(scalar as u16).to_le_bytes());
+                units += 1;
+            }
+        }
+        if entry.short_len > 0
+            && entry.short[..entry.short_len] != entry.name[..entry.name_len]
+        {
+            for i in 0..entry.short_len.min(13) {
+                out[564 + i * 2..566 + i * 2]
+                    .copy_from_slice(&(entry.short[i] as u16).to_le_bytes());
+            }
+        }
+        copy_to_user(process, at, &out)
+    }
+}
+
+fn decode_utf8_scalar(bytes: &[u8]) -> (u32, usize) {
+    let b = bytes[0];
+    if b < 0x80 {
+        return (b as u32, 1);
+    }
+    let (mut scalar, len) = if b >= 0xf0 {
+        ((b & 0x07) as u32, 4)
+    } else if b >= 0xe0 {
+        ((b & 0x0f) as u32, 3)
+    } else if b >= 0xc0 {
+        ((b & 0x1f) as u32, 2)
+    } else {
+        return (0xfffd, 1);
+    };
+    if bytes.len() < len {
+        return (0xfffd, 1);
+    }
+    for &next in &bytes[1..len] {
+        if next & 0xc0 != 0x80 {
+            return (0xfffd, 1);
+        }
+        scalar = (scalar << 6) | (next & 0x3f) as u32;
+    }
+    (scalar, len)
+}
+
+fn find_first(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
+    let data_size = if wide { 592 } else { 320 };
+    if !writable_ok(process, a[1], data_size) {
+        return fail(state, ERROR_NOACCESS, INVALID);
+    }
+    let mut raw = [0u8; PATH_MAX];
+    let n = if wide {
+        match wide_path_utf8(process, a[0], &mut raw) {
+            Ok(n) => n,
+            Err(e) => return fail(state, e, INVALID),
+        }
+    } else {
+        match user_path(process, a[0], &mut raw) {
+            Some(n) => n,
+            None => return fail(state, ERROR_NOACCESS, INVALID),
+        }
+    };
+    let raw = &raw[..n];
+    let last = raw
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |i| i + 1);
+    let pattern_at = if last == 0 && raw.len() >= 2 && raw[1] == b':' {
+        2
+    } else {
+        last
+    };
+    if pattern_at >= raw.len()
+        || raw[..pattern_at].iter().any(|&b| b == b'*' || b == b'?')
+        || raw.len() - pattern_at > 128
+    {
+        return fail(state, ERROR_INVALID_NAME, INVALID);
+    }
+    let mut pattern = [0u8; 128];
+    let pattern_len = raw.len() - pattern_at;
+    pattern[..pattern_len].copy_from_slice(&raw[pattern_at..]);
+    let mut stood = [0u8; PATH_MAX];
+    stood[..n].copy_from_slice(raw);
+    for b in &mut stood[pattern_at..n] {
+        if *b == b'*' || *b == b'?' {
+            *b = b'A';
+        }
+    }
+    let cwd = state.cwd;
+    let cwd_len = state.cwd_len;
+    let mut path = [0u8; PATH_MAX];
+    let (drive, path_len) =
+        match normalize_drive(&stood[..n], &cwd[..cwd_len], &mut path, false) {
+            Ok(v) => v,
+            Err(e) => return fail(state, e, INVALID),
+        };
+    let dir_len = path[..path_len]
+        .iter()
+        .rposition(|&b| b == b'/')
+        .unwrap_or(0);
+    if dir_len > 0
+        && !matches!(drive_path_info(drive, &path[..dir_len]), Some((true, _)))
+    {
+        return fail(state, ERROR_PATH_NOT_FOUND, INVALID);
+    }
+    let Some(slot) = state.finds.iter().position(|f| !f.used) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID);
+    };
+    let generation = state.next_generation;
+    state.next_generation = state.next_generation.wrapping_add(1).max(1);
+    {
+        let find = &mut state.finds[slot];
+        find.used = true;
+        find.generation = generation;
+        find.drive = drive;
+        find.dir = [0; PATH_MAX];
+        find.dir[..dir_len].copy_from_slice(&path[..dir_len]);
+        find.dir_len = dir_len;
+        find.pattern = pattern;
+        find.pattern_len = pattern_len;
+        find.next = 0;
+        find.wide = wide;
+    }
+    let find = state.finds[slot];
+    let Some((entry, next)) = find_scan(&find, 0) else {
+        state.finds[slot].used = false;
+        return fail(state, ERROR_FILE_NOT_FOUND, INVALID);
+    };
+    if !put_find_data(process, a[1], &entry, wide) {
+        state.finds[slot].used = false;
+        return fail(state, ERROR_NOACCESS, INVALID);
+    }
+    state.finds[slot].next = next;
+    serial::write(b"win32 files: FindFirstFile ");
+    serial::write(if drive == DRIVE_D { b"D:/" } else { b"C:/" });
+    serial::write(&path[..dir_len]);
+    serial::write(b" pattern=");
+    serial::write(&pattern[..pattern_len]);
+    serial::write(b"\n");
+    state.last_error = 0;
+    find_handle(slot, generation)
+}
+
+fn find_next(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
+    let Some(slot) = state
+        .finds
+        .iter()
+        .enumerate()
+        .position(|(i, f)| f.used && find_handle(i, f.generation) == a[0])
+    else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    if !writable_ok(process, a[1], if wide { 592 } else { 320 }) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let find = state.finds[slot];
+    let Some((entry, next)) = find_scan(&find, find.next) else {
+        return fail(state, ERROR_NO_MORE_FILES, 0);
+    };
+    if !put_find_data(process, a[1], &entry, wide) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.finds[slot].next = next;
+    state.last_error = 0;
+    1
+}
+
+// ---- shell icons -----------------------------------------------------------------
+
+/// Icon kinds, also the SHGetFileInfo system index.
+const ICON_GENERIC: u8 = 0;
+const ICON_FOLDER: u8 = 1;
+const ICON_IMAGE: u8 = 2;
+const ICON_VIDEO: u8 = 3;
+const ICON_AUDIO: u8 = 4;
+const ICON_TEXT: u8 = 5;
+const ICON_PROGRAM: u8 = 6;
+const ICON_ARCHIVE: u8 = 7;
+const ICON_PDF: u8 = 8;
+const ICON_DRIVE: u8 = 9;
+
+fn icon_kind(name: &[u8], directory: bool) -> u8 {
+    if directory {
+        return ICON_FOLDER;
+    }
+    let ext = match name.iter().rposition(|&b| b == b'.') {
+        Some(i) => &name[i + 1..],
+        None => return ICON_GENERIC,
+    };
+    let is = |list: &[&[u8]]| list.iter().any(|e| ext.eq_ignore_ascii_case(e));
+    if is(&[b"png", b"jpg", b"jpeg", b"gif", b"bmp", b"webp", b"ico"]) {
+        ICON_IMAGE
+    } else if is(&[b"mp4", b"mkv", b"avi", b"mov", b"webm", b"wmv"]) {
+        ICON_VIDEO
+    } else if is(&[b"mp3", b"wav", b"flac", b"ogg", b"m4a"]) {
+        ICON_AUDIO
+    } else if is(&[b"txt", b"md", b"log", b"ini", b"cfg", b"json", b"xml", b"csv"]) {
+        ICON_TEXT
+    } else if is(&[b"exe", b"dll", b"com", b"bat", b"msi"]) {
+        ICON_PROGRAM
+    } else if is(&[b"zip", b"rar", b"7z", b"tar", b"gz", b"xz"]) {
+        ICON_ARCHIVE
+    } else if is(&[b"pdf"]) {
+        ICON_PDF
+    } else {
+        ICON_GENERIC
+    }
+}
+
+fn icon_type_name(kind: u8, arabic: bool) -> &'static [u8] {
+    match (kind, arabic) {
+        (ICON_FOLDER, false) => b"Folder",
+        (ICON_FOLDER, true) => "مجلد".as_bytes(),
+        (ICON_IMAGE, false) => b"Image",
+        (ICON_IMAGE, true) => "صورة".as_bytes(),
+        (ICON_VIDEO, false) => b"Video",
+        (ICON_VIDEO, true) => "فيديو".as_bytes(),
+        (ICON_AUDIO, false) => b"Audio",
+        (ICON_AUDIO, true) => "صوت".as_bytes(),
+        (ICON_TEXT, false) => b"Text document",
+        (ICON_TEXT, true) => "مستند نصي".as_bytes(),
+        (ICON_PROGRAM, false) => b"Application",
+        (ICON_PROGRAM, true) => "برنامج".as_bytes(),
+        (ICON_ARCHIVE, false) => b"Archive",
+        (ICON_ARCHIVE, true) => "أرشيف".as_bytes(),
+        (ICON_PDF, false) => b"PDF document",
+        (ICON_PDF, true) => "مستند PDF".as_bytes(),
+        (ICON_DRIVE, false) => b"Drive",
+        (ICON_DRIVE, true) => "قرص".as_bytes(),
+        (_, false) => b"File",
+        (_, true) => "ملف".as_bytes(),
+    }
+}
+
+/// One pixel of Flow's own 32x32 icon for a kind, ARGB; None is
+/// transparent.  Drawn shapes, no copied artwork.
+fn icon_pixel(kind: u8, x: i32, y: i32) -> Option<u32> {
+    let blue = 0xff2e_7fd9;
+    let deep = 0xff1b_4f8a;
+    let paper = 0xfff4_f7fb;
+    let edge = 0xff8a_9bb0;
+    let orange = 0xfff2_8c28;
+    let in_rect = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        (x0..x1).contains(&x) && (y0..y1).contains(&y)
+    };
+    match kind {
+        ICON_FOLDER => {
+            if in_rect(2, 6, 14, 11) || in_rect(2, 10, 30, 27) {
+                Some(if y < 12 { orange } else { 0xfff6_b84c })
+            } else {
+                None
+            }
+        }
+        ICON_DRIVE => {
+            if in_rect(3, 9, 29, 24) {
+                Some(if y >= 20 { deep } else { blue })
+            } else if in_rect(23, 16, 27, 19) {
+                Some(0xff7d_e08a)
+            } else {
+                None
+            }
+        }
+        _ => {
+            // A page with a folded corner, then a kind mark.
+            let page = in_rect(7, 2, 25, 30) && !(x >= 20 && y < 7 && x - 20 >= 6 - y);
+            if !page {
+                return None;
+            }
+            if x == 7 || x == 24 || y == 2 || y == 29 {
+                return Some(edge);
+            }
+            let mark = match kind {
+                ICON_IMAGE => {
+                    // Sun and hills.
+                    (x - 12) * (x - 12) + (y - 10) * (y - 10) <= 9
+                        || (y >= 24 - (x - 9).abs() / 2 && y <= 25 && x >= 9 && x <= 23)
+                }
+                ICON_VIDEO => {
+                    // Play triangle.
+                    x >= 12 && x <= 21 && (y - 16).abs() <= (21 - x) / 2 + 1
+                }
+                ICON_AUDIO => {
+                    // Note: stem, flag and head.
+                    in_rect(17, 7, 19, 22)
+                        || in_rect(17, 7, 23, 11)
+                        || (x - 14) * (x - 14) + (y - 23) * (y - 23) <= 12
+                }
+                ICON_TEXT => {
+                    (10..22).contains(&x) && [9, 13, 17, 21].contains(&y)
+                }
+                ICON_PROGRAM => {
+                    // Window with a title bar.
+                    in_rect(10, 9, 23, 24) && (y <= 12 || x == 10 || x == 22 || y == 23)
+                }
+                ICON_ARCHIVE => {
+                    // Zipper teeth down the middle.
+                    (15..18).contains(&x) && y % 4 < 2
+                }
+                ICON_PDF => in_rect(10, 12, 23, 20),
+                _ => false,
+            };
+            if mark {
+                Some(match kind {
+                    ICON_IMAGE => 0xff3f_ae5a,
+                    ICON_VIDEO => orange,
+                    ICON_AUDIO => 0xff8a_5fd6,
+                    ICON_PROGRAM => blue,
+                    ICON_ARCHIVE => 0xffb0_7a3f,
+                    ICON_PDF => 0xffd9_3b3b,
+                    _ => deep,
+                })
+            } else {
+                Some(paper)
+            }
+        }
+    }
+}
+
+fn make_icon(state: &mut State, kind: u8) -> u64 {
+    let Some(slot) = state.icons.iter().position(|i| !i.used) else {
+        return 0;
+    };
+    let generation = state.next_generation;
+    state.next_generation = state.next_generation.wrapping_add(1).max(1);
+    state.icons[slot] = IconSlot {
+        used: true,
+        generation,
+        kind,
+    };
+    icon_handle(slot, generation)
+}
+
+fn draw_icon(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    // DrawIcon(hdc, x, y, hicon): 32x32 at the point.
+    let Some(slot) = state
+        .icons
+        .iter()
+        .enumerate()
+        .position(|(i, icon)| icon.used && icon_handle(i, icon.generation) == a[3])
+    else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let kind = state.icons[slot].kind;
+    let (x0, y0) = (a[1] as u32 as i32, a[2] as u32 as i32);
+    let _ = process;
+    let drawn = with_dc(state, a[0], |state| {
+        let (cw, ch) = (state.gui.dc_w, state.gui.dc_h);
+        let pixels = dc_pixels(&state.gui);
+        for y in 0..32 {
+            for x in 0..32 {
+                if let Some(color) = icon_pixel(kind, x, y) {
+                    gdi_put(pixels, cw, ch, x0 + x, y0 + y, color);
+                }
+            }
+        }
+        1
+    });
+    match drawn {
+        Some(_) => {
+            state.last_error = 0;
+            1
+        }
+        None => fail(state, ERROR_INVALID_HANDLE, 0),
+    }
+}
+
+// ---- the new operations ------------------------------------------------------------
+
+fn files_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -> u64 {
+    match operation {
+        439 => {
+            // GetLogicalDrives: C: always, D: when NTFS mounted.
+            state.last_error = 0;
+            (1u64 << 2) | if storage::ntfs_volume().is_some() { 1 << 3 } else { 0 }
+        }
+        440 | 441 => {
+            // GetDriveTypeA/W(root): 3 fixed, 1 no root directory.
+            let mut raw = [0u8; PATH_MAX];
+            let n = if operation == 441 {
+                match wide_path_utf8(process, a[0], &mut raw) {
+                    Ok(n) => n,
+                    Err(e) => return fail(state, e, 1),
+                }
+            } else {
+                match user_path(process, a[0], &mut raw) {
+                    Some(n) => n,
+                    None => return fail(state, ERROR_NOACCESS, 1),
+                }
+            };
+            let drive = if n >= 2 && raw[1] == b':' {
+                raw[0].to_ascii_uppercase()
+            } else {
+                b'C'
+            };
+            state.last_error = 0;
+            match drive {
+                b'C' => 3,
+                b'D' if storage::ntfs_volume().is_some() => 3,
+                _ => 1,
+            }
+        }
+        442 => volume_information(process, state, a, false),
+        443 => volume_information(process, state, a, true),
+        444 | 445 => {
+            // FindFirstChangeNotificationA/W(path, subtree, filter)
+            let mut path = [0u8; PATH_MAX];
+            let (drive, len) = match drive_path_argument(
+                process,
+                state,
+                a[0],
+                operation == 445,
+                true,
+                &mut path,
+            ) {
+                Ok(v) => v,
+                Err(e) => return fail(state, e, INVALID),
+            };
+            if drive == DRIVE_D {
+                // NTFS is read-only here; nothing inside Flow can
+                // change it, and a watcher that never fires would
+                // be a lie by omission.  Refused by name.
+                return fail(state, ERROR_NOT_SUPPORTED, INVALID);
+            }
+            if !matches!(drive_path_info(drive, &path[..len]), Some((true, _))) {
+                return fail(state, ERROR_PATH_NOT_FOUND, INVALID);
+            }
+            if len > 96 {
+                return fail(state, ERROR_INVALID_NAME, INVALID);
+            }
+            let Some(slot) = state.watches.iter().position(|w| !w.used) else {
+                return fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID);
+            };
+            let generation = state.next_generation;
+            state.next_generation = state.next_generation.wrapping_add(1).max(1);
+            let watch = &mut state.watches[slot];
+            watch.used = true;
+            watch.generation = generation;
+            watch.path = [0; 96];
+            watch.path[..len].copy_from_slice(&path[..len]);
+            watch.path_len = len;
+            watch.seen = storage::change_generation();
+            watch.subtree = a[1] as u32 != 0;
+            state.last_error = 0;
+            watch_handle(slot, generation)
+        }
+        446 => {
+            // FindNextChangeNotification(handle): re-arm.
+            match find_watch(state, a[0]) {
+                Some(slot) => {
+                    state.watches[slot].seen = storage::change_generation();
+                    state.last_error = 0;
+                    1
+                }
+                None => fail(state, ERROR_INVALID_HANDLE, 0),
+            }
+        }
+        447 | 448 => sh_get_file_info(process, state, a, operation == 448),
+        449 => {
+            // ExtractIconA(instance, path, index): the type icon
+            // for the named file; index -1 asks the count (1).
+            if a[2] as u32 as i32 == -1 {
+                state.last_error = 0;
+                return 1;
+            }
+            let mut path = [0u8; PATH_MAX];
+            let (drive, len) =
+                match drive_path_argument(process, state, a[1], false, true, &mut path) {
+                    Ok(v) => v,
+                    Err(e) => return fail(state, e, 0),
+                };
+            let directory = drive_path_info(drive, &path[..len])
+                .map(|(d, _)| d)
+                .unwrap_or(false);
+            let name = &path[..len];
+            let base = match name.iter().rposition(|&b| b == b'/') {
+                Some(i) => &name[i + 1..],
+                None => name,
+            };
+            let kind = if len == 0 { ICON_DRIVE } else { icon_kind(base, directory) };
+            let icon = make_icon(state, kind);
+            if icon == 0 {
+                return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+            }
+            state.last_error = 0;
+            icon
+        }
+        450 => draw_icon(process, state, a),
+        451 => {
+            // DestroyIcon
+            match state
+                .icons
+                .iter()
+                .enumerate()
+                .position(|(i, icon)| icon.used && icon_handle(i, icon.generation) == a[0])
+            {
+                Some(slot) => {
+                    state.icons[slot].used = false;
+                    state.last_error = 0;
+                    1
+                }
+                None => fail(state, ERROR_INVALID_HANDLE, 0),
+            }
+        }
+        452 => {
+            // GetDiskFreeSpaceExA(root, free_to_caller, total, free)
+            let mut raw = [0u8; PATH_MAX];
+            let n = match user_path(process, a[0], &mut raw) {
+                Some(n) => n,
+                None => return fail(state, ERROR_NOACCESS, 0),
+            };
+            let drive = if n >= 2 && raw[1] == b':' {
+                raw[0].to_ascii_uppercase()
+            } else {
+                b'C'
+            };
+            let (total, free) = match drive {
+                b'C' => match storage::free_space() {
+                    Ok((free_clusters, cluster_bytes)) => {
+                        let total = storage::mounted()
+                            .map_or(0, |i| i.partition_sectors * 512);
+                        (total, free_clusters as u64 * cluster_bytes as u64)
+                    }
+                    Err(_) => (0, 0),
+                },
+                b'D' => match storage::ntfs_volume() {
+                    Some(volume) => (volume.sectors * 512, 0),
+                    None => return fail(state, ERROR_PATH_NOT_FOUND, 0),
+                },
+                _ => return fail(state, ERROR_PATH_NOT_FOUND, 0),
+            };
+            for (at, value) in [(a[1], free), (a[2], total), (a[3], free)] {
+                if at != 0 && !copy_to_user(process, at, &value.to_le_bytes()) {
+                    return fail(state, ERROR_NOACCESS, 0);
+                }
+            }
+            state.last_error = 0;
+            1
+        }
+        453 => fail(state, ERROR_NOT_SUPPORTED, 0), // ReadDirectoryChangesW
+        _ => fail(state, ERROR_NOT_SUPPORTED, 0),
+    }
+}
+
+fn volume_information(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
+    // GetVolumeInformationA/W(root, label, label_size, serial,
+    // max_component, flags, fs_name, fs_size)
+    let mut raw = [0u8; PATH_MAX];
+    let n = if wide {
+        match wide_path_utf8(process, a[0], &mut raw) {
+            Ok(n) => n,
+            Err(e) => return fail(state, e, 0),
+        }
+    } else {
+        match user_path(process, a[0], &mut raw) {
+            Some(n) => n,
+            None => return fail(state, ERROR_NOACCESS, 0),
+        }
+    };
+    let drive = if n >= 2 && raw[1] == b':' {
+        raw[0].to_ascii_uppercase()
+    } else {
+        b'C'
+    };
+    let (label, fs_name, max_component, flags): (&[u8], &[u8], u32, u32) = match drive {
+        b'C' => (b"FLOWDATA", b"FAT32", 255, 0x0000_0002),
+        b'D' => match storage::ntfs_volume() {
+            Some(volume) => {
+                // Leak-free label copy through a static: the
+                // volume struct is Copy and this call is serial.
+                static mut LABEL: [u8; 64] = [0; 64];
+                static mut LABEL_LEN: usize = 0;
+                unsafe {
+                    (*ptr::addr_of_mut!(LABEL)) = volume.label;
+                    *ptr::addr_of_mut!(LABEL_LEN) = volume.label_len;
+                    (
+                        &(&*ptr::addr_of!(LABEL))[..*ptr::addr_of!(LABEL_LEN)],
+                        b"NTFS",
+                        255,
+                        // FILE_CASE_PRESERVED_NAMES |
+                        // FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME
+                        0x0000_0002 | 0x0000_0004 | 0x0008_0000,
+                    )
+                }
+            }
+            None => return fail(state, ERROR_PATH_NOT_FOUND, 0),
+        },
+        _ => return fail(state, ERROR_PATH_NOT_FOUND, 0),
+    };
+    let put_text = |at: u64, size: u64, text: &[u8]| -> bool {
+        if at == 0 {
+            return true;
+        }
+        if wide {
+            let units = size as usize;
+            if units == 0 {
+                return false;
+            }
+            let mut out = [0u8; 512];
+            let mut written = 0usize;
+            let mut i = 0usize;
+            while i < text.len() && written + 1 < units.min(256) {
+                let (scalar, used) = decode_utf8_scalar(&text[i..]);
+                i += used;
+                if scalar >= 0x10000 {
+                    continue;
+                }
+                out[written * 2..written * 2 + 2]
+                    .copy_from_slice(&(scalar as u16).to_le_bytes());
+                written += 1;
+            }
+            copy_to_user(process, at, &out[..(written + 1) * 2])
+        } else {
+            let size = size as usize;
+            if size == 0 {
+                return false;
+            }
+            let take = text.len().min(size - 1);
+            copy_to_user(process, at, &text[..take])
+                && copy_to_user(process, at + take as u64, &[0])
+        }
+    };
+    if !put_text(a[1], a[2], label) || !put_text(a[6], a[7], fs_name) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if !put_dword(process, a[3], 0x464c_4f57)
+        || !put_dword(process, a[4], max_component)
+        || !put_dword(process, a[5], flags)
+    {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.last_error = 0;
+    1
+}
+
+fn sh_get_file_info(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
+    // SHGetFileInfoA/W(path, attributes, info, info_size, flags)
+    const SHGFI_ICON: u32 = 0x100;
+    const SHGFI_DISPLAYNAME: u32 = 0x200;
+    const SHGFI_TYPENAME: u32 = 0x400;
+    const SHGFI_SYSICONINDEX: u32 = 0x4000;
+    const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+    let flags = a[4] as u32;
+    let info_size = if wide { 688 } else { 356 };
+    if a[2] == 0 || (a[3] as usize) < info_size || !writable_ok(process, a[2], info_size as u64)
+    {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut path = [0u8; PATH_MAX];
+    let (drive, len) =
+        match drive_path_argument(process, state, a[0], wide, true, &mut path) {
+            Ok(v) => v,
+            Err(e) => return fail(state, e, 0),
+        };
+    let (directory, exists) = if flags & SHGFI_USEFILEATTRIBUTES != 0 {
+        (a[1] as u32 & 0x10 != 0, true)
+    } else {
+        match drive_path_info(drive, &path[..len]) {
+            Some((directory, _)) => (directory, true),
+            None => (false, false),
+        }
+    };
+    if !exists {
+        return fail(state, ERROR_FILE_NOT_FOUND, 0);
+    }
+    let name = &path[..len];
+    let base = match name.iter().rposition(|&b| b == b'/') {
+        Some(i) => &name[i + 1..],
+        None => name,
+    };
+    let kind = if len == 0 {
+        ICON_DRIVE
+    } else {
+        icon_kind(base, directory)
+    };
+    let icon = if flags & SHGFI_ICON != 0 {
+        make_icon(state, kind)
+    } else {
+        0
+    };
+    if flags & SHGFI_ICON != 0 && icon == 0 {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    // SHFILEINFO: hIcon, iIcon, dwAttributes, szDisplayName[260],
+    // szTypeName[80] (units when wide).
+    let mut out = [0u8; 688];
+    out[..8].copy_from_slice(&icon.to_le_bytes());
+    out[8..12].copy_from_slice(&(kind as i32).to_le_bytes());
+    out[12..16].copy_from_slice(&(if directory { 0x10u32 } else { 0x80 }).to_le_bytes());
+    let display: &[u8] = if flags & SHGFI_DISPLAYNAME != 0 {
+        if len == 0 {
+            if drive == DRIVE_D { b"D:\\" } else { b"C:\\" }
+        } else {
+            base
+        }
+    } else {
+        &[]
+    };
+    let type_name: &[u8] = if flags & SHGFI_TYPENAME != 0 {
+        icon_type_name(kind, false)
+    } else {
+        &[]
+    };
+    if wide {
+        let put_wide = |out: &mut [u8], at: usize, text: &[u8], cap: usize| {
+            let mut units = 0usize;
+            let mut i = 0usize;
+            while i < text.len() && units + 1 < cap {
+                let (scalar, used) = decode_utf8_scalar(&text[i..]);
+                i += used;
+                if scalar >= 0x10000 {
+                    continue;
+                }
+                out[at + units * 2..at + units * 2 + 2]
+                    .copy_from_slice(&(scalar as u16).to_le_bytes());
+                units += 1;
+            }
+        };
+        put_wide(&mut out, 16, display, 260);
+        put_wide(&mut out, 16 + 520, type_name, 80);
+    } else {
+        let take = display.len().min(259);
+        out[16..16 + take].copy_from_slice(&display[..take]);
+        let take = type_name.len().min(79);
+        out[276..276 + take].copy_from_slice(&type_name[..take]);
+    }
+    if !copy_to_user(process, a[2], &out[..info_size]) {
+        if icon != 0 {
+            if let Some(slot) = state
+                .icons
+                .iter()
+                .enumerate()
+                .position(|(i, s)| s.used && icon_handle(i, s.generation) == icon)
+            {
+                state.icons[slot].used = false;
+            }
+        }
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.last_error = 0;
+    if flags & SHGFI_SYSICONINDEX != 0 {
+        // The system image list handle a program may draw from;
+        // here it names Flow's type icons, index = kind.
+        0x6200_0000
+    } else {
+        1
+    }
+}

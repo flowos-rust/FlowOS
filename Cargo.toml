@@ -1,0 +1,16 @@
+[package]
+name = "flowos"
+version = "1.0.0"
+edition = "2021"
+description = "A small original Rust OS that boots from UEFI and draws a Mac-inspired desktop"
+license = "MIT"
+
+# Zero external dependencies on purpose: the UEFI structs we use are
+# written by hand in src/uefi.rs, so there is nothing to pin or audit yet.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

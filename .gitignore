@@ -1,0 +1,14 @@
+/target
+*.fd
+OVMF_VARS*.fd
+/kernel/target
+/dist/
+*.img
+*.efi
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.png
+*.ppm
+*.log

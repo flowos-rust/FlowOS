@@ -1,0 +1,18 @@
+[package]
+name = "flow-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Flow OS experimental kernel: ExitBootServices, memory, paging, tasks, IDT, timer, keyboard"
+license = "MIT"
+
+# Detached from the desktop package on purpose: the working v1 in ../
+# must keep building exactly as before while the kernel grows up here.
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

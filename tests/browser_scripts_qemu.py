@@ -17,14 +17,14 @@ HTML = b'''<!doctype html><head><title>Script boundary check</title>
 <noscript><style>p {display:none}</style></noscript>
 <style>p {color:blue}</style></head><body>
 <h1>Visible before</h1><script src="/worker.js">ignored</script>
-<SCRIPT>ignored </script-data><style>h1 {display:none}</style>
+<SCRIPT TYPE="text/example">ignored </script-data><style>h1 {display:none}</style>
 <a href="/wrong">Script text must not appear</a></SCRIPT >
 <!-- comment > stays hidden --><p title="a > b">Visible after</p>
 <p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>
 <form action="/feedback"><p>Feedback form with a notes field</p>
 <input name="subject"><textarea name="notes">Draft notes</textarea></form>
 <noscript><p>JavaScript is off. <a href="/guide">Read the static guide</a>.</p></noscript>
-<template><template><p>Inner draft</p></template>
+<template><template><p>Inner draft</p><script src="/template.js"></script></template>
 <style>p {display:none}</style><p>Outer draft</p></template>
 <p>Visible after the template</p></body>'''
 
@@ -79,7 +79,6 @@ def main():
                 '-drive', f'if=pflash,format=raw,file={vars_copy}',
                 '-drive', f'if=none,format=raw,snapshot=on,file={disk},id=flow',
                 '-device', 'nvme,drive=flow,serial=FLOWWEB,bootindex=1',
-                '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0',
                 '-global', 'e1000.romfile=',
                 '-nic', 'user,model=e1000']
         with (out / 'qemu.stderr').open('wb') as stderr, subprocess.Popen(
@@ -96,7 +95,7 @@ def main():
                 for down in (True, False):
                     q.call('input-send-event', events=[{'type':'btn','data':{'button':'left','down':down}}])
                     time.sleep(.15)
-                time.sleep(1)
+                time.sleep(2)
                 q.key('esc')
                 for ch in f'10.0.2.2:{port}':
                     if ch == ':':
@@ -108,12 +107,18 @@ def main():
                 q.key('ret')
                 wait_text(log, 'scripts-skipped=2', 10)
                 wait_text(log, 'desktop: browser RAM receipt', 10)
-                time.sleep(1.2)
+                time.sleep(5)  # Give the TCG desktop time to present the loaded page.
                 q.shot(out / 'result.ppm')
                 lines = log.read_text().splitlines()
                 status = next(line for line in lines if 'scripts-skipped=2' in line)
                 ram = next(line for line in lines if 'desktop: browser RAM receipt' in line)
+                expected_body_bytes = len(b'ignored') + len(
+                    b'ignored </script-data><style>h1 {display:none}</style>\n'
+                    b'<a href="/wrong">Script text must not appear</a>')
                 if ('css-rules=1' not in status or 'links=1 ' not in status
+                        or 'scripts-with-src=1 ' not in status or 'scripts-with-type=1 ' not in status
+                        or f'script-body-bytes={expected_body_bytes} ' not in status
+                        or 'scripts-unclosed=0 ' not in status
                         or 'text=174 ' not in status or 'form=0 ' not in ram or paths != ['/']):
                     raise RuntimeError(f'unexpected browser receipt: {status}; {ram}; requests: {paths}')
             finally:

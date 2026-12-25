@@ -1166,6 +1166,8 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"WakeByAddressSingle", 880, 1),
     (b"kernel32.dll", b"WakeByAddressAll", 881, 1),
     (b"kernel32.dll", b"HeapSize", 463, 3),
+    (b"kernel32.dll", b"GetDiskFreeSpaceExW", 464, 4),
+    (b"kernel32.dll", b"GetDiskFreeSpaceW", 465, 5),
     (b"d3d11.dll", b"D3D11CreateDevice", 99, 10),
 ];
 
@@ -2028,6 +2030,8 @@ global_asm!(
     FLOW_WIN32 880, 1
     FLOW_WIN32 881, 1
     FLOW_WIN32 463, 3
+    FLOW_WIN32 464, 4
+    FLOW_WIN32 465, 5
     FLOW_WIN32 99, 10
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.

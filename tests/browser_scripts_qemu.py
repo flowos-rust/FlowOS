@@ -23,7 +23,10 @@ HTML = b'''<!doctype html><head><title>Script boundary check</title>
 <p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>
 <form action="/feedback"><p>Feedback form with a notes field</p>
 <input name="subject"><textarea name="notes">Draft notes</textarea></form>
-<noscript><p>JavaScript is off. <a href="/guide">Read the static guide</a>.</p></noscript></body>'''
+<noscript><p>JavaScript is off. <a href="/guide">Read the static guide</a>.</p></noscript>
+<template><template><p>Inner draft</p></template>
+<style>p {display:none}</style><p>Outer draft</p></template>
+<p>Visible after the template</p></body>'''
 
 
 @contextmanager
@@ -111,7 +114,7 @@ def main():
                 status = next(line for line in lines if 'scripts-skipped=2' in line)
                 ram = next(line for line in lines if 'desktop: browser RAM receipt' in line)
                 if ('css-rules=1' not in status or 'links=1 ' not in status
-                        or 'text=146 ' not in status or 'form=0 ' not in ram or paths != ['/']):
+                        or 'text=174 ' not in status or 'form=0 ' not in ram or paths != ['/']):
                     raise RuntimeError(f'unexpected browser receipt: {status}; {ram}; requests: {paths}')
             finally:
                 if proc.poll() is None:

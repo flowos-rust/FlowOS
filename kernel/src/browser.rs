@@ -874,6 +874,40 @@ fn inert_body(name: &[u8], in_head: bool) -> bool {
             .iter().any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
+// A template contains a separate tree, unlike a raw-text element. Walk
+// nested templates without recursion. Keep its stylesheet and contents
+// off the visible page, including after the nested template closes.
+fn inert_end(body: &[u8], mut at: usize, name: &[u8]) -> Option<usize> {
+    if !name.eq_ignore_ascii_case(b"template") {
+        return raw_close(body, at, name).map(|(_, next)| next);
+    }
+    let mut depth = 1usize;
+    while let Some(n) = body[at..].iter().position(|&b| b == b'<') {
+        at += n;
+        match markup(body, at) {
+            Markup::Literal => at += 1,
+            Markup::Skip(next) => at = next,
+            Markup::Incomplete => return None,
+            Markup::Element { start, end, closing } => {
+                let inside = &body[start..end];
+                let tag = &inside[..tag_name_len(inside)];
+                at = end + 1;
+                if tag.eq_ignore_ascii_case(b"template") {
+                    if closing {
+                        depth -= 1;
+                        if depth == 0 { return Some(at); }
+                    } else {
+                        depth += 1;
+                    }
+                } else if !closing && (inert_body(tag, false) || tag.eq_ignore_ascii_case(b"style")) {
+                    at = raw_close(body, at, tag)?.1;
+                }
+            }
+        }
+    }
+    None
+}
+
 // A CSS prepass must not turn apparent tags inside comments, quoted
 // attributes, or script text into stylesheet rules. Scan markup once.
 fn page_styles(body: &[u8], rules: &mut [CssRule; MAX_CSS_RULES], count: &mut usize) {
@@ -893,9 +927,12 @@ fn page_styles(body: &[u8], rules: &mut [CssRule; MAX_CSS_RULES], count: &mut us
         track_head(&mut in_head, name, closing);
         if closing { continue; }
         let style = name.eq_ignore_ascii_case(b"style");
-        if style || inert_body(name, in_head) {
+        if style {
             let Some((close, next)) = raw_close(body, at, name) else { break };
-            if style { parse_stylesheet(&body[at..close], rules, count); }
+            parse_stylesheet(&body[at..close], rules, count);
+            at = next;
+        } else if inert_body(name, in_head) {
+            let Some(next) = inert_end(body, at, name) else { break };
             at = next;
         }
     }
@@ -1568,8 +1605,8 @@ fn html_text(
                     if is(b"textarea") {
                         if let Some((_, bad)) = &mut current_form { *bad = true; }
                     }
-                    // Unclosed raw text stays inert to the end of the reply.
-                    let Some((_, next)) = raw_close(body, i, name) else { break };
+                    // An unclosed skipped element stays inert to the end of the reply.
+                    let Some(next) = inert_end(body, i, name) else { break };
                     i = next;
                 } else if is(b"a") {
                     if closing {
@@ -3950,5 +3987,23 @@ mod inert_script_tests {
         assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (1, 1, 1));
         assert_eq!(&links[0].url[..links[0].url_len], b"http://example.invalid/guide");
         assert_eq!(&text_buf[links[0].start..links[0].end], b"static guide");
+    }
+
+    #[test]
+    fn nested_templates_stay_outside_the_rendered_page() {
+        let html = br#"<p>Before</p><template>
+            <template><p>Inner content</p></template>
+            <style>p {color:red}</style><p>Outer content</p>
+            <script>const markup = '</template>';</script>
+            </template><style>p {color:blue}</style><p>After</p>"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"Before\n\nAfter");
+        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (0, 1, 0));
     }
 }

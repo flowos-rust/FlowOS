@@ -3117,6 +3117,7 @@ impl Desktop {
             self.push_line(b"net  ping <ip>  dns <name>  http <host> [port] [path]  tls");
             self.push_line(b"certcheck <host> <leaf.DER> <anchor.DER> [inter.DER]  (offline)");
             self.push_line(b"disks  usb  gpu  date  ticks  about  clear");
+            self.push_line(b"usb ls  |  usb cat NAME.TXT   (read-only USB root)");
             self.push_line(b"lang ar|en  (system)   kbd ar|en  (keyboard only, like F2)");
             self.push_line(b"power  sound  beep [Hz] [ms]  play <WAV/MP3>  shutdown  reboot");
             self.push_line(b"install [ahciN]  (QEMU only: blank AHCI, language, two phrases)");
@@ -3297,6 +3298,46 @@ impl Desktop {
         } else if is(b"install") {
             self.install_command(arg);
         } else if is(b"usb") {
+            if arg.eq_ignore_ascii_case(b"ls") {
+                match usb::list_storage() {
+                    Ok(listing) => {
+                        self.push_line(match listing.kind {
+                            usb::fat::Kind::Fat16 => b"USB FAT16 root (short names, read only):",
+                            usb::fat::Kind::Fat32 => b"USB FAT32 root (short names, read only):",
+                        });
+                        for item in &listing.entries[..listing.count] {
+                            let mut b = Buf::new();
+                            b.s(core::str::from_utf8(&item.name[..item.name_len]).unwrap_or("?"));
+                            if item.directory {
+                                b.s("/");
+                            } else {
+                                b.s("  ").n(u64::from(item.size)).s(" bytes");
+                            }
+                            self.push_line(b.as_str().as_bytes());
+                        }
+                        if listing.count == 0 { self.push_line(b"(no supported root entries)"); }
+                        if listing.truncated { self.push_line(b"(listing limit reached)"); }
+                    }
+                    Err(why) => self.push_line(why.as_bytes()),
+                }
+                return;
+            }
+            if arg.len() > 4 && arg[..4].eq_ignore_ascii_case(b"cat ") {
+                match usb::preview_storage(arg[4..].trim_ascii()) {
+                    Ok(data) => {
+                        let mut b = Buf::new();
+                        b.s("USB read only; ").n(data.count as u64).s(" bytes (ASCII preview):");
+                        self.push_line(b.as_str().as_bytes());
+                        self.push_text(&data.bytes[..data.count]);
+                    }
+                    Err(why) => self.push_line(why.as_bytes()),
+                }
+                return;
+            }
+            if !arg.is_empty() {
+                self.push_line(b"Use: usb, usb ls, usb cat NAME.TXT");
+                return;
+            }
             let u = usb::status();
             if !u.present {
                 self.push_line(b"usb: no xHCI controller, PS/2 only");
@@ -3318,6 +3359,12 @@ impl Desktop {
                     .n(u.storage_readable as u64)
                     .s(" read probe passed (not mounted)");
                 self.push_line(b.as_str().as_bytes());
+                if u.storage_available {
+                    self.push_line(b"Read only: usb ls  |  usb cat NAME.TXT");
+                } else {
+                    self.push_line(b"No readable USB disk available; reconnect and reboot.");
+                }
+                return;
             }
         } else if is(b"gpu") {
             let g = gpu::status();
@@ -14093,7 +14140,8 @@ impl Desktop {
             b.n(u.storage_detected as u64)
                 .s(" BOT detected; ")
                 .n(u.storage_readable as u64)
-                .s(" read test passed, not mounted");
+                .s(" passed; ")
+                .s(if u.storage_available { "Terminal read only" } else { "unavailable" });
             row(self, "USB storage", "تخزين USB", b.as_str(), &mut y);
         } else {
             row(self, "USB", "USB", "no xHCI controller found", &mut y);

@@ -1,64 +1,111 @@
-# USB storage transport milestone
+# Read-only USB storage and FAT root preview
 
-Flow's xHCI driver now recognizes a USB Mass Storage transparent-SCSI
+Flow's xHCI driver recognizes a USB Mass Storage transparent-SCSI
 Bulk-Only Transport interface (class 08, subclass 06, protocol 50, LUN 0,
 alternate setting zero, USB 2.0 full/high speed). It configures separate
 bulk IN/OUT rings before arming the HID keyboard/mouse interrupt rings.
 
-The boot probe sends only read-only SCSI commands: INQUIRY,
-READ CAPACITY(10), optional REQUEST SENSE plus one bounded capacity retry,
-and READ(10), one 512-byte sector at LBA 0. It verifies CBW/CSW transaction
-identity, residue, direction, transfer length and successful status. No
-WRITE command is expressible. DMA memory is private to the probed slot
-and is not reused following a timeout. The slot is disabled after the
-probe. No boot-sector bytes are printed.
+The boot probe uses only read-only SCSI commands: INQUIRY, READ
+CAPACITY(10), optional REQUEST SENSE plus one bounded capacity retry,
+and READ(10), one logical 512-byte sector at LBA 0. It verifies CBW/CSW
+transaction identity, residue, transfer length and successful status.
+No WRITE CDB is expressible. Boot content is never printed.
 
-This is **not USB filesystem support**, and a device detected here is
-**not mounted**. Terminal `usb` reports detection and successful read-tests
-separately; the Drivers settings page shows the same distinction.
-The existing AHCI/NVMe mount/guarded writer behavior is unchanged.
-Runtime USB filesystem reads require synchronous event arbitration with
-the HID timer, timeout handling while the storage lock disables
-interrupts, and a read-only block-device adapter. Hotplug, hubs, UAS,
-superspeed, larger logical sectors and READ CAPACITY(16) are not yet
-supported.
+## Using the feature
 
-Host tests:
+The first successfully probed disk stays available for explicit
+Terminal commands:
+
+- `usb` displays controller and read-only USB disk status.
+- `usb ls` lists up to 32 short root entries and sizes, read-only.
+- `usb cat NAME.TXT` reads and previews a root short-name file of at
+  most 2048 bytes, using actual USB READ(10) sectors. The Latin console
+  shows non-printable and non-ASCII bytes as question marks.
+
+Supported filesystem scope: FAT16/FAT32 over 512-byte sectors with
+superfloppy BPB, primary FAT MBR partition, or CRC-checked GPT Microsoft
+Basic Data partition. The reader checks capacity, geometry, FAT entry
+bounds, active FAT selection, directory and file chain length and
+cycles, short names, duplicate names and maximum reads. Partial root
+listings are explicitly labeled; lookup refuses incomplete/ambiguous
+root scans. This implementation never executes a USB file and does not
+automatically read or print a private file at boot.
+
+Runtime bulk transactions hold a nonblocking controller-state guard
+while leaving PIT interrupts enabled. Timer polling takes the same
+guard, and HID completion events for other slots are handled by the
+synchronous consumer during bulk reads. Each explicit filesystem
+operation has a 400 tick (~4 seconds) deadline and a 192-sector read
+budget. A disconnected or changed port, transport failure or
+inconsistent transfer quarantines the storage slot until reboot; its
+DMA page is never reused after a failed transaction.
+
+This is **not yet a Files-manager drive mount**, USB disk install target,
+copy/write capability, or a replacement for FLOWDATA. AHCI/NVMe mount
+and guarded-write behavior is unchanged. Long filenames, recursive
+directories, FAT12, exFAT, NTFS, larger files, multiple USB storage
+devices, hotplug, hubs, UAS, superspeed and physical-device validation
+are not yet supported/verified.
+
+## Tests
+
+Host:
 ```
 rustc --test --edition 2021 kernel/src/usb_mass.rs -o /tmp/flow-usb-mass-tests
 /tmp/flow-usb-mass-tests
+rustc --test --edition 2021 kernel/src/usb_fat.rs -o /tmp/flow-usb-fat-tests
+/tmp/flow-usb-fat-tests
+cargo build --locked --release --manifest-path kernel/Cargo.toml
 ```
 
-For emulator testing, boot a rebuilt Flow trial image as AHCI or NVMe,
-use QEMU's `-snapshot`, and attach a separate disposable regular-file
-USB disk (never a physical disk). Example extra devices:
+QEMU smoke test: make a **new regular-file** FAT16 image, containing a
+known 600-byte root `FLOWTEST.TXT`, and use a separately rebuilt regular
+trial image; **do not use real physical disks**. The test script runs
+with snapshot mode and attaches the USB image read-only, checks both
+image SHA-256 digests before/after, types the actual Terminal commands,
+and saves screenshots and a QEMU BOT trace. With appropriate local
+QEMU/OVMF paths:
 ```
--device qemu-xhci,id=xhci,p2=4,p3=0
--device usb-kbd,bus=xhci.0,port=1
--device usb-mouse,bus=xhci.0,port=2
--drive if=none,format=raw,readonly=on,file=/tmp/flow-usb-test-disk.img,id=usbstorage
--device usb-storage,bus=xhci.0,port=3,drive=usbstorage
+python3 tests/usb_fat_qemu.py \
+  --qemu /usr/bin/qemu-system-x86_64 --firmware /usr/share/qemu \
+  --code /usr/share/OVMF/OVMF_CODE_4M.fd --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+  --trial /path/to/rebuilt-trial.img --usb /path/to/disposable-usb.img \
+  --out /path/to/new-test-output-directory
 ```
-Use `-serial file:...` to observe detection and the full read-probe
-outcome. Check SHA-256 of the disposable disk before and after.
 
-## Verified in QEMU 10.0.13
+## Verified results
 
-A rebuilt release kernel booted on q35/TCG (768 MiB RAM), with a
-disposable 8 MiB USB disk (16,384 512-byte sectors) attached read-only.
-The QEMU trace confirms INQUIRY succeeded, initial READ CAPACITY
-reported CHECK CONDITION, REQUEST SENSE succeeded, the bounded capacity
-retry succeeded, and actual asynchronous READ(10) fetched 512 bytes.
-The guest reported one keyboard, one mouse, one USB storage detection
-and one successful read probe, then reached the desktop:
+Previous transport-only milestone passed real QEMU 10.0.13 INQUIRY,
+READ CAPACITY(10) and asynchronous READ(10) LBA 0 on the read-only 8 MiB
+USB fixture with one keyboard/one mouse retained.
+
+The next runtime FAT milestone rebuilt the release kernel and booted in
+QEMU 10.0.13 (q35/TCG, 768 MiB RAM, VGA, separate AHCI Flow disk and
+USB2 HID + 16 MiB FAT16 USB media). Typed commands using the actual USB
+keyboard reached the following serial outcomes:
 
 ```
-USB BOT read-only probe passed: INQUIRY, READ CAPACITY(10), READ(10) LBA 0; sectors=16384 (not mounted)
+USB BOT read-only probe passed: INQUIRY, READ CAPACITY(10), READ(10) LBA 0; sectors=32768 (read-only Terminal access, not mounted)
 USB xHCI running: ports=4 keyboards=1 mice=1 storage detected=1 read probe passed=1 (PS/2 still live)
+USB FAT root listing passed (read only), entries=1
+USB FAT file preview read passed, bytes=600
 ```
 
-The disposable USB disk SHA-256 was identical before and after:
-`3f5e5e0c7cc120ab96d4bb78140325b64d465bf2c90e4d263423263b8567c7b2`.
-Five host unit tests and the release kernel build also passed. Physical
-hardware, runtime filesystem access, and writing were not tested or
-claimed.
+The real `usb ls` screenshot showed `FLOWTEST.TXT 600 bytes`.
+The `usb cat flowtest.txt` screenshot showed the known first marker
+`FLOW USB REAL FILE TEST` and second-cluster marker
+`SECOND CLUSTER OK`. QEMU trace confirmed successful actual asynchronous
+SCSI READ(10) commands at nonzero FAT/root/data LBAs. The USB keyboard
+continued reporting events and the guest remained responsive.
+No physical devices were involved.
+
+The disposable USB disk SHA-256 was identical before/after:
+`99b0a9c1ca04e0f2ad824300c7f6af1d5cf51d4d35b5c0959749f6d534af98c5`.
+The rebuilt Flow trial was unchanged too:
+`13e6d5b924f74aac9ee8517ab97d28630b7ab0b22014327094fb2ae6382e8a06`.
+
+Five BOT and six FAT host tests passed, including FAT16 superfloppy,
+MBR FAT32 chained root, GPT CRC, fragmented file, invalid geometry,
+duplicate names, cyclic chains and read-budget refusal. The release
+build passed. FAT32/GPT/MBR parsing was verified at host-test level;
+only FAT16 superfloppy was exercised end-to-end in this QEMU milestone.

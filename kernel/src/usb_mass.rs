@@ -2,7 +2,7 @@
 //!
 //! Only transparent SCSI (class 08, subclass 06, protocol 50), USB
 //! full/high speed, alternate setting zero, and LUN zero. No WRITE CDB
-//! can be constructed here. Probe support is not a mounted filesystem.
+//! can be constructed here. Reads support one addressed 512-byte sector.
 //! This module is intentionally independent of xHCI and testable on a host.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub enum ReadCommand {
     Inquiry,
     RequestSense,
     ReadCapacity10,
-    ReadLba0,
+    ReadSector(u32),
 }
 impl ReadCommand {
     pub fn data_len(self) -> usize {
@@ -113,11 +113,11 @@ impl ReadCommand {
             Self::Inquiry => 36,
             Self::RequestSense => 18,
             Self::ReadCapacity10 => 8,
-            Self::ReadLba0 => 512,
+            Self::ReadSector(_) => 512,
         }
     }
 
-    /// Generate only the four read-only SCSI CDBs used by this probe,
+    /// Generate only the four read-only SCSI CDB types used by this driver,
     /// with a fixed LUN 0 and IN direction. WRITE is not expressible.
     pub fn cbw(self, tag: u32) -> [u8; CBW_LEN] {
         let mut out = [0; CBW_LEN];
@@ -141,10 +141,11 @@ impl ReadCommand {
                 out[14] = 10;
                 out[15] = 0x25;
             }
-            Self::ReadLba0 => {
+            Self::ReadSector(lba) => {
                 out[14] = 10;
                 out[15] = 0x28;
-                out[23] = 1; // one sector, LBA = 0
+                out[17..21].copy_from_slice(&lba.to_be_bytes());
+                out[23] = 1; // one sector
             }
         }
         out
@@ -238,7 +239,7 @@ mod tests {
     }
     #[test]
     fn readonly_command_encoding() {
-        let cmds = [ReadCommand::Inquiry, ReadCommand::RequestSense, ReadCommand::ReadCapacity10, ReadCommand::ReadLba0];
+        let cmds = [ReadCommand::Inquiry, ReadCommand::RequestSense, ReadCommand::ReadCapacity10, ReadCommand::ReadSector(0)];
         for (cmd, opcode) in cmds.into_iter().zip([0x12, 0x03, 0x25, 0x28]) {
             let cbw = cmd.cbw(42);
             assert_eq!(&cbw[..4], b"USBC");
@@ -248,9 +249,11 @@ mod tests {
             assert_eq!(cbw[13], 0);
             assert_eq!(cbw[15], opcode);
         }
-        let read = ReadCommand::ReadLba0.cbw(1);
+        let read = ReadCommand::ReadSector(0).cbw(1);
         assert_eq!(&read[17..21], &[0; 4]);
         assert_eq!(&read[22..24], &[0, 1]);
+        let nonzero = ReadCommand::ReadSector(0x0123_4567).cbw(1);
+        assert_eq!(&nonzero[17..21], &[1, 0x23, 0x45, 0x67]);
     }
     #[test]
     fn reject_wrong_csw_and_partials() {

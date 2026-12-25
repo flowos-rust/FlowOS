@@ -13,14 +13,17 @@ import time
 from pe_address_wait_qemu import DEFAULT_KERNEL, build_disk
 from usb_fat_qemu import Qmp, regular, wait_text
 
-HTML = b'''<!doctype html><title>Script boundary check</title><style>p {color:blue}</style>
+HTML = b'''<!doctype html><head><title>Script boundary check</title>
+<noscript><style>p {display:none}</style></noscript>
+<style>p {color:blue}</style></head><body>
 <h1>Visible before</h1><script src="/worker.js">ignored</script>
 <SCRIPT>ignored </script-data><style>h1 {display:none}</style>
 <a href="/wrong">Script text must not appear</a></SCRIPT >
 <!-- comment > stays hidden --><p title="a > b">Visible after</p>
 <p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>
 <form action="/feedback"><p>Feedback form with a notes field</p>
-<input name="subject"><textarea name="notes">Draft notes</textarea></form>'''
+<input name="subject"><textarea name="notes">Draft notes</textarea></form>
+<noscript><p>JavaScript is off. <a href="/guide">Read the static guide</a>.</p></noscript></body>'''
 
 
 @contextmanager
@@ -107,8 +110,8 @@ def main():
                 lines = log.read_text().splitlines()
                 status = next(line for line in lines if 'scripts-skipped=2' in line)
                 ram = next(line for line in lines if 'desktop: browser RAM receipt' in line)
-                if ('css-rules=1' not in status or 'links=0 ' not in status
-                        or 'text=103 ' not in status or 'form=0 ' not in ram or paths != ['/']):
+                if ('css-rules=1' not in status or 'links=1 ' not in status
+                        or 'text=146 ' not in status or 'form=0 ' not in ram or paths != ['/']):
                     raise RuntimeError(f'unexpected browser receipt: {status}; {ram}; requests: {paths}')
             finally:
                 if proc.poll() is None:

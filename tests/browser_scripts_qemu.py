@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Verify script text stays inert in Flow's browser against a loopback fixture."""
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+
+from pe_address_wait_qemu import DEFAULT_KERNEL, build_disk
+from usb_fat_qemu import Qmp, regular, wait_text
+
+HTML = b'''<title>Script boundary check</title><style>p {color:blue}</style>
+<h1>Visible before</h1><script src="/worker.js">ignored</script>
+<SCRIPT>ignored </script-data><style>h1 {display:none}</style>
+<a href="/wrong">Script text must not appear</a></SCRIPT >
+<p>Visible after</p><script-data>Custom element text</script-data>'''
+
+
+@contextmanager
+def fixture():
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            body = HTML if self.path == '/' else b''
+            self.send_response(200 if body else 404)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port, paths
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--kernel', type=Path, default=DEFAULT_KERNEL)
+    p.add_argument('--firmware', type=Path)
+    for arg in ('code', 'vars', 'out'):
+        p.add_argument('--' + arg, type=Path, required=True)
+    args = p.parse_args()
+    kernel, code, fw_vars = map(regular, (args.kernel, args.code, args.vars))
+    args.out.mkdir(parents=True)
+    out = args.out.resolve()
+    log = out / 'flow.serial'
+    with TemporaryDirectory(prefix='flow-script-qemu-') as tmp, fixture() as (port, paths):
+        tmp = Path(tmp)
+        vars_copy = tmp / 'vars.fd'
+        shutil.copyfile(fw_vars, vars_copy)
+        disk = build_disk(tmp, kernel)
+        cmd = ['qemu-system-x86_64']
+        if args.firmware:
+            cmd += ['-L', str(args.firmware)]
+        cmd += ['-machine', 'q35,accel=tcg', '-m', '768', '-display', 'none',
+                '-vga', 'none', '-device', 'virtio-gpu-pci', '-monitor', 'none',
+                '-qmp', 'stdio', '-no-reboot', '-serial', f'file:{log}',
+                '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
+                '-drive', f'if=pflash,format=raw,file={vars_copy}',
+                '-drive', f'if=none,format=raw,snapshot=on,file={disk},id=flow',
+                '-device', 'nvme,drive=flow,serial=FLOWWEB,bootindex=1',
+                '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0',
+                '-global', 'e1000.romfile=',
+                '-nic', 'user,model=e1000']
+        with (out / 'qemu.stderr').open('wb') as stderr, subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr
+        ) as proc:
+            q = Qmp(proc)
+            try:
+                q.message()
+                q.call('qmp_capabilities')
+                wait_text(log, 'desktop: System + Files open', 45)
+                q.call('input-send-event', events=[
+                    {'type':'rel','data':{'axis':'x','value':-71}},
+                    {'type':'rel','data':{'axis':'y','value':343}}])
+                for down in (True, False):
+                    q.call('input-send-event', events=[{'type':'btn','data':{'button':'left','down':down}}])
+                    time.sleep(.15)
+                time.sleep(1)
+                q.key('esc')
+                for ch in f'10.0.2.2:{port}':
+                    if ch == ':':
+                        q.key('shift', 'semicolon')
+                    else:
+                        q.key('dot' if ch == '.' else ch)
+                    time.sleep(.18)
+                q.shot(out / 'address.ppm')
+                q.key('ret')
+                wait_text(log, 'scripts-skipped=2', 10)
+                time.sleep(1.2)
+                q.shot(out / 'result.ppm')
+                status = next(line for line in log.read_text().splitlines() if 'scripts-skipped=2' in line)
+                if 'css-rules=1' not in status or 'links=0 ' not in status or paths != ['/']:
+                    raise RuntimeError(f'unexpected browser receipt: {status}; requests: {paths}')
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=5)
+    print(f'Browser left scripts inert; its only request was for the page. Evidence: {out}')
+
+
+if __name__ == '__main__':
+    main()

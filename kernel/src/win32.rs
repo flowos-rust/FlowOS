@@ -18021,7 +18021,7 @@ fn known_module(state: &State, module: u64) -> bool {
         || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE].contains(&module)
 }
 
-/// The full name GetModuleFileNameA reports: Flow's C: mapping of
+/// The full name the Win32 path queries report: Flow's C: mapping of
 /// FLOWDATA for real files, the plain name for system subsets.
 fn module_full_name(state: &State, module: u64, out: &mut [u8; 100]) -> Option<usize> {
     let path: &[u8] = if module == pe::BASE {
@@ -18265,6 +18265,65 @@ fn get_module_file_name_a(process: usize, state: &mut State, a: &[u64; 12]) -> u
         }
         fail(state, ERROR_INSUFFICIENT_BUFFER, size as u64)
     }
+}
+
+// The loader's path representation is UTF-8. Encode the module name once
+// without changing which module or path the ANSI query already reports.
+fn wide_module_name(state: &State, module: u64) -> Result<([u8; 202], usize), u32> {
+    let mut name = [0u8; 100];
+    let bytes = module_full_name(state, module, &mut name).ok_or(ERROR_MOD_NOT_FOUND)?;
+    let text = core::str::from_utf8(&name[..bytes]).map_err(|_| ERROR_NO_UNICODE_TRANSLATION)?;
+    let mut wide = [0u8; 202];
+    let mut units = 0;
+    for unit in text.encode_utf16() {
+        wide[units * 2..units * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        units += 1;
+    }
+    Ok((wide, units))
+}
+
+fn get_module_file_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let module = if a[0] == 0 { pe::BASE } else { a[0] };
+    let (mut name, units) = match wide_module_name(state, module) {
+        Ok(value) => value,
+        Err(error) => return fail(state, error, 0),
+    };
+    let capacity = a[2] as u32 as usize;
+    if capacity == 0 { return fail(state, ERROR_INSUFFICIENT_BUFFER, 0); }
+    let truncated = units >= capacity;
+    let copied = units.min(capacity - 1);
+    name[copied * 2..copied * 2 + 2].fill(0);
+    if !copy_to_user(process, a[1], &name[..copied * 2 + 2]) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if truncated { fail(state, ERROR_INSUFFICIENT_BUFFER, capacity as u64) }
+    else { state.last_error = 0; copied as u64 }
+}
+
+fn query_full_process_image_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if a[0] != u64::MAX { return fail(state, ERROR_INVALID_HANDLE, 0); }
+    match a[1] as u32 {
+        0 => {}, // Win32 C: path
+        1 => return fail(state, ERROR_NOT_SUPPORTED, 0), // no NT native device namespace
+        _ => return fail(state, ERROR_INVALID_PARAMETER, 0),
+    }
+    let mut size = [0u8; 4];
+    if !user_write_range(process, a[3], size.len()) || !copy_from_user(process, a[3], &mut size) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let capacity = u32::from_le_bytes(size) as usize;
+    let (name, units) = match wide_module_name(state, pe::BASE) {
+        Ok(value) => value,
+        Err(error) => return fail(state, error, 0),
+    };
+    if capacity <= units { return fail(state, ERROR_INSUFFICIENT_BUFFER, 0); }
+    let bytes = units * 2 + 2;
+    let Some(end) = a[2].checked_add(bytes as u64) else { return fail(state, ERROR_NOACCESS, 0); };
+    if a[2] < a[3] + 4 && a[3] < end { return fail(state, ERROR_INVALID_PARAMETER, 0); }
+    if !copy_to_user(process, a[2], &name[..bytes]) { return fail(state, ERROR_NOACCESS, 0); }
+    copy_to_user(process, a[3], &(units as u32).to_le_bytes());
+    state.last_error = 0;
+    1
 }
 
 /// Days from 1601-01-01 to a civil date (the FILETIME epoch), by
@@ -19697,6 +19756,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         }
         469 => rtl_get_version(process, a[0]),
         470 => nt_query_information_process(process, &a),
+        471 => get_module_file_name_w(process, state, &a),
+        472 => query_full_process_image_name_w(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

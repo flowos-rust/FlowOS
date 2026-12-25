@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot Flow and check the Unicode Win32 disk-space APIs against its FAT.
+"""Check Win32 disk space against Flow's FAT and classify file handles.
 
 Build the kernel with cargo build --locked --release --manifest-path
 kernel/Cargo.toml. Requires QEMU/OVMF, GNU binutils, sfdisk and mtools.
@@ -24,7 +24,7 @@ SRC = r'''
     .long \addr-(0x1000+(. - _start)+4)
 .endm
 _start:
-    sub $56,%rsp
+    sub $72,%rsp
     movabs $0x500000003000,%r12
     lea root(%rip),%rcx
     lea 0(%r12),%rdx
@@ -96,7 +96,51 @@ _start:
     jne args_fail
     mov $-11,%ecx
     extcall 0x21a0                   # GetStdHandle (stdout)
+    mov %rax,%r13
     mov %rax,%rcx
+    extcall 0x21b0                   # GetFileType
+    cmp $2,%eax                      # FILE_TYPE_CHAR
+    jne type_fail
+    mov $-12,%ecx
+    extcall 0x21a0                   # GetStdHandle (stderr)
+    mov %rax,%rcx
+    extcall 0x21b0                   # GetFileType
+    cmp $2,%eax
+    jne type_fail
+    lea filename(%rip),%rcx
+    mov $0x80000000,%edx             # GENERIC_READ
+    mov $1,%r8d                      # FILE_SHARE_READ
+    xor %r9d,%r9d
+    movq $3,32(%rsp)                 # OPEN_EXISTING
+    movq $0x80,40(%rsp)              # FILE_ATTRIBUTE_NORMAL
+    movq $0,48(%rsp)
+    extcall 0x21b8                   # CreateFileA
+    cmp $-1,%rax
+    je type_fail
+    mov %rax,%r14
+    mov %rax,%rcx
+    extcall 0x21b0                   # GetFileType
+    cmp $1,%eax                      # FILE_TYPE_DISK
+    jne type_fail
+    mov %r14,%rcx
+    extcall 0x21c0                   # CloseHandle
+    test %eax,%eax
+    jz type_fail
+    mov %r14,%rcx
+    extcall 0x21b0                   # closed handle cannot still be disk
+    test %eax,%eax
+    jnz type_fail
+    extcall 0x2198                   # GetLastError
+    cmp $6,%eax                      # ERROR_INVALID_HANDLE
+    jne type_fail
+    xor %ecx,%ecx                   # NULL handle also fails
+    extcall 0x21b0
+    test %eax,%eax
+    jnz type_fail
+    extcall 0x2198
+    cmp $6,%eax
+    jne type_fail
+    mov %r13,%rcx
     lea success(%rip),%rdx
     mov $success_end-success,%r8d
     lea 64(%r12),%r9
@@ -114,12 +158,16 @@ bytes_fail:
     jmp exit
 args_fail:
     mov $13,%ecx
+    jmp exit
+type_fail:
+    mov $14,%ecx
 exit:
     extcall 0x2180                   # ExitProcess
 root:    .short 67,58,92,0
 folder:  .short 67,58,92,84,69,83,84,68,73,82,92,0
 missing: .short 67,58,92,77,73,83,83,73,78,71,0
-success: .ascii "Win32 disk space: geometry, byte totals and errors verified\n"
+filename: .asciz "SPACETST.EXE"
+success: .ascii "Win32 disk space: geometry, byte totals and errors verified\nWin32 file type: console, live disk and closed handles verified\n"
 success_end:
 '''
 
@@ -169,7 +217,8 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=()):
 def fixture(folder, spc=0, free=0, total=0):
     return build_kernel32_fixture(folder, 'SPACETST', SRC,
         (b'ExitProcess', b'GetDiskFreeSpaceW', b'GetDiskFreeSpaceExW',
-         b'GetLastError', b'GetStdHandle', b'WriteConsoleA'),
+         b'GetLastError', b'GetStdHandle', b'WriteConsoleA',
+         b'GetFileType', b'CreateFileA', b'CloseHandle'),
         (f'SPC={spc}', f'FREE={free}', f'TOTAL={total}'))
 
 
@@ -221,8 +270,7 @@ def main():
                     '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
                     '-drive', f'if=pflash,format=raw,file={vars_copy}',
                     '-drive', f'if=none,format=raw,snapshot=on,file={disk},id=flow',
-                    '-device', 'nvme,drive=flow,serial=FLOWSPACE,bootindex=1',
-                    '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0']
+                    '-device', 'nvme,drive=flow,serial=FLOWSPACE,bootindex=1']
         with (out / 'qemu.stderr').open('wb') as stderr, subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr
         ) as proc:
@@ -231,11 +279,13 @@ def main():
                 q.message()
                 q.call('qmp_capabilities')
                 wait_text(log, 'desktop: System + Files open', 60)
+                time.sleep(2)
                 q.key('meta_l', 'r')
                 q.text('spacetst.exe')
                 wait_text(log, 'Win32 disk space: geometry, byte totals and errors verified', 25)
+                wait_text(log, 'Win32 file type: console, live disk and closed handles verified', 10)
                 wait_text(log, 'spacetst.exe exited, code 37 ', 15)
-                time.sleep(.8)
+                time.sleep(5)
                 q.shot(out / 'result.ppm')
             finally:
                 if proc.poll() is None:

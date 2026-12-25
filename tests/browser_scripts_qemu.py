@@ -19,6 +19,8 @@ HTML = b'''<!doctype html><head><title>Script boundary check</title>
 <h1>Visible before</h1><script src="/worker.js">ignored</script>
 <SCRIPT TYPE="text/example">ignored </script-data><style>h1 {display:none}</style>
 <a href="/wrong">Script text must not appear</a></SCRIPT >
+<script type="MoDuLe" src="/module.js"></script><script type="importmap">{}</script>
+<script type="speculationrules">{}</script>
 <!-- comment > stays hidden --><p title="a > b">Visible after</p>
 <p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>
 <form action="/feedback"><p>Feedback form with a notes field</p>
@@ -105,20 +107,22 @@ def main():
                     time.sleep(.18)
                 q.shot(out / 'address.ppm')
                 q.key('ret')
-                wait_text(log, 'scripts-skipped=2', 10)
+                wait_text(log, 'scripts-skipped=5', 10)
                 wait_text(log, 'desktop: browser RAM receipt', 10)
                 time.sleep(5)  # Give the TCG desktop time to present the loaded page.
                 q.shot(out / 'result.ppm')
                 lines = log.read_text().splitlines()
-                status = next(line for line in lines if 'scripts-skipped=2' in line)
+                status = next(line for line in lines if 'scripts-skipped=5' in line)
                 ram = next(line for line in lines if 'desktop: browser RAM receipt' in line)
                 expected_body_bytes = len(b'ignored') + len(
                     b'ignored </script-data><style>h1 {display:none}</style>\n'
-                    b'<a href="/wrong">Script text must not appear</a>')
+                    b'<a href="/wrong">Script text must not appear</a>') + len(b'{}{}')
                 if ('css-rules=1' not in status or 'links=1 ' not in status
-                        or 'scripts-with-src=1 ' not in status or 'scripts-with-type=1 ' not in status
+                        or 'scripts-with-src=2 ' not in status or 'scripts-with-type=4 ' not in status
                         or f'script-body-bytes={expected_body_bytes} ' not in status
                         or 'scripts-unclosed=0 ' not in status
+                        or 'scripts-classic=1 scripts-module=1 scripts-import-map=1 ' not in status
+                        or 'scripts-speculation-rules=1 scripts-data-or-unknown=1 ' not in status
                         or 'text=174 ' not in status or 'form=0 ' not in ram or paths != ['/']):
                     raise RuntimeError(f'unexpected browser receipt: {status}; {ram}; requests: {paths}')
             finally:

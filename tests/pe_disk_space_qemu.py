@@ -124,14 +124,16 @@ success_end:
 '''
 
 
-def fixture(folder, spc=0, free=0, total=0):
-    asm, obj, binfile = [folder / ('diskspace.' + suffix) for suffix in ('s', 'o', 'bin')]
-    asm.write_text(SRC)
-    run('as', '--64', '--defsym', f'SPC={spc}', '--defsym', f'FREE={free}',
-        '--defsym', f'TOTAL={total}', '-o', obj, asm)
+def build_kernel32_fixture(folder, name, source, imports, definitions=()):
+    """Build a small source-only x64 PE with one Kernel32 import descriptor."""
+    asm, obj, binfile = [folder / (name + suffix) for suffix in ('.s', '.o', '.bin')]
+    asm.write_text(source)
+    defs = [part for value in definitions for part in ('--defsym', value)]
+    run('as', '--64', *defs, '-o', obj, asm)
     run('objcopy', '-O', 'binary', '-j', '.text', obj, binfile)
     code = binfile.read_bytes()
-    assert len(code) <= 1024
+    if len(code) > 1024 or len(imports) > 12 or any(len(name) > 29 for name in imports):
+        raise ValueError('fixture does not fit its bounded sections')
     header = bytearray(512)
     header[:2] = b'MZ'
     pack_into('<I', header, 60, 0x40)
@@ -145,24 +147,30 @@ def fixture(folder, spc=0, free=0, total=0):
     pack_into('<H', header, x+68, 3)
     pack_into('<QQQQII', header, x+72, 1024*1024, 4096, 1024*1024, 4096, 0, 16)
     pack_into('<II', header, x+112+8, 0x2000, 40)
-    for i, (name, size, raw, characteristics) in enumerate([
+    for i, (section_name, size, raw, characteristics) in enumerate([
         (b'.text', 1024, 512, 0x60000020), (b'.rdata', 1024, 1536, 0x40000040),
         (b'.data', 512, 2560, 0xC0000040),
     ]):
-        pack_into('<8sIIIIIIHHI', header, x+240+40*i, name, size, 0x1000*(i+1),
+        pack_into('<8sIIIIIIHHI', header, x+240+40*i, section_name, size, 0x1000*(i+1),
                   size, raw, 0, 0, 0, 0, characteristics)
     rdata = bytearray(1024)
     pack_into('<IIIII', rdata, 0, 0x2100, 0, 0, 0x2050, 0x2180)
     rdata[0x50:0x5d] = b'kernel32.dll\0'
-    for i, name in enumerate((b'ExitProcess', b'GetDiskFreeSpaceW', b'GetDiskFreeSpaceExW',
-                              b'GetLastError', b'GetStdHandle', b'WriteConsoleA')):
+    for i, symbol in enumerate(imports):
         at = 0x240 + 0x20*i
         for table in (0x100, 0x180):
             pack_into('<Q', rdata, table+8*i, 0x2000+at)
-        rdata[at+2:at+3+len(name)] = name+b'\0'
-    path = folder / 'SPACETST.EXE'
+        rdata[at+2:at+3+len(symbol)] = symbol+b'\0'
+    path = folder / (name + '.EXE')
     path.write_bytes(header + code.ljust(1024, b'\0') + rdata + bytes(512))
     return path
+
+
+def fixture(folder, spc=0, free=0, total=0):
+    return build_kernel32_fixture(folder, 'SPACETST', SRC,
+        (b'ExitProcess', b'GetDiskFreeSpaceW', b'GetDiskFreeSpaceExW',
+         b'GetLastError', b'GetStdHandle', b'WriteConsoleA'),
+        (f'SPC={spc}', f'FREE={free}', f'TOTAL={total}'))
 
 
 def fat_geometry(disk):

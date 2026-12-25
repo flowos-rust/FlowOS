@@ -142,12 +142,12 @@ def main():
             q.key("ctrl","x")
             q.key("ctrl","v")
             wait_text(serial,"files: USB paste refused",5)
-            # Copy button center (918,640) from previous USB position.
-            click(142,430)
+            # Move button center (1022,640) from previous USB position.
+            click(246,430)
             wait_text(serial,"files: USB transfer refused",5)
             # C: chip in the same pane, proving that navigation
             # is reversible with no path alias falling through.
-            click(-182,-430)
+            click(-286,-430)
             wait_text(serial,"files: drive switched; tab=1/1 left=C:/",10)
             time.sleep(5)
             q.shot(out/"usb-files-back-to-c.ppm")

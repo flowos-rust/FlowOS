@@ -21,6 +21,7 @@ NAME = "PDNAVTST.PDF"
 DATA_OFFSET = 133120 * 512
 WORDS = {1: "ALPHA ORCHARD", 2: "BRAVO GARDEN", 3: "CHARLIE FOREST"}
 REPORTLAB_WORDS = {1: "DELTA RIVER", 2: "ECHO MEADOW"}
+SCAN_WORDS = {1: "SCAN ALPHA", 2: "SCAN BRAVO"}
 
 
 def pack_pdf(objs, extras=b""):
@@ -65,6 +66,26 @@ def reportlab_fixture(path):
         raise ValueError("ReportLab did not generate the intended ASCII85+Flate filter chain")
 
 
+def scanned_fixture(path):
+    """Two independent large JPEG scans in strict full-page XObjects."""
+    from PIL import Image,ImageDraw,ImageFont
+    import io
+    objs=[b"<< /Type /Catalog /Pages 2 0 R >>",b"<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>"]
+    font=ImageFont.truetype("DejaVuSans-Bold.ttf",165)
+    for i,(message,color) in enumerate(zip(SCAN_WORDS.values(),[(16,99,162),(150,59,39)])):
+        page=3+i*3; content=page+1; image=page+2
+        im=Image.new('RGB',(1654,2339),'white');d=ImageDraw.Draw(im)
+        d.rectangle((0,0,1653,110),fill=color);d.text((827,360),message,font=font,fill='black',anchor='mm')
+        d.rectangle((120,650,1530,1020),fill=color)
+        d.rectangle((120,1150,1530,1220),fill=(90,120,150))
+        d.rectangle((120,1380,1530,1450),fill=(90,120,150))
+        d.rectangle((120,1610,1530,1680),fill=(90,120,150))
+        b=io.BytesIO();im.save(b,format='JPEG',quality=90,progressive=False);jpeg=b.getvalue()
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 {image} 0 R >> >> /Contents {content} 0 R >>".encode())
+        objs.append(stream(b"q 595 0 0 842 0 0 cm /Im0 Do Q"))
+        objs.append(f"<< /Type /XObject /Subtype /Image /Width 1654 /Height 2339 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jpeg)} >>\nstream\n".encode()+jpeg+b"\nendstream")
+    path.write_bytes(pack_pdf(objs))
+
 def wait_new(serial, text, prior=0, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -106,9 +127,11 @@ def main():
         ap.add_argument("--"+arg, required=True, type=Path)
     ap.add_argument("--mcopy",default="mcopy")
     ap.add_argument("--tesseract",default="tesseract")
-    ap.add_argument("--reportlab",action="store_true",help="Use a genuine two-page ReportLab ASCII85+Flate PDF")
+    kind=ap.add_mutually_exclusive_group()
+    kind.add_argument("--reportlab",action="store_true",help="Use a genuine two-page ReportLab ASCII85+Flate PDF")
+    kind.add_argument("--scanned",action="store_true",help="Use two full-page 1654x2339 baseline JPEG XObjects")
     a = ap.parse_args()
-    words=REPORTLAB_WORDS if a.reportlab else WORDS
+    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if a.reportlab else WORDS
     page_count=len(words)
     trial = regular(a.trial)
     a.out.mkdir(parents=True,exist_ok=False)
@@ -123,7 +146,9 @@ def main():
     if b[71:82] != b"FLOWDATA   " or b[510:512] != b"\x55\xaa":
         raise ValueError("Expected fixed FLOWDATA FAT32 layout; no fixture inserted")
     pdf = out/NAME
-    if a.reportlab:
+    if a.scanned:
+        scanned_fixture(pdf)
+    elif a.reportlab:
         reportlab_fixture(pdf)
     else:
         pdf.write_bytes(fixture())
@@ -165,24 +190,29 @@ def main():
             q.key("home")
             q.key("spc")
             visits=Counter()
+            def event_for(page):
+                return (f"files: PDF JPEG page {page}/{page_count} source=1654x2339 fitted=" if a.scanned else f"files: PDF page {page}/{page_count} shown=")
             def verify(page,label):
-                event=f"files: PDF page {page}/{page_count} shown="
-                wait_new(serial,event,visits[page])
+                event=event_for(page)
+                wait_new(serial,event,visits[page],timeout=90 if a.scanned else 20)
                 visits[page]+=1
                 time.sleep(2)
+                if a.scanned and sum(visits.values())==1:
+                    q.shot(out/"00-fit-page.ppm")
+                    q.key("f");time.sleep(2)
                 screenshot(q,out,label,page,a.tesseract,words)
             verify(1,"01-first")
             for page in range(2,page_count+1):
                 q.key("right")
                 verify(page,"02-next" if page<page_count else "03-last")
             q.key("right"); time.sleep(2)
-            assert serial.read_text(errors="replace").count(f"files: PDF page {page_count}/{page_count} shown=")==1
+            assert serial.read_text(errors="replace").count(event_for(page_count))==1
             screenshot(q,out,"04-last-boundary",page_count,a.tesseract,words)
             for page in range(page_count-1,0,-1):
                 q.key("left")
                 verify(page,"05-prev" if page>1 else "06-first-again")
             q.key("left"); time.sleep(2)
-            assert serial.read_text(errors="replace").count(f"files: PDF page 1/{page_count} shown=")==2
+            assert serial.read_text(errors="replace").count(event_for(1))==2
             screenshot(q,out,"07-first-boundary",1,a.tesseract,words)
             q.key("esc")
             time.sleep(1)

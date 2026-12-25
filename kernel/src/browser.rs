@@ -2773,7 +2773,8 @@ impl JpegBits<'_> {
         for len in 0..16 {
             code = code * 2 + self.bit()? as i32;
             let count = t.counts[len] as i32;
-            if code - first < count { return Ok(t.symbols[index + (code-first) as usize]); }
+            let delta = code - first;
+            if delta >= 0 && delta < count { return t.symbols.get(index + delta as usize).copied().ok_or(JPEG_BAD); }
             index += count as usize;
             first = (first + count) * 2;
         }
@@ -2803,12 +2804,32 @@ pub fn decode_jpeg(body: &[u8], scratch: &mut [u8], pixels: &mut [u8])
 fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                    max_w: usize, max_h: usize, min_side: usize, rgba: bool)
     -> Result<(usize, usize, usize, usize), &'static str> {
+    decode_jpeg_impl(body, scratch, pixels, max_w, max_h, min_side, rgba, false)
+}
+
+/// A document-only fitted baseline decoder. Source <=2048x2600, compressed
+/// stream <=512 KiB, output <=1024x1024 packed RGB, scratch <=208896 bytes.
+/// Keeps only one MCU stripe and one row of sums, never a full source raster.
+/// Render only on success. Browser, Photos and MJPEG source limits stay intact.
+pub fn decode_document_jpeg(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
+                            max_w: usize, max_h: usize)
+    -> Result<(usize, usize, usize, usize), &'static str> {
+    if body.len() > 512*1024 || !(1..=1024).contains(&max_w) || !(1..=1024).contains(&max_h) {
+        return Err(PNG_BIG);
+    }
+    decode_jpeg_impl(body, scratch, pixels, max_w, max_h, 1, false, true)
+}
+
+fn decode_jpeg_impl(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
+                    max_w: usize, max_h: usize, min_side: usize, rgba: bool, document: bool)
+    -> Result<(usize, usize, usize, usize), &'static str> {
     if body.len() < 4 || body[..2] != [0xff, 0xd8] { return Err(JPEG_BAD); }
     let mut quant = [[0u16; 64]; 4];
     let mut dc_tables = [NO_JHUFF; 4];
     let mut ac_tables = [NO_JHUFF; 4];
     let (mut w, mut h, mut ncomp, mut restart_every) = (0usize, 0usize, 0usize, 0usize);
     let mut comps = [JpegComp { id:0,h:1,v:1,tq:0,dc:0,ac:0,pred:0 }; 3];
+    let mut scan_order = [0usize;3];
     let mut at = 2usize;
     let entropy = loop {
         while body.get(at) == Some(&0xff) && body.get(at+1) == Some(&0xff) { at += 1; }
@@ -2822,7 +2843,7 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
         let d = &body[at+2..at+len];
         match marker {
             0xc0 => { // baseline SOF0
-                if d.len() < 6 || d[0] != 8 { return Err("the JPEG is not 8-bit baseline"); }
+                if ncomp != 0 || d.len() < 6 || d[0] != 8 { return Err("the JPEG is not 8-bit baseline"); }
                 h = u16::from_be_bytes([d[1],d[2]]) as usize;
                 w = u16::from_be_bytes([d[3],d[4]]) as usize;
                 ncomp = d[5] as usize;
@@ -2830,9 +2851,12 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                     return Err("the JPEG colour model is not grey or YCbCr");
                 }
                 if w < min_side || h < min_side { return Err("the picture is a tracking pixel or tiny icon; skipped"); }
-                if w > 1280 || h > 960 || w*h*3 > scratch.len() { return Err(PNG_BIG); }
+                if document {
+                    if w > 2048 || h > 2600 { return Err(PNG_BIG); }
+                } else if w > 1280 || h > 960 || w*h*3 > scratch.len() { return Err(PNG_BIG); }
                 for i in 0..ncomp {
                     comps[i].id = d[6+i*3];
+                    if comps[..i].iter().any(|c| c.id == comps[i].id) { return Err(JPEG_BAD); }
                     comps[i].h = (d[7+i*3] >> 4) as usize;
                     comps[i].v = (d[7+i*3] & 15) as usize;
                     comps[i].tq = d[8+i*3] as usize;
@@ -2868,17 +2892,26 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                     let mut total = 0usize;
                     for k in 0..16 { t.counts[k] = d[i+k] as u16; total += d[i+k] as usize; }
                     i += 16;
-                    if total > 256 || i + total > d.len() { return Err(JPEG_BAD); }
+                    if total == 0 || total > 256 || i + total > d.len() { return Err(JPEG_BAD); }
+                    let mut available = 1i32;
+                    for count in t.counts {
+                        available = available * 2 - count as i32;
+                        if available < 0 { return Err(JPEG_BAD); }
+                    }
                     t.symbols[..total].copy_from_slice(&d[i..i+total]); i += total;
                     if class == 0 { dc_tables[id] = t; } else { ac_tables[id] = t; }
                 }
             }
             0xdd => { if d.len() >= 2 { restart_every = u16::from_be_bytes([d[0],d[1]]) as usize; } }
             0xda => { // SOS: entropy data follows this segment
-                if ncomp == 0 || d.is_empty() || d[0] as usize != ncomp || d.len() < 1 + ncomp*2 { return Err(JPEG_BAD); }
+                if ncomp == 0 || d.is_empty() || d[0] as usize != ncomp || d.len() != 4 + ncomp*2 { return Err(JPEG_BAD); }
+                if d[1+ncomp*2..] != [0,63,0] { return Err(JPEG_BAD); }
                 for i in 0..ncomp {
                     let id = d[1+i*2];
-                    let c = comps[..ncomp].iter_mut().find(|c| c.id == id).ok_or(JPEG_BAD)?;
+                    let ci = comps[..ncomp].iter().position(|c| c.id == id).ok_or(JPEG_BAD)?;
+                    if scan_order[..i].contains(&ci) { return Err(JPEG_BAD); }
+                    scan_order[i] = ci;
+                    let c = &mut comps[ci];
                     c.dc = (d[2+i*2] >> 4) as usize; c.ac = (d[2+i*2] & 15) as usize;
                     if c.dc > 3 || c.ac > 3 { return Err(JPEG_BAD); }
                 }
@@ -2891,6 +2924,24 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
     let hmax = comps[..ncomp].iter().map(|c| c.h).max().unwrap_or(1);
     let vmax = comps[..ncomp].iter().map(|c| c.v).max().unwrap_or(1);
     let (mcus_x, mcus_y) = (w.div_ceil(hmax*8), h.div_ceil(vmax*8));
+    if comps[..ncomp].iter().any(|c| quant[c.tq].iter().any(|&v| v == 0)) { return Err(JPEG_BAD); }
+    if document && (comps[..ncomp].iter().map(|c| c.h*c.v).sum::<usize>() > 10
+        || comps[..ncomp].iter().any(|c| hmax % c.h != 0 || vmax % c.v != 0)) { return Err(JPEG_BAD); }
+    let mut dw = w.min(max_w.max(1));
+    let mut dh = (h*dw/w).max(1);
+    if dh > max_h.max(1) { dh = max_h.max(1); dw = (w*dh/h).max(1); }
+    let stride = if rgba { 4 } else { 3 };
+    if dw*dh*stride > pixels.len() { return Err(PNG_BIG); }
+    let stripe_bytes = w*vmax*8*3;
+    let sums_bytes = dw*3*4;
+    let (raster, sums) = if document {
+        if stripe_bytes+sums_bytes > scratch.len() { return Err(PNG_BIG); }
+        let (r, rest) = scratch.split_at_mut(stripe_bytes);
+        let sums = &mut rest[..sums_bytes];
+        sums.fill(0);
+        (r, sums)
+    } else { (&mut scratch[..w*h*3], &mut [][..]) };
+    let mut out_y = 0usize;
     let rgb_named = ncomp == 3 && [comps[0].id,comps[1].id,comps[2].id] == [b'R',b'G',b'B'];
     let mut bits = JpegBits { bytes: &body[entropy..], at: 0, buf: 0, count: 0 };
     let mut done = 0usize;
@@ -2900,28 +2951,30 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
             for c in &mut comps[..ncomp] { c.pred = 0; }
         }
         let mut blocks = [[[0u8; 64]; 16]; 3];
-        for ci in 0..ncomp {
+        for &ci in &scan_order[..ncomp] {
             for by in 0..comps[ci].v { for bx in 0..comps[ci].h {
                 let mut coef = [0i32; 64];
                 let n = bits.symbol(&dc_tables[comps[ci].dc])? as u32;
-                if n > 15 { return Err(JPEG_BAD); }
-                comps[ci].pred += bits.receive(n)?;
+                if n > 11 { return Err(JPEG_BAD); }
+                comps[ci].pred = comps[ci].pred.checked_add(bits.receive(n)?).ok_or(JPEG_BAD)?;
+                if !(-32768..=32767).contains(&comps[ci].pred) { return Err(JPEG_BAD); }
                 coef[0] = comps[ci].pred;
                 let mut k = 1usize;
                 while k < 64 {
                     let s = bits.symbol(&ac_tables[comps[ci].ac])?;
                     let (run, size) = ((s >> 4) as usize, (s & 15) as u32);
                     if size == 0 {
-                        if run != 15 { break; }
+                        if run == 0 { break; }
+                        if run != 15 || k+16 > 64 { return Err(JPEG_BAD); }
                         k += 16;
                     } else {
                         k += run;
-                        if k >= 64 || size > 15 { return Err(JPEG_BAD); }
+                        if k >= 64 || size > 10 { return Err(JPEG_BAD); }
                         coef[ZIGZAG[k]] = bits.receive(size)?;
                         k += 1;
                     }
                 }
-                for i in 0..64 { coef[i] *= quant[comps[ci].tq][i] as i32; }
+                for i in 0..64 { coef[i] = coef[i].checked_mul(quant[comps[ci].tq][i] as i32).ok_or(JPEG_BAD)?; }
                 // Separable fixed-point IDCT, rows then columns.
                 let mut tmp = [0i64; 64];
                 for y in 0..8 { for x in 0..8 {
@@ -2949,21 +3002,54 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                  s[0] - 22553*cb/65536 - 46802*cr/65536,
                  s[0] + 116130*cb/65536]
             };
-            for i in 0..3 { scratch[(y*w+x)*3+i] = rgb[i].clamp(0,255) as u8; }
+            let row = if document { py } else { y };
+            for i in 0..3 { raster[(row*w+x)*3+i] = rgb[i].clamp(0,255) as u8; }
         }}
         done += 1;
-    }}
-    let mut dw = w.min(max_w.max(1));
-    let mut dh = (h * dw / w).max(1);
-    if dh > max_h.max(1) { dh = max_h.max(1); dw = (w * dh / h).max(1); }
-    let stride = if rgba { 4 } else { 3 };
-    if dw * dh * stride > pixels.len() { return Err(PNG_BIG); }
+    }
+        // All MCUs in this source stripe are now present. Box-average
+        // source columns into one output row, carrying partial vertical
+        // sums over stripe boundaries until all source rows are decoded.
+        if document {
+            let stripe_y = my*vmax*8;
+            for sy in 0..(h-stripe_y).min(vmax*8) {
+                if out_y >= dh { return Err(JPEG_BAD); }
+                let end_y = (out_y+1)*h/dh;
+                let flush = stripe_y+sy+1 == end_y;
+                for x in 0..dw {
+                    let (x0,x1) = (x*w/dw,(x+1)*w/dw);
+                    let mut sum = [0u32;3];
+                    for sx in x0..x1 { for c in 0..3 {
+                        sum[c] += raster[(sy*w+sx)*3+c] as u32;
+                    }}
+                    for c in 0..3 {
+                        let offset = (x*3+c)*4;
+                        let old = u32::from_le_bytes(sums[offset..offset+4].try_into().map_err(|_| JPEG_BAD)?);
+                        let total = old + sum[c];
+                        if flush {
+                            let area = (x1-x0)*(end_y-out_y*h/dh);
+                            pixels[(out_y*dw+x)*3+c] = (total / area as u32) as u8;
+                            sums[offset..offset+4].fill(0);
+                        } else { sums[offset..offset+4].copy_from_slice(&total.to_le_bytes()); }
+                    }
+                }
+                if flush { out_y += 1; }
+            }
+        }
+    }
+    if document {
+        if out_y != dh { return Err(JPEG_BAD); }
+        while bits.bytes.get(bits.at) == Some(&0xff)
+            && bits.bytes.get(bits.at+1) == Some(&0xff) { bits.at += 1; }
+        if bits.bytes.get(bits.at..bits.at+2) != Some(&[0xff,0xd9]) { return Err(JPEG_BAD); }
+        return Ok((w,h,dw,dh));
+    }
     for y in 0..dh { for x in 0..dw {
         let (x0,x1) = (x*w/dw, ((x+1)*w/dw).max(x*w/dw+1));
         let (y0,y1) = (y*h/dh, ((y+1)*h/dh).max(y*h/dh+1));
         let (mut sum, mut n) = ([0u32;3],0u32);
         for sy in y0..y1.min(h) { for sx in x0..x1.min(w) {
-            for i in 0..3 { sum[i] += scratch[(sy*w+sx)*3+i] as u32; } n += 1;
+            for i in 0..3 { sum[i] += raster[(sy*w+sx)*3+i] as u32; } n += 1;
         }}
         for i in 0..3 { pixels[(y*dw+x)*stride+i] = (sum[i]/n.max(1)) as u8; }
         if rgba { pixels[(y*dw+x)*4+3] = 255; }

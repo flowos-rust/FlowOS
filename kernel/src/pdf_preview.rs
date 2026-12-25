@@ -1,17 +1,21 @@
 //! A bounded, read-only multi-page text-operator preview, not a PDF renderer.
-//! Classic single-revision xref tables, ordinary page trees, direct or indirect
+//! Classic xref tables with bounded incremental revisions, ordinary page trees, direct or indirect
 //! stream lengths, unfiltered, zlib FlateDecode, ASCII85/ASCIIHex page content. ASCII strings
 //! in BT/ET Tj, TJ, ' and " are extracted in stream order; font encodings,
-//! positioning, images, XObjects, encryption and rendering are not supported.
+//! positioning, general images/XObjects, encryption and complete rendering are not supported.
+//! A separate bounded page_jpeg API identifies a full-page baseline JPEG XObject.
 //! Never executes anything from a PDF. All input and scratch are caller-bounded.
 
 use super::browser;
-pub const MAX_PDF: usize = 256 * 1024;
+pub const MAX_PDF: usize = 2 * 1024 * 1024;
+/// Image stream and decoded pixel limits, independent of text limits.
+pub const MAX_JPEG_BYTES:usize=512*1024;
+pub const MAX_JPEG_PIXELS:usize=4_000_000;
 pub const MAX_CONTENT: usize = 64 * 1024;
 const MAX_OBJS: usize = 1024;
 pub const MAX_PAGES: usize = 256;
 const BAD: &str = "PDF preview refused: damaged or unsupported PDF structure.";
-const UNSUPPORTED: &str = "PDF preview: xref streams, encryption or incremental revisions are unsupported.";
+const UNSUPPORTED: &str = "PDF preview: xref streams, encryption or unsupported xref revisions.";
 const STREAM: &str = "PDF preview: unsupported or damaged page content stream.";
 const LIMIT: &str = "PDF preview: page content or extracted text exceeds its limit.";
 const TREE_LIMIT: &str = "PDF preview: page tree exceeds 256 pages or 16 levels.";
@@ -42,21 +46,25 @@ fn name_valid(b:&[u8])->R<()> {
     }
     Ok(())
 }
-fn name_eq(b:&[u8],expected:&[u8])->bool{
-    if b.first()!=Some(&b'/')||expected.first()!=Some(&b'/'){return false}
-    let (mut i,mut j)=(1,1);
-    while i<b.len(){
-        let mut d=b[i];i+=1;
-        if d==b'#' {
-            let Some(&h)=b.get(i)else{return false};
-            let Some(&l)=b.get(i+1)else{return false};
-            let (Ok(h),Ok(l))=(hex(h),hex(l))else{return false};
-            d=h<<4|l;i+=2;
-        }
-        if expected.get(j)!=Some(&d){return false}
-        j+=1;
+fn name_byte(b:&[u8],i:&mut usize)->Option<u8>{
+    let mut d=*b.get(*i)?;*i+=1;
+    if d==b'#'{
+        let h=hex(*b.get(*i)?).ok()?;
+        let l=hex(*b.get(*i+1)?).ok()?;
+        d=h<<4|l;*i+=2;
     }
-    j==expected.len()
+    Some(d)
+}
+fn name_eq(b:&[u8],expected:&[u8])->bool{
+    if name_valid(b).is_err()||name_valid(expected).is_err(){return false}
+    let (mut i,mut j)=(1,1);
+    while i<b.len()||j<expected.len(){
+        match(name_byte(b,&mut i),name_byte(expected,&mut j)){
+            (Some(a),Some(b))if a==b=>{},
+            _=>return false,
+        }
+    }
+    true
 }
 #[derive(Clone, Copy)]
 struct Lex<'a> { b: &'a [u8], at: usize }
@@ -164,8 +172,8 @@ fn reference(b:&[u8])->R<Ref>{
     Ok((obj,gen))
 }
 #[derive(Clone,Copy)]
-struct Xref { offset: usize, generation: usize, seen: bool }
-const NONE:Xref=Xref{offset:0,generation:0,seen:false};
+struct Xref { offset: usize, ceiling:usize, generation: usize, seen: bool }
+const NONE:Xref=Xref{offset:0,ceiling:0,generation:0,seen:false};
 
 struct Pdf<'a> { data:&'a [u8], objects:[Xref;MAX_OBJS], root:Ref }
 impl<'a> Pdf<'a> {
@@ -179,42 +187,73 @@ impl<'a> Pdf<'a> {
         let xref=number(end.next()?)?;
         end.skip();
         if end.at!=end.b.len() || xref<8 || xref>=start {return Err(BAD)}
-        let mut p=Lex::new(&body[xref..start]);
-        if p.expect(b"xref").is_err() { return Err(UNSUPPORTED) }
         let mut objects=[NONE;MAX_OBJS];
-        loop {
-            let tok=p.next()?;
-            if tok==b"trailer" { break }
-            let base=number(tok)?;
-            let count=number(p.next()?)?;
-            if count==0 || base.checked_add(count).filter(|&x|x<=MAX_OBJS).is_none(){return Err(BAD)}
-            for slot in &mut objects[base..base+count] {
-                if slot.seen {return Err(BAD)}
-                let off=number(p.next()?)?;
-                let generation=number(p.next()?)?;
-                if generation>65535 {return Err(BAD)}
-                let status=p.next()?;
-                *slot=match status {
-                    b"n" if (8..xref).contains(&off)=>Xref{offset:off,generation,seen:true},
-                    b"f"=>Xref{offset:0,generation,seen:true},
-                    _=>return Err(BAD)
-                };
+        let mut current=xref;
+        let mut newest_root=None;
+        let mut later_size=MAX_OBJS;
+        let mut later_start=body.len();
+        // Classic incremental tables only. The newest occurrence of every
+        // object ID wins, including free entries; never resurrect a deleted
+        // generation from an older revision. /Prev must strictly decrease.
+        for revision in 0..8{
+            let mut p=Lex::new(&body[current..]);
+            if p.expect(b"xref").is_err(){return Err(UNSUPPORTED)}
+            let mut local=[false;MAX_OBJS];
+            loop{
+                let tok=p.next()?;
+                if tok==b"trailer"{break}
+                let base=number(tok)?;
+                let count=number(p.next()?)?;
+                if count==0||base.checked_add(count).filter(|&n|n<=MAX_OBJS).is_none(){return Err(BAD)}
+                for id in base..base+count{
+                    if local[id]{return Err(BAD)}
+                    local[id]=true;
+                    let off=number(p.next()?)?;
+                    let generation=number(p.next()?)?;
+                    let status=p.next()?;
+                    // Some image-to-PDF producers emit 65536 instead of
+                    // 65535 for the permanent free object zero sentinel.
+                    // Permit this one inert typo, never a live generation.
+                    let generation=if id==0&&status==b"f"&&off==0&&generation==65536{65535}
+                        else if generation<=65535{generation}else{return Err(BAD)};
+                    let entry=match status{
+                        b"n" if id>0&&(8..current).contains(&off)=>Xref{offset:off,ceiling:current,generation,seen:true},
+                        b"f"=>Xref{offset:0,ceiling:0,generation,seen:true},
+                        _=>return Err(BAD),
+                    };
+                    if !objects[id].seen{objects[id]=entry;}
+                }
+            }
+            let trailer=p.value(0)?;
+            if dict_get(trailer,b"/Encrypt")?.is_some()||dict_get(trailer,b"/XRefStm")?.is_some(){return Err(UNSUPPORTED)}
+            let size=number(field(trailer,b"/Size")?)?;
+            if size==0||size>later_size||local[size..].iter().any(|&v|v){return Err(BAD)}
+            later_size=size;
+            if revision==0{newest_root=Some(reference(field(trailer,b"/Root")?)?);}
+            // Check this revision's own startxref and EOF delimiters.
+            p.expect(b"startxref")?;
+            if number(p.next()?)?!=current{return Err(BAD)}
+            while p.b.get(p.at).is_some_and(|&c|white(c)){p.at+=1;}
+            if p.b.get(p.at..p.at+5)!=Some(b"%%EOF"){return Err(BAD)}
+            p.at+=5;
+            if current+p.at>later_start||revision==0&&current+p.at!=body.len(){return Err(BAD)}
+            later_start=current;
+            let prev=dict_get(trailer,b"/Prev")?;
+            if let Some(prev)=prev{
+                let off=number(prev)?;
+                if off<8||off>=current||revision==7{return Err(UNSUPPORTED)}
+                current=off;
+            }else{
+                if !objects[0].seen||objects[0].offset!=0||objects[0].generation!=65535{return Err(BAD)}
+                return Ok(Self{data:&data[..xref],objects,root:newest_root.ok_or(BAD)?});
             }
         }
-        let trailer=p.value(0)?;
-        if dict_get(trailer,b"/Encrypt")?.is_some() || dict_get(trailer,b"/Prev")?.is_some()
-                || dict_get(trailer,b"/XRefStm")?.is_some() {return Err(UNSUPPORTED)}
-        let size=number(field(trailer,b"/Size")?)?;
-        if size==0 || size>MAX_OBJS || objects[size..].iter().any(|x|x.seen) {return Err(BAD)}
-        if objects[0].offset!=0 {return Err(BAD)}
-        let root=reference(field(trailer,b"/Root")?)?;
-        p.skip(); if p.at!=p.b.len() {return Err(BAD)}
-        Ok(Self{data:&data[..xref],objects,root})
+        Err(UNSUPPORTED)
     }
     fn object(&self,(id,gen):Ref)->R<(&'a [u8],Lex<'a>)>{
         let slot=self.objects.get(id).ok_or(BAD)?;
         if !slot.seen || slot.offset==0 || slot.generation!=gen || id==0 {return Err(BAD)}
-        let mut p=Lex::new(&self.data[slot.offset..]);
+        let mut p=Lex::new(self.data.get(slot.offset..slot.ceiling).ok_or(BAD)?);
         // No leading whitespace is accepted at the xref offset.
         if white(p.b[0]) || number(p.next()?)?!=id || number(p.next()?)?!=gen {return Err(BAD)}
         p.expect(b"obj")?; let obj=p.value(0)?; Ok((obj,p))
@@ -274,22 +313,30 @@ impl<'a> Pdf<'a> {
         let selected=selected.ok_or(PAGE_RANGE)?;
         Ok((self.plain(selected)?,total))
     }
-    fn content(&self,r:Ref)->R<(&'a [u8],Filters)>{
+    fn stream_bytes(&self,r:Ref,limit:usize)->R<(&'a [u8],&'a [u8])>{
         let (dict,mut p)=self.object(r)?;
         let len=field(dict,b"/Length")?;
         let n=if let Ok(n)=number(len) { n } else {number(self.plain(reference(len)?)?)?};
-        if n>MAX_CONTENT {return Err(LIMIT)}
-        let filters=Filters::parse(dict_get(dict,b"/Filter")?)?;
-        filters.check_params(dict_get(dict,b"/DecodeParms")?)?;
+        if n>limit {return Err(LIMIT)}
         p.expect(b"stream")?;
         match p.b.get(p.at..p.at+2) {
             Some(b"\r\n")=>p.at+=2,_ if p.b.get(p.at)==Some(&b'\n')=>p.at+=1,_=>return Err(STREAM)
         }
         let bytes=p.b.get(p.at..p.at+n).ok_or(STREAM)?;
-        p.at+=n; p.expect(b"endstream")?;p.expect(b"endobj")?;
+        p.at+=n;p.expect(b"endstream")?;p.expect(b"endobj")?;
+        Ok((dict,bytes))
+    }
+    fn content(&self,r:Ref)->R<(&'a [u8],Filters)>{
+        let (dict,bytes)=self.stream_bytes(r,MAX_CONTENT)?;
+        let filters=Filters::parse(dict_get(dict,b"/Filter")?)?;
+        filters.check_params(dict_get(dict,b"/DecodeParms")?)?;
         Ok((bytes,filters))
     }
+    fn resolved(&self,value:&'a [u8])->R<&'a [u8]>{
+        if let Ok(r)=reference(value){self.plain(r)}else{Ok(value)}
+    }
 }
+
 #[derive(Clone,Copy,PartialEq)]
 enum Filter{Flate,Ascii85,AsciiHex}
 fn filter_name(n:&[u8])->R<Filter>{
@@ -505,7 +552,7 @@ pub fn page_text(data:&[u8],page_index:usize,scratch:&mut [u8],out:&mut [u8])->R
     let text_len=page_content(&pdf,page,&mut scratch[..MAX_CONTENT],out);
     Ok(PagePreview{count,text_len})
 }
-fn page_content(pdf:&Pdf<'_>,page:&[u8],scratch:&mut [u8],out:&mut[u8])->R<usize>{
+fn read_page_contents(pdf:&Pdf<'_>,page:&[u8],scratch:&mut [u8])->R<usize>{
     let Some(contents)=dict_get(page,b"/Contents")? else{return Ok(0)};
     let mut total=0usize;
     // Concatenate all bounded streams before lexing, as one page content
@@ -537,12 +584,158 @@ fn page_content(pdf:&Pdf<'_>,page:&[u8],scratch:&mut [u8],out:&mut[u8])->R<usize
             streams+=1;
         }
     } else {extract(reference(contents)?)?;}
+    Ok(total)
+}
+fn page_content(pdf:&Pdf<'_>,page:&[u8],scratch:&mut [u8],out:&mut[u8])->R<usize>{
+    let total=read_page_contents(pdf,page,scratch)?;
     let mut text=Text{out,len:0};
     text.stream(&scratch[..total])?;
     Ok(text.len)
 }
+
 /// Preserve the host-level first-page API for previous regression tests.
 #[allow(dead_code)]
 pub fn first_page_text(data:&[u8],scratch:&mut[u8],out:&mut[u8])->R<usize>{
     page_text(data,0,scratch,out)?.text_len
+}
+
+const IMAGE_UNSUPPORTED:&str="PDF preview: not a supported full-page baseline JPEG.";
+/// The returned bytes are borrowed directly from the already validated
+/// document snapshot; they are not a decoded picture. The caller still
+/// must invoke a checked JPEG decoder before displaying pixels.
+pub struct JpegPage<'a>{
+    pub count:usize,
+    pub image:R<JpegImage<'a>>,
+}
+pub struct JpegImage<'a>{
+    pub bytes:&'a [u8],
+    pub width:usize,
+    pub height:usize,
+}
+/// Only the strictly bounded common scanned-page case is recognized:
+/// one q cm /Name Do Q covering a positive origin MediaBox. No crop,
+/// rotation, annotation, mask, alpha, custom Decode or competing drawing.
+pub fn page_jpeg<'a>(data:&'a [u8],page_index:usize,scratch:&mut[u8])->R<JpegPage<'a>>{
+    if scratch.len()<MAX_CONTENT{return Err(LIMIT)}
+    let pdf=Pdf::parse(data)?;
+    let (page,count)=pdf.page(page_index)?;
+    Ok(JpegPage{count,image:jpeg_image(&pdf,page,&mut scratch[..MAX_CONTENT])})
+}
+/// Exact fixed point decimal in millionths: PDF real syntax, bounded
+/// coordinate range, no floating-point equality/rounding surprises.
+fn coord(b:&[u8])->R<i64>{
+    let (negative,b)=if let Some(x)=b.strip_prefix(b"-"){(true,x)}
+        else if let Some(x)=b.strip_prefix(b"+"){(false,x)}else{(false,b)};
+    let mut whole=0i64;let mut fraction=0i64;let mut n=0usize;
+    let mut point=false;let mut digit=false;
+    for &c in b{
+        if c==b'.'&&!point{point=true;continue}
+        if !c.is_ascii_digit(){return Err(IMAGE_UNSUPPORTED)}
+        digit=true;
+        let d=(c-b'0') as i64;
+        if point{
+            if n<6{fraction=fraction*10+d;n+=1;}
+            else if d!=0{return Err(IMAGE_UNSUPPORTED)}
+        }else{
+            whole=whole.checked_mul(10).and_then(|x|x.checked_add(d)).ok_or(IMAGE_UNSUPPORTED)?;
+            if whole>100_000{return Err(IMAGE_UNSUPPORTED)}
+        }
+    }
+    if !digit{return Err(IMAGE_UNSUPPORTED)}
+    for _ in n..6{fraction*=10;}
+    let v=whole*1_000_000+fraction;
+    Ok(if negative{-v}else{v})
+}
+fn box_dims(b:&[u8])->R<[i64;4]>{
+    let mut p=Lex::new(b);
+    p.expect(b"[")?;
+    let mut dims=[0;4];
+    for d in &mut dims{*d=coord(p.next()?)?;}
+    p.expect(b"]")?;p.skip();
+    if p.at!=b.len(){return Err(IMAGE_UNSUPPORTED)}
+    Ok(dims)
+}
+fn jpeg_image<'a>(pdf:&Pdf<'a>,page:&'a [u8],scratch:&mut[u8])->R<JpegImage<'a>>{
+    // The document's verified parent chain is bounded. Refuse inherited
+    // display transforms rather than silently render the wrong page.
+    let media=box_dims(pdf.resolved(field(page,b"/MediaBox")?)?)?;
+    if media[0]!=0||media[1]!=0||media[2]<=0||media[3]<=0{return Err(IMAGE_UNSUPPORTED)}
+    let mut node=page;
+    for level in 0..16{
+        for key in [b"/Group".as_slice(),b"/Annots",b"/UserUnit",b"/OC"]{
+            if dict_get(node,key)?.is_some(){return Err(IMAGE_UNSUPPORTED)}
+        }
+        if let Some(v)=dict_get(node,b"/Rotate")?{
+            if coord(pdf.resolved(v)?)?!=0{return Err(IMAGE_UNSUPPORTED)}
+        }
+        if let Some(v)=dict_get(node,b"/CropBox")?{
+            if box_dims(pdf.resolved(v)?)?!=media{return Err(IMAGE_UNSUPPORTED)}
+        }
+        let Some(parent)=dict_get(node,b"/Parent")? else{break};
+        if level==15{return Err(TREE_LIMIT)}
+        node=pdf.plain(reference(parent)?)?;
+    }
+    let total=read_page_contents(pdf,page,scratch)?;
+    let mut p=Lex::new(&scratch[..total]);
+    p.expect(b"q").map_err(|_|IMAGE_UNSUPPORTED)?;
+    let mut matrix=[0i64;6];for d in &mut matrix{*d=coord(p.next()?)?;}
+    if matrix!=[media[2],0,0,media[3],0,0]{return Err(IMAGE_UNSUPPORTED)}
+    p.expect(b"cm")?;
+    let name=p.next()?;
+    if name.first()!=Some(&b'/')||name.len()<2{return Err(IMAGE_UNSUPPORTED)}
+    p.expect(b"Do")?;p.expect(b"Q")?;p.skip();
+    if p.at!=total{return Err(IMAGE_UNSUPPORTED)}
+    let resources=pdf.resolved(field(page,b"/Resources")?)?;
+    let xobjects=pdf.resolved(field(resources,b"/XObject")?)?;
+    let r=reference(field(xobjects,name)?)?;
+    let (dict,bytes)=pdf.stream_bytes(r,MAX_JPEG_BYTES)?;
+    if !name_eq(field(dict,b"/Type")?,b"/XObject")
+        ||!name_eq(field(dict,b"/Subtype")?,b"/Image")
+        ||!name_eq(field(dict,b"/Filter")?,b"/DCTDecode")
+        ||number(field(dict,b"/BitsPerComponent")?)?!=8{return Err(IMAGE_UNSUPPORTED)}
+    for key in [b"/Mask".as_slice(),b"/SMask",b"/SMaskInData",b"/ImageMask",b"/Decode",b"/OC",b"/Alternates"]{
+        if dict_get(dict,key)?.is_some(){return Err(IMAGE_UNSUPPORTED)}
+    }
+    if dict_get(dict,b"/DecodeParms")?.is_some_and(|v|v!=b"null"){return Err(IMAGE_UNSUPPORTED)}
+    let color=field(dict,b"/ColorSpace")?;
+    let components=if name_eq(color,b"/DeviceRGB"){3}
+        else if name_eq(color,b"/DeviceGray"){1}else{return Err(IMAGE_UNSUPPORTED)};
+    let width=number(field(dict,b"/Width")?)?;
+    let height=number(field(dict,b"/Height")?)?;
+    if !(1..=4096).contains(&width)||!(1..=4096).contains(&height)
+        ||width.checked_mul(height).filter(|&v|v<=MAX_JPEG_PIXELS).is_none(){return Err(LIMIT)}
+    jpeg_header(bytes,width,height,components)?;
+    Ok(JpegImage{bytes,width,height})
+}
+/// Validate actual SOF0 dimensions/components against the PDF stream
+/// declarations, and require a bounded baseline JPEG. The full decoder
+/// remains responsible for validation of entropy, tables and pixels.
+fn jpeg_header(bytes:&[u8],width:usize,height:usize,components:usize)->R<()>{
+    if !bytes.starts_with(&[0xff,0xd8])||!bytes.ends_with(&[0xff,0xd9]){return Err(IMAGE_UNSUPPORTED)}
+    let mut at=2;let mut found=false;
+    while at<bytes.len(){
+        if bytes.get(at)!=Some(&0xff){return Err(IMAGE_UNSUPPORTED)}
+        while bytes.get(at)==Some(&0xff){at+=1;}
+        let marker=*bytes.get(at).ok_or(IMAGE_UNSUPPORTED)?;at+=1;
+        if marker==0||marker==0xd8||marker==0xd9||marker==1||(0xd0..=0xd7).contains(&marker){
+            return Err(IMAGE_UNSUPPORTED)
+        }
+        let len=u16::from_be_bytes(bytes.get(at..at+2).ok_or(IMAGE_UNSUPPORTED)?.try_into().map_err(|_|IMAGE_UNSUPPORTED)?) as usize;
+        if len<2{return Err(IMAGE_UNSUPPORTED)}
+        let end=at.checked_add(len).ok_or(IMAGE_UNSUPPORTED)?;
+        let d=bytes.get(at+2..end).ok_or(IMAGE_UNSUPPORTED)?;
+        if marker==0xc0{
+            if found||d.len()!=6+components*3||d[0]!=8||d[5] as usize!=components
+                ||u16::from_be_bytes([d[1],d[2]]) as usize!=height
+                ||u16::from_be_bytes([d[3],d[4]]) as usize!=width{return Err(IMAGE_UNSUPPORTED)}
+            found=true;
+        }else if (0xc1..=0xcf).contains(&marker)&&marker!=0xc4{
+            return Err(IMAGE_UNSUPPORTED)
+        }else if marker==0xda{
+            if !found||d.first().copied()!=Some(components as u8)||end>=bytes.len()-2{return Err(IMAGE_UNSUPPORTED)}
+            return Ok(())
+        }
+        at=end;
+    }
+    Err(IMAGE_UNSUPPORTED)
 }

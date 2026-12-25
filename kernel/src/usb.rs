@@ -1581,11 +1581,13 @@ fn with_storage<T>(f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) -> Result<T,
     result
 }
 
-pub fn list_storage() -> Result<fat::Listing, fat::Error> {
+pub fn list_storage() -> Result<fat::Listing, fat::Error> { list_storage_path(b"") }
+
+pub fn list_storage_path(path:&[u8]) -> Result<fat::Listing, fat::Error> {
     with_storage(|r| {
         let volume = fat::Volume::open(r)?;
-        let listing = volume.list(r)?;
-        serial::write(b"USB FAT root listing passed (read only), entries=");
+        let listing = volume.list_path(r,path)?;
+        serial::write(if path.is_empty() {b"USB FAT root listing passed (read only), entries="} else {b"USB FAT folder listing passed (read only), entries="});
         serial::num(listing.count as u64);
         serial::write(b"\n");
         Ok(listing)

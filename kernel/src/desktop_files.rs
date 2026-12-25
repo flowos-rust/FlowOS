@@ -1,6 +1,6 @@
 //! Files: tabs, two panes, instant search and a Space preview.
 //!
-//! USB is a separate, bounded read-only FAT root with small text previews.
+//! USB is a separate, bounded read-only FAT browser with small text previews.
 //! Each other pane sits on C: (FLOWDATA, writable) or D: (NTFS,
 //! read-only, C:/D: chips in the pane header when an NTFS
 //! volume mounted; the D: title shows D:/... and the volume
@@ -107,6 +107,9 @@ const ROW: i32 = 26;
 // while opening/turning a preview. The buffer is never sent to a program.
 static mut PDF_PREVIEW_BYTES: [u8; pdf_preview::MAX_PDF] = [0; pdf_preview::MAX_PDF];
 static mut PDF_PREVIEW_CONTENT: [u8; pdf_preview::MAX_CONTENT] = [0; pdf_preview::MAX_CONTENT];
+// Fitted document pixels owned by the desktop task. Decoder scratch is
+// reused from the browser only while decoding; displayed RGB is separate.
+static mut PDF_PREVIEW_PIXELS: [u8; 1024 * 1024 * 3] = [0; 1024 * 1024 * 3];
 
 
 /// Rows one page holds, for C: and D: alike.  A folder of any
@@ -137,11 +140,14 @@ const FX_COPY_BIG: &str =
 const FX_COPY_NAME: &str =
     "That name cannot be written on C: (long/Arabic up to 128 bytes is fine); nothing copied, nothing replaced.";
 const USB_DRIVE: u8 = 2;
-const FX_USB_RO: &str = "USB is read-only: root listing and small text previews only.";
-const FX_USB_PARTIAL: &str = "USB root listing limited to 32 short-name entries; more may exist.";
-const FX_USB_ERROR: &str = "USB FAT root could not be read; return to C: or retry USB.";
-const FX_USB_DIR: &str = "USB subfolders are not supported yet; stay at the root.";
-const FX_USB_PREVIEW: &str = "USB preview supports root text files up to 2048 bytes.";
+const FX_USB_RO: &str = "USB read-only: browse folders and preview small text files.";
+const FX_USB_PARTIAL: &str = "USB listing limited to 32 entries; more may exist.";
+const FX_USB_ERROR: &str = "USB folder could not be read; go Back or retry USB.";
+const FX_USB_DIR: &str = "Press Enter or double-click to browse this USB folder.";
+const FX_USB_PREVIEW: &str = "USB preview supports text files up to 2048 bytes.";
+const FX_USB_COPY: &str = "USB Copy > supports one text file up to 2048 bytes, into C: only.";
+const FX_USB_COPIED: &str = "USB file copied to C: and verified; USB unchanged.";
+const FX_USB_COLLISION: &str = "USB copy destination exists or is protected; nothing replaced.";
 fn drive_name(drive: u8) -> &'static str {
     match drive { 0 => "C:", 1 => "D:", _ => "USB" }
 }
@@ -158,11 +164,14 @@ const FX_NO_NTFS: &str = "No NTFS volume is mounted, so there is no D: to show."
 
 fn fx_status_ar(en: &str) -> Option<&'static str> {
     Some(match en {
-        FX_USB_RO => "USB للقراءة فقط: عرض الجذر ومعاينة النصوص الصغيرة فقط.",
-        FX_USB_PARTIAL => "عرض USB محدود بـ 32 اسماً قصيراً؛ قد توجد عناصر أخرى.",
-        FX_USB_ERROR => "تعذرت قراءة USB FAT؛ ارجع إلى C: أو أعد المحاولة.",
-        FX_USB_DIR => "المجلدات الفرعية في USB غير مدعومة بعد.",
-        FX_USB_PREVIEW => "معاينة نصوص USB في الجذر حتى 2048 بايت.",
+        FX_USB_RO => "USB للقراءة فقط: تصفح المجلدات ومعاينة النصوص الصغيرة.",
+        FX_USB_PARTIAL => "عرض USB محدود بـ 32 عنصراً؛ قد توجد عناصر أخرى.",
+        FX_USB_ERROR => "تعذرت قراءة مجلد USB؛ ارجع للخلف أو أعد المحاولة.",
+        FX_USB_DIR => "اضغط Enter أو انقر مرتين لتصفح مجلد USB.",
+        FX_USB_PREVIEW => "معاينة نصوص USB حتى 2048 بايت.",
+        FX_USB_COPY => "انسخ ملفاً نصياً واحداً حتى 2048 بايت من USB إلى C: فقط.",
+        FX_USB_COPIED => "تم النسخ إلى C: والتحقق منه، دون تغيير USB.",
+        FX_USB_COLLISION => "وجهة النسخ موجودة أو محمية؛ لم يُستبدل شيء.",
         FX_RO => "القرص D: للقراءة فقط (NTFS): ما بينكتب ولا بيتنقل ولا بينحذف منه شي.",
         FX_RO_MOVE => "النقل من D: بيحذف المصدر وD: للقراءة فقط؛ انسخ إلى C: بدلاً من هيك.",
         FX_RO_PASTE => "ما في لصق داخل D: لأنه للقراءة فقط (NTFS). الصق بمجلد على C:.",
@@ -782,7 +791,7 @@ impl Desktop {
         loop {
             let meta = self.fx_meta(pane);
             let (written, total) = if meta.drive == USB_DRIVE {
-                match usb::list_storage() {
+                match usb::list_storage_path(&meta.path[..meta.path_len]) {
                     Ok(list) => {
                         self.files_status = if list.truncated { FX_USB_PARTIAL } else { FX_USB_RO };
                         let mut n = 0;
@@ -1030,10 +1039,6 @@ impl Desktop {
     }
 
     fn fx_go(&mut self, pane: usize, path: &[u8]) {
-        if self.fx_drive(pane) == USB_DRIVE && !path.is_empty() {
-            self.files_status = FX_USB_DIR;
-            return;
-        }
         let limit = 192;
         if path.len() > limit {
             self.files_status = FX_PATH_LONG;
@@ -1079,11 +1084,6 @@ impl Desktop {
             self.files_status = FX_TRUNCATED;
             return;
         }
-        if self.fx_drive(pane) == USB_DRIVE {
-            if entry.directory { self.files_status=FX_USB_DIR; }
-            else { self.fx_open_preview(); }
-            return;
-        }
         if entry.directory {
             let mut out = [0u8; 384];
             let n = self.fx_path(pane, &entry.name[..entry.name_len], &mut out);
@@ -1093,6 +1093,8 @@ impl Desktop {
                 return;
             }
             self.fx_go(pane, &out[..n]);
+        } else if self.fx_drive(pane) == USB_DRIVE {
+            self.fx_open_preview();
         } else if self.fx_drive(pane) == 1 {
             // D: files open as a preview (text/picture information
             // read off NTFS); programs never run off D:, and
@@ -1250,6 +1252,8 @@ impl Desktop {
     fn fx_pdf_render(&mut self, page:usize) {
         self.preview_scroll = 0;
         self.preview_len = 0;
+        self.fx_pdf_image_dims = (0, 0);
+        self.fx_preview_note = "Text only; general PDF rendering and editing unavailable.";
         let data = unsafe { &*core::ptr::addr_of!(PDF_PREVIEW_BYTES) };
         let content = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_CONTENT) };
         let Some(data) = data.get(..self.fx_preview_size as usize) else {
@@ -1257,6 +1261,35 @@ impl Desktop {
             self.fx_preview_text(b"PDF preview: file size invalid.\n");
             return;
         };
+        // Strict scanned-page path: only a validated, single full-page
+        // JPEG with no competing drawing or annotations. Never display
+        // partly decoded or mismatched pixels on decoder refusal.
+        if let Ok(result) = pdf_preview::page_jpeg(data, page, content) {
+            if let Ok(image) = result.image {
+                self.fx_pdf_count = result.count;
+                self.fx_pdf_at = page;
+                let scratch = unsafe { &mut *core::ptr::addr_of_mut!(BR_PNG) };
+                let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_PIXELS) };
+                match browser::decode_document_jpeg(image.bytes, scratch, pixels, 1024, 1024) {
+                    Ok((sw, sh, dw, dh)) if (sw, sh) == (image.width, image.height) => {
+                        self.fx_pdf_image_dims = (dw, dh);
+                        self.fx_preview_note = "JPEG page (read-only). F: fit page / width; scroll to read.";
+                        serial::write(b"files: PDF JPEG page ");
+                        serial::num((page + 1) as u64);
+                        serial::write(b"/");
+                        serial::num(result.count as u64);
+                        serial::write(b" source="); serial::num(sw as u64);
+                        serial::write(b"x"); serial::num(sh as u64);
+                        serial::write(b" fitted="); serial::num(dw as u64);
+                        serial::write(b"x"); serial::num(dh as u64);
+                        serial::write(b"\n");
+                    }
+                    Ok(_) => self.fx_preview_text(b"PDF JPEG dimensions did not match. Image refused.\n"),
+                    Err(why) => self.fx_preview_text(why.as_bytes()),
+                }
+                return;
+            }
+        }
         let heading = b"PDF text operators (ASCII only)\n\n";
         self.preview[..heading.len()].copy_from_slice(heading);
         match pdf_preview::page_text(data,page,content,&mut self.preview[heading.len()..]) {
@@ -1281,6 +1314,26 @@ impl Desktop {
                 self.fx_pdf_at = 0;
                 self.fx_preview_text(why.as_bytes());
             }
+        }
+    }
+
+    fn fx_pdf_image_layout(&self, w: Window) -> Option<(i32,i32,i32,i32,i32,i32)> {
+        let (sw,sh) = self.fx_pdf_image_dims;
+        if sw == 0 || sh == 0 { return None; }
+        let (x,y,pw,ph) = preview_rect(w);
+        let (vw,vh) = ((pw-76).max(1),(ph-174).max(1));
+        let mut dw = (sw as i32).min(vw).max(1);
+        let mut dh = ((sh * dw as usize / sw).max(1)) as i32;
+        if !self.fx_pdf_fit_width && dh > vh {
+            dh = vh; dw = (sw * dh as usize / sh).max(1) as i32;
+        }
+        Some((x+24,y+92,vw,vh,dw,dh))
+    }
+
+    fn fx_pdf_image_toggle(&mut self) {
+        if self.fx_pdf_image_dims.0 > 0 {
+            self.fx_pdf_fit_width = !self.fx_pdf_fit_width;
+            self.preview_scroll = 0;
         }
     }
 
@@ -1322,6 +1375,8 @@ impl Desktop {
         self.fx_preview_note = "";
         self.fx_pdf_at = 0;
         self.fx_pdf_count = 0;
+        self.fx_pdf_image_dims = (0, 0);
+        self.fx_pdf_fit_width = false;
         self.preview_scroll = 0;
         self.preview_len = 0;
         let mut out = [0u8; 384];
@@ -1333,7 +1388,7 @@ impl Desktop {
             if entry.directory {
                 self.fx_preview_text(FX_USB_DIR.as_bytes());
             } else if matches!(fx_kind(name, false), FxKind::Text) && entry.size <= 2048 {
-                match usb::preview_storage(name) {
+                match usb::preview_storage(&out[..n]) {
                     Ok(data) if data.count as u64 == entry.size => {
                         // USB contents are untrusted: never execute or parse rich formats.
                         // Keep only printable ASCII, tabs and line endings.
@@ -1457,7 +1512,7 @@ impl Desktop {
             // Snapshot exactly the named bounded file; navigation never
             // reads a different row or silently follows changes on disk.
             if entry.size > pdf_preview::MAX_PDF as u64 {
-                self.fx_preview_text(b"PDF preview: files up to 256 KiB only.\n");
+                self.fx_preview_text(b"PDF preview: files up to 2 MiB only.\n");
             } else {
                 let file = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_BYTES) };
                 let data = &mut file[..entry.size as usize];
@@ -1472,7 +1527,7 @@ impl Desktop {
                     self.fx_pdf_render(0);
                 }
             }
-            self.fx_preview_note = "Text only; no rendering or editing.";
+            if self.fx_pdf_image_dims.0 == 0 { self.fx_preview_note = "Text only; general PDF rendering and editing unavailable."; }
         } else if has_extension(name, b"EXE")
             || has_extension(name, b"EFI")
             || has_extension(name, b"DLL")
@@ -1658,7 +1713,16 @@ impl Desktop {
             return;
         }
         let (a, b) = (self.fx_meta(pane), self.fx_meta(other));
-        if a.drive == USB_DRIVE || b.drive == USB_DRIVE { self.files_status = FX_USB_RO; serial::write(b"files: USB transfer refused\n"); return; }
+        if a.drive == USB_DRIVE && b.drive == 0 && !moving && count == 1 {
+            let entry=self.fx_entries[pane][rows[0]];
+            self.fx_copy_small_usb(a,b,entry);
+            return;
+        }
+        if a.drive == USB_DRIVE || b.drive == USB_DRIVE {
+            self.files_status = FX_USB_COPY;
+            serial::write(b"files: USB transfer refused\n");
+            return;
+        }
         if b.drive == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: transfer into D: refused, read-only\n");
@@ -1704,6 +1768,54 @@ impl Desktop {
             moving,
             0,
         );
+    }
+
+    /// Explicit Copy > only, one small text file. Re-resolve the
+    /// source path on USB with IRQs enabled, fully read before the
+    /// guarded FLOWDATA writer is entered. Never pass the USB path
+    /// to the C: writer. Its NewFile door rejects aliases and any
+    /// existing filename under the same lock as the write.
+    fn fx_copy_small_usb(&mut self, source:PaneMeta, dest:PaneMeta, entry:FxEntry) {
+        if source.drive!=USB_DRIVE || dest.drive!=0 || entry.directory || entry.truncated
+            || entry.size>2048 || Self::fx_protected(&entry)
+            || !matches!(fx_kind(&entry.name[..entry.name_len],false),FxKind::Text) {
+            self.files_status=FX_USB_COPY;
+            serial::write(b"files: USB copy limited to one small text file\n");
+            return;
+        }
+        let name=&entry.name[..entry.name_len];
+        let mut src=[0u8;384]; let mut dst=[0u8;384];
+        let ns=Self::fx_join(&source.path[..source.path_len],name,&mut src);
+        let nd=Self::fx_join(&dest.path[..dest.path_len],name,&mut dst);
+        if ns==usize::MAX || nd==usize::MAX {self.files_status=FX_PATH_LONG; return;}
+        if disk(||storage::archive_destination(&dest.path[..dest.path_len])
+            .and_then(|()|storage::archive_target_free(&dst[..nd]))).is_err() {
+            self.files_status=FX_USB_COLLISION;
+            serial::write(b"files: USB copy destination refused\n");
+            return;
+        }
+        let data=match usb::preview_storage(&src[..ns]) {
+            Ok(data) if data.count as u64==entry.size=>data,
+            _=>{self.files_status=FX_USB_ERROR;return;}
+        };
+        let result=disk(||->Result<(),&'static str>{
+            storage::archive_destination(&dest.path[..dest.path_len])?;
+            storage::archive_target_free(&dst[..nd])?;
+            storage::write_new_file(&dst[..nd],&data.bytes[..data.count])?;
+            let mut check=[0u8;2048];
+            // Zero-length files still need an existing entry.
+            if storage::path_info(&dst[..nd])!=Some((false,data.count as u32))
+                || (data.count>0 && (storage::read_file(&dst[..nd],&mut check)!=Some(data.count)
+                    || check[..data.count]!=data.bytes[..data.count])) {
+                return Err("USB copy written but read-back was not verified.");
+            }
+            Ok(())
+        });
+        self.refresh_files();
+        self.files_status=match result{
+            Ok(())=>{serial::write(b"files: USB copied to C and verified, bytes=");serial::num(data.count as u64);serial::write(b"\n");FX_USB_COPIED}
+            Err(why)=>why,
+        };
     }
 
     /// Copy files and whole folders off D: (NTFS, read-only)
@@ -4143,6 +4255,20 @@ impl Desktop {
         }
         let w = self.windows[FILES];
         if self.fx_preview_open {
+            if let Some((_,_,_,vh,_,dh)) = self.fx_pdf_image_layout(w) {
+                match key {
+                    b' ' | 27 => self.fx_preview_open = false,
+                    b'f' | b'F' => self.fx_pdf_image_toggle(),
+                    0x83 => self.fx_pdf_step(-1),
+                    0x84 => self.fx_pdf_step(1),
+                    0x81 => scroll_by(&mut self.preview_scroll,-36,dh as usize,vh as usize),
+                    0x82 => scroll_by(&mut self.preview_scroll,36,dh as usize,vh as usize),
+                    KEY_PAGE_UP => scroll_by(&mut self.preview_scroll,-vh,dh as usize,vh as usize),
+                    KEY_PAGE_DOWN => scroll_by(&mut self.preview_scroll,vh,dh as usize,vh as usize),
+                    _ => {}
+                }
+                return;
+            }
             let (_, _, pw, _) = preview_rect(w);
             let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
             let visible = preview_lines(w, self.fx_pdf_count > 0);
@@ -4253,6 +4379,10 @@ impl Desktop {
             return;
         }
         if self.fx_preview_open {
+            if let Some((_,_,_,vh,_,dh)) = self.fx_pdf_image_layout(w) {
+                scroll_by(&mut self.preview_scroll,delta.saturating_mul(36),dh as usize,vh as usize);
+                return;
+            }
             let (_, _, pw, _) = preview_rect(w);
             let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
             scroll_by(&mut self.preview_scroll, delta, total, preview_lines(w, self.fx_pdf_count > 0));
@@ -4306,6 +4436,11 @@ impl Desktop {
                 && inside(x, y, px + pw - 116, py + ph - 81, 92, 38)
             {
                 self.fx_pdf_step(1);
+            } else if self.fx_pdf_image_dims.0 > 0 && pw >= 540
+                && inside(x,y,px+126,py+ph-81,104,38) {
+                self.fx_pdf_image_toggle();
+            } else if let Some((_,vy,_,vh,_,dh)) = self.fx_pdf_image_layout(w) {
+                scrollbar_click(x,y,px+pw-34,vy,vh,dh as usize,vh as usize,&mut self.preview_scroll);
             } else {
                 let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
                 scrollbar_click(
@@ -4959,6 +5094,21 @@ impl Desktop {
         draw_text(c, Style::Small, x + 82, y + 44, meta.as_str(), MUTED, false);
         self.chip(c, x + pw - 112, y + 16, 92, "Close", "إغلاق", false);
         c.rect_alpha(x + 20, y + 74, pw - 40, 1, WHITE, 30);
+        if let Some((vx,vy,vw,vh,dw,dh)) = self.fx_pdf_image_layout(w) {
+            let (sw,sh)=self.fx_pdf_image_dims;
+            let pixels=unsafe { &*core::ptr::addr_of!(PDF_PREVIEW_PIXELS) };
+            let scroll=self.preview_scroll.min(max_scroll(dh as usize,vh as usize)) as i32;
+            let ox=vx+(vw-dw)/2; let oy=vy+((vh-dh).max(0))/2-scroll;
+            for yy in oy.max(vy)..(oy+dh).min(vy+vh) {
+                let sy=((yy-oy) as usize*sh/dh as usize).min(sh-1);
+                for xx in ox.max(vx)..(ox+dw).min(vx+vw) {
+                    let sx=((xx-ox) as usize*sw/dw as usize).min(sw-1);
+                    let at=(sy*sw+sx)*3;
+                    c.pixel(xx,yy,Color(pixels[at],pixels[at+1],pixels[at+2]));
+                }
+            }
+            draw_scrollbar(c,x+pw-34,vy,vh,dh as usize,vh as usize,scroll as usize);
+        } else {
         let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
         let visible = preview_lines(w, self.fx_pdf_count > 0);
         let first = self.preview_scroll.min(max_scroll(total, visible));
@@ -4989,8 +5139,12 @@ impl Desktop {
             visible,
             first,
         );
+        }
         if self.fx_pdf_count > 0 {
             let by = y + ph - 81;
+            if self.fx_pdf_image_dims.0 > 0 && pw >= 540 {
+                self.chip(c,x+126,by,104,if self.fx_pdf_fit_width {"Fit page"} else {"Fit width"},if self.fx_pdf_fit_width {"صفحة"} else {"العرض"},false);
+            }
             if self.fx_pdf_at > 0 {
                 self.chip(c, x + 24, by, 92, "< Prev", "السابق", true);
             }
@@ -5378,7 +5532,7 @@ impl Desktop {
         } else {
             if meta.drive == USB_DRIVE {
                 label(c, self.arabic, Style::Small, w.x+18,w.y+w.h-94,
-                    FX_USB_RO, "USB للقراءة فقط: الجذر ومعاينة النصوص.", MUTED);
+                    FX_USB_RO, "USB للقراءة فقط: تصفح المجلدات ومعاينة النصوص.", MUTED);
             } else if meta.drive == 1 {
                 label(
                     c,

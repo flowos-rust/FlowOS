@@ -52,6 +52,7 @@ def main():
     p.add_argument("--native", action="store_true", help="open the built-in Video window")
     p.add_argument("--qemu", default="qemu-system-x86_64")
     p.add_argument("--firmware", type=Path)
+    p.add_argument("--memory",type=int,default=1280,help="Guest RAM MiB; optional AAC DMA cache requires headroom")
     p.add_argument("--kernel", type=Path, default=DEFAULT_KERNEL)
     p.add_argument("--player", type=Path, default=ROOT / (
         "apps/flow-avc-preview/target/x86_64-pc-windows-msvc/release/flowavc.exe"))
@@ -77,7 +78,7 @@ def main():
         if args.firmware is not None:
             argv += ["-L", str(args.firmware)]
         argv += [
-            "-machine", "q35,accel=tcg", "-m", "768", "-nic", "none", "-display", "none",
+            "-machine", "q35,accel=tcg", "-m", str(args.memory), "-nic", "none", "-display", "none",
             "-vga", "none", "-device", "virtio-gpu-pci", "-monitor", "none", "-qmp", "stdio",
             "-device", "ich9-intel-hda,id=hda",
             "-audiodev", f"wav,id=audio,path={out / 'audio.wav'}",
@@ -96,7 +97,7 @@ def main():
                 try:
                     q.message()
                     q.call("qmp_capabilities")
-                    wait_text(serial, "desktop: System + Files open", 45)
+                    wait_text(serial, "desktop: System + Files open", 120)
                     q.key("meta_l", "r")
                     q.text("flowavc.exe broken.mp4")
                     wait_text(serial, "invalid MP4 AVC configuration", 20)
@@ -126,7 +127,9 @@ def main():
                             time.sleep(.15)
                     q.key("spc")
                     wait_text(serial, "Flow AVC worker: paused" if args.native else "Flow AVC: paused", 4)
-                    time.sleep(1.45)
+                    # TCG may publish the last pre-pause frame after the pause
+                    # serial event; allow repaint before comparing held frames.
+                    time.sleep(4)
                     q.shot(out / "paused-a.ppm")
                     time.sleep(1)
                     q.shot(out / "paused-b.ppm")

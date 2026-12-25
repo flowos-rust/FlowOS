@@ -857,7 +857,7 @@ const COLS: usize = 92;
 /// tab is shown, so no tab can present a folder as it used to be.
 #[derive(Clone, Copy)]
 struct PaneMeta {
-    /// 0 = C: (FLOWDATA), 1 = D: (NTFS, read-only), 2 = USB FAT (root, read-only).
+    /// 0 = C: (FLOWDATA), 1 = D: (NTFS, read-only), 2 = USB FAT (read-only).
     drive: u8,
     /// Folder under the drive root, no drive letter: empty is the
     /// root.  192 bytes hold a real NTFS path of Arabic folders;
@@ -1157,6 +1157,8 @@ pub struct Desktop {
     /// Verified PDF page count; zero means the preview is not navigable.
     fx_pdf_count: usize,
     fx_pdf_at: usize,
+    fx_pdf_image_dims: (usize, usize),
+    fx_pdf_fit_width: bool,
     /// (pane, entry, tick) of the last row click, for a real
     /// double click; a single click only selects.
     fx_last_click: Option<(usize, usize, u64)>,
@@ -1728,6 +1730,8 @@ impl Desktop {
             fx_preview_note: "",
             fx_pdf_count: 0,
             fx_pdf_at: 0,
+            fx_pdf_image_dims: (0, 0),
+            fx_pdf_fit_width: false,
             fx_last_click: None,
             preview: [0; 4096],
             preview_len: 0,
@@ -3128,7 +3132,7 @@ impl Desktop {
             self.push_line(b"net  ping <ip>  dns <name>  http <host> [port] [path]  tls");
             self.push_line(b"certcheck <host> <leaf.DER> <anchor.DER> [inter.DER]  (offline)");
             self.push_line(b"disks  usb  gpu  date  ticks  about  clear");
-            self.push_line(b"usb ls  |  usb cat NAME.TXT   (read-only USB root)");
+            self.push_line(b"usb ls  |  usb cat DIR/NAME.TXT   (read-only USB)");
             self.push_line(b"lang ar|en  (system)   kbd ar|en  (keyboard only, like F2)");
             self.push_line(b"power  sound  beep [Hz] [ms]  play <WAV/MP3>  shutdown  reboot");
             self.push_line(b"install [ahciN]  (QEMU only: blank AHCI, language, two phrases)");
@@ -3309,12 +3313,13 @@ impl Desktop {
         } else if is(b"install") {
             self.install_command(arg);
         } else if is(b"usb") {
-            if arg.eq_ignore_ascii_case(b"ls") {
-                match usb::list_storage() {
+            if arg.eq_ignore_ascii_case(b"ls") || (arg.len()>3 && arg[..3].eq_ignore_ascii_case(b"ls ")) {
+                let path = if arg.len()==2 { &[][..] } else { arg[3..].trim_ascii() };
+                match usb::list_storage_path(path) {
                     Ok(listing) => {
                         self.push_line(match listing.kind {
-                            usb::fat::Kind::Fat16 => b"USB FAT16 root (short names, read only):",
-                            usb::fat::Kind::Fat32 => b"USB FAT32 root (short names, read only):",
+                            usb::fat::Kind::Fat16 => b"USB FAT16 directory (read only):",
+                            usb::fat::Kind::Fat32 => b"USB FAT32 directory (read only):",
                         });
                         for item in &listing.entries[..listing.count] {
                             let mut b = Buf::new();
@@ -3326,7 +3331,7 @@ impl Desktop {
                             }
                             self.push_line(b.as_str().as_bytes());
                         }
-                        if listing.count == 0 { self.push_line(b"(no supported root entries)"); }
+                        if listing.count == 0 { self.push_line(b"(no supported entries)"); }
                         if listing.truncated { self.push_line(b"(listing limit reached)"); }
                     }
                     Err(why) => self.push_line(why.as_bytes()),
@@ -3346,7 +3351,7 @@ impl Desktop {
                 return;
             }
             if !arg.is_empty() {
-                self.push_line(b"Use: usb, usb ls, usb cat NAME.TXT");
+                self.push_line(b"Use: usb, usb ls [DIR], usb cat DIR/NAME.TXT");
                 return;
             }
             let u = usb::status();
@@ -3371,7 +3376,7 @@ impl Desktop {
                     .s(" read probe passed (not mounted)");
                 self.push_line(b.as_str().as_bytes());
                 if u.storage_available {
-                    self.push_line(b"Read only: usb ls  |  usb cat NAME.TXT");
+                    self.push_line(b"Read only: usb ls [DIR] | usb cat DIR/NAME.TXT");
                 } else {
                     self.push_line(b"No readable USB disk available; reconnect and reboot.");
                 }

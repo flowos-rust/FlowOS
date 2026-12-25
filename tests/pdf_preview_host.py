@@ -74,6 +74,22 @@ fn main(){
  let mut scratch=vec![0;pdf_preview::MAX_CONTENT];
  let mut out=vec![0;4096];
  for path in std::env::args().skip(1){
+   if let Some(spec)=path.strip_prefix("jpeg|"){
+      let (page,path)=spec.split_once('|').unwrap();
+      let input=std::fs::read(path).unwrap();
+      let name=std::path::Path::new(path).file_name().unwrap().to_string_lossy();
+      match pdf_preview::page_jpeg(&input,page.parse().unwrap(),&mut scratch){
+         Ok(p)=>match p.image{
+            Ok(img)=>{
+               let fnv=img.bytes.iter().fold(14695981039346656037u64, |h,&b|(h^b as u64).wrapping_mul(1099511628211));
+               println!("{} {} JPEG_OK {} {} {} {} {:016x}",name,page,p.count,img.width,img.height,img.bytes.len(),fnv);
+            },
+            Err(e)=>println!("{} {} JPEG_ERR {} {}",name,page,p.count,e),
+         },
+         Err(e)=>println!("{} {} DOC_ERR 0 {}",name,page,e),
+      }
+      continue;
+   }
    if let Some((page,path))=path.split_once('|') {
       let input=std::fs::read(path).unwrap();
       let name=std::path::Path::new(path).file_name().unwrap().to_string_lossy();
@@ -310,3 +326,185 @@ with tempfile.TemporaryDirectory(prefix="flow-pdf-host-") as name:
             expect=(b"Independent first page\n",b"Independent second page\n")[i]
             assert (status,count,bytes.fromhex(detail))==("PAGE_OK","2",expect),row
         print("Independent ReportLab compressed PDF: both pages read exactly")
+
+    # Independent JPEG encoder for scanned-page PDF fixtures. Test the
+    # exact JPEG byte range as well as actual SOF0 width/height and order.
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print("Pillow not available; JPEG page smoke skipped")
+    else:
+        def jpeg(w,h,mode="RGB",progressive=False):
+            f=io.BytesIO()
+            color=(80,120,160) if mode=="RGB" else 123
+            Image.new(mode,(w,h),color).save(f,format="JPEG",progressive=progressive)
+            return f.getvalue()
+        def jpeg_obj(data,w,h,extra=b"",color=b"/DeviceRGB"):
+            return (b"<< /Type /XObject /Subtype /Image /Width "+str(w).encode()
+              +b" /Height "+str(h).encode()+b" /Filter /DCTDecode /BitsPerComponent 8 /ColorSpace "+color
+              +b" /Length "+str(len(data)).encode()+extra+b" >>\nstream\n"+data+b"\nendstream")
+        def full_page(img=4,contents=5,extra=b"",parent=2):
+            return (f"<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 595.44 842.04] /Contents {contents} 0 R ".encode()
+                + b"/Resources << /XObject << /picture "+str(img).encode()+b" 0 R >> >>"+extra+b" >>")
+        command=b"q 595.44 0 0 842.04 0 0 cm /picture Do Q"
+        a,b=jpeg(64,96),jpeg(80,48,"L")
+        def image_pdf(image=a,width=64,height=96,command=command,extra=b"",image_extra=b"",color=b"/DeviceRGB",parent_extra=b""):
+            return pack_pdf([
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Count 1 /Kids [3 0 R]"+parent_extra+b" >>",
+                full_page(extra=extra),
+                jpeg_obj(image,width,height,image_extra,color),
+                stream(command,True),
+            ])
+        def fnv(data):
+            h=14695981039346656037
+            for v in data:h=((h^v)*1099511628211)&((1<<64)-1)
+            return f"{h:016x}"
+        def ok(count,w,h,data):
+            return ("JPEG_OK",count,w,h,len(data),fnv(data))
+        def err(count=1):
+            return ("JPEG_ERR",count)
+        def docerr():
+            return ("DOC_ERR",0)
+        images={
+            "single-jpeg.pdf":(image_pdf(),{0:ok(1,64,96,a)}),
+            "grayscale.pdf":(image_pdf(b,80,48,color=b"/DeviceGray"),{0:ok(1,80,48,b)}),
+            "escaped-resource-name.pdf":(image_pdf(command=command.replace(b"/picture",b"/pict#75re")),{0:ok(1,64,96,a)}),
+            "same-decimal.pdf":(image_pdf(command=b"q 595.440 0.0 -0 842.040 +0 0 cm /picture Do Q"),{0:ok(1,64,96,a)}),
+            "bad-dims.pdf":(image_pdf(width=63),{0:err()}),
+            "bad-color.pdf":(image_pdf(a,64,96,color=b"/DeviceGray"),{0:err()}),
+            "wrong-space.pdf":(image_pdf(a,64,96,color=b"/DeviceCMYK"),{0:err()}),
+            "progressive.pdf":(image_pdf(jpeg(64,96,progressive=True)),{0:err()}),
+            "missing-eoi.pdf":(image_pdf(a[:-2]),{0:err()}),
+            "too-large-jpeg.pdf":(image_pdf(a+b"\0"*(512*1024)),{0:err()}),
+            "too-large-dims.pdf":(image_pdf(width=4097),{0:err()}),
+            "mask.pdf":(image_pdf(image_extra=b" /SMask 6 0 R"),{0:err()}),
+            "decode.pdf":(image_pdf(image_extra=b" /Decode [1 0 1 0 1 0]"),{0:err()}),
+            "color-transform.pdf":(image_pdf(image_extra=b" /DecodeParms << /ColorTransform 0 >>"),{0:err()}),
+            "rotated.pdf":(image_pdf(extra=b" /Rotate 90"),{0:err()}),
+            "inherited-rotation.pdf":(image_pdf(parent_extra=b" /Rotate 90"),{0:err()}),
+            "same-crop.pdf":(image_pdf(extra=b" /CropBox [0 0 595.440 842.04]"),{0:ok(1,64,96,a)}),
+            "different-crop.pdf":(image_pdf(extra=b" /CropBox [0 0 500 800]"),{0:err()}),
+            "annotations.pdf":(image_pdf(extra=b" /Annots [6 0 R]"),{0:err()}),
+            "partial.pdf":(image_pdf(command=b"q 500 0 0 842.04 0 0 cm /picture Do Q"),{0:err()}),
+            "translation.pdf":(image_pdf(command=b"q 595.44 0 0 842.04 10 0 cm /picture Do Q"),{0:err()}),
+            "two-draws.pdf":(image_pdf(command=command+b" "+command),{0:err()}),
+            "missing-resource.pdf":(image_pdf(command=command.replace(b"/picture",b"/missing")),{0:err()}),
+            "text-only.pdf":(make_pdf(b"BT (Text only) Tj ET"),{0:err(2)}),
+            "bad-page-index.pdf":(image_pdf(),{1:docerr()}),
+        }
+        images["ordered-jpeg.pdf"]=(pack_pdf([
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Count 2 /Kids [6 0 R 3 0 R] >>",
+            full_page(),
+            jpeg_obj(a,64,96),
+            stream(command),
+            full_page(7,8),
+            jpeg_obj(b,80,48,color=b"/DeviceGray"),
+            stream(command,True),
+        ]),{0:ok(2,80,48,b),1:ok(2,64,96,a)})
+        args=[];expected={}
+        for name,(data,expect) in images.items():
+            path=d/name;path.write_bytes(data)
+            for page,want in expect.items():
+                args.append(f"jpeg|{page}|{path}")
+                expected[(name,str(page))]=want
+        rows=subprocess.check_output([str(exe),*args],text=True).splitlines()
+        assert len(rows)==len(expected)
+        for row in rows:
+            name,page,status,count,*detail=row.split(" ")
+            want=expected[(name,page)]
+            assert (status,int(count))==want[:2],row
+            if status=="JPEG_OK":
+                assert (int(detail[0]),int(detail[1]),int(detail[2]),detail[3])==want[2:],row
+        print(f"{len(rows)} JPEG page order, metadata, byte range, bounds and refusal checks passed")
+        for i in range(200):
+            damaged=bytearray(images["single-jpeg.pdf"][0])
+            for _ in range(rng.randint(1,6)):damaged[rng.randrange(len(damaged))]=rng.randrange(256)
+            path=d/f"jpeg-fuzz-{i}.pdf";path.write_bytes(damaged)
+        subprocess.run([str(exe),*[f"jpeg|0|{p}" for p in d.glob("jpeg-fuzz-*.pdf")]],check=True,stdout=subprocess.DEVNULL)
+        print("200 deterministic damaged JPEG-in-PDF mutations completed with no panic")
+
+        # Optional authorized local comparison; no PDF content or bytes are
+        # printed, copied to the repository, or added to public fixtures.
+        import os
+        reference_path=os.environ.get("FLOW_PDF_IMAGE_REFERENCE")
+        if reference_path:
+            from pypdf import PdfReader
+            reader=PdfReader(reference_path)
+            rows=subprocess.check_output([str(exe),*[f"jpeg|{i}|{reference_path}" for i in range(len(reader.pages))]],text=True).splitlines()
+            assert len(rows)==len(reader.pages)
+            for i,row in enumerate(rows):
+                # Paths can include spaces; parse fixed-width suffix.
+                if " JPEG_OK " not in row: raise AssertionError(f"Reference page {i+1}: "+row.split(" ",2)[-1])
+                name,page,status,count,w,h,n,hashed=row.rsplit(" ",7)
+                assert (page,status,int(count))==(str(i),"JPEG_OK",len(reader.pages)),f"Reference page {i+1} refused"
+                xobjects=reader.pages[i]["/Resources"]["/XObject"]
+                obj=next(iter(xobjects.values())).get_object()
+                assert (int(w),int(h),int(n),hashed)==(int(obj["/Width"]),int(obj["/Height"]),len(obj._data),fnv(obj._data)),f"Reference page {i+1} mismatch"
+            print(f"Local reference only: {len(rows)} page JPEG slices verified against independent pypdf metadata and bytes")
+
+    # Incremental classical xref revisions commonly follow metadata or
+    # attachment edits. Newest live/free records must override older
+    # generations, and any encryption/hybrid marker in the chain refuses.
+    import re
+    def append_revision(base, replacements, root=b"1 0 R", free=(), extras=b"", size=5, prev=None):
+        before=int(re.findall(rb"startxref\s+(\d+)",base)[-1])
+        doc=bytearray(base)
+        positions=[]
+        for n,g,body in replacements:
+            positions.append((n,g,len(doc),b"n"))
+            doc.extend(f"{n} {g} obj\n".encode()+body+b"\nendobj\n")
+        positions.extend((n,g,0,b"f") for n,g in free)
+        at=len(doc);doc.extend(b"xref\n")
+        for n,g,off,flag in positions:
+            doc.extend(f"{n} 1\n{off:010} {g:05} ".encode()+flag+b" \n")
+        doc.extend(b"trailer\n<< /Size "+str(size).encode()+b" /Root "+root
+              +b" /Prev "+str(before if prev is None else prev).encode()+extras+b" >>\n")
+        doc.extend(f"startxref\n{at}\n%%EOF\n".encode())
+        return bytes(doc)
+    base_objs=[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        stream(b"BT (Initial revision) Tj ET"),
+    ]
+    original=pack_pdf(base_objs)
+    updated=append_revision(original,[(4,0,stream(b"BT (Current revision) Tj ET"))])
+    new_root=append_revision(original,[(1,1,base_objs[0])],root=b"1 1 R")
+    deep_revision=original
+    for i in range(8):
+        deep_revision=append_revision(deep_revision,[(4,0,stream(b"BT (Revision cap) Tj ET"))])
+    revisions={
+        "incremental-update.pdf":(updated,b"Current revision\n"),
+        "incremental-root-generation.pdf":(new_root,b"Initial revision\n"),
+        "incremental-sentinel-typo.pdf":(append_revision(original.replace(b"65535 f",b"65536 f"),[(4,0,stream(b"BT (Current revision) Tj ET"))]),b"Current revision\n"),
+        "incremental-live-generation-too-high.pdf":(append_revision(original,[(4,65536,base_objs[3])]),None),
+        "incremental-freed-content.pdf":(append_revision(original,[],free=[(4,1)]),None),
+        "incremental-old-generation.pdf":(append_revision(original,[(4,1,base_objs[3])]),None),
+        "incremental-hidden-encryption.pdf":(append_revision(pack_pdf(base_objs,b" /Encrypt 4 0 R"),[(4,0,base_objs[3])]),None),
+        "incremental-hybrid.pdf":(append_revision(original,[(4,0,base_objs[3])],extras=b" /XRefStm 40"),None),
+        "incremental-revision-limit.pdf":(deep_revision,None),
+        "incremental-reverse-prev.pdf":(append_revision(original,[(4,0,base_objs[3])],prev=len(original)+10000),None),
+        "incremental-invalid-prev.pdf":(append_revision(original,[(4,0,base_objs[3])],prev=42),None),
+        "incremental-duplicate-entry.pdf":(append_revision(original,[(4,0,base_objs[3]),(4,0,base_objs[3])]),None),
+        "incremental-small-size.pdf":(append_revision(original,[(4,0,base_objs[3])],size=4),None),
+    }
+    args=[]
+    for name,(data,_) in revisions.items():
+        path=d/name;path.write_bytes(data);args.append(str(path))
+    rows=subprocess.check_output([str(exe),*args],text=True).splitlines()
+    assert len(rows)==len(revisions)
+    for row in rows:
+        name,status,detail=row.split(" ",2)
+        want=revisions[name][1]
+        if want is None:assert status=="ERR",row
+        else:assert status=="OK" and bytes.fromhex(detail)==want,row
+    print(f"{len(rows)} incremental classic xref tests passed (newest wins, free/gen masking, encrypted/hybrid and malformed refusal)")
+    for i in range(200):
+        damaged=bytearray(updated)
+        for _ in range(rng.randint(1,6)):damaged[rng.randrange(len(damaged))]=rng.randrange(256)
+        path=d/f"xref-fuzz-{i}.pdf";path.write_bytes(damaged)
+    subprocess.run([str(exe),*[str(p) for p in d.glob("xref-fuzz-*.pdf")]],check=True,stdout=subprocess.DEVNULL)
+    print("200 deterministic damaged incremental-xref PDF mutations completed with no panic")

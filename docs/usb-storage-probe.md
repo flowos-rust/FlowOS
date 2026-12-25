@@ -17,18 +17,22 @@ The first successfully probed disk stays available for explicit
 Terminal commands:
 
 - `usb` displays controller and read-only USB disk status.
-- `usb ls` lists up to 32 short root entries and sizes, read-only.
-- `usb cat NAME.TXT` reads and previews a root short-name file of at
-  most 2048 bytes, using actual USB READ(10) sectors. The Latin console
+- `usb ls [DIR]` lists up to 32 entries and sizes in a directory, read-only.
+- `usb cat DIR/NAME.TXT` reads and previews a file of at most 2048 bytes,
+  using actual USB READ(10) sectors. The Latin console
   shows non-printable and non-ASCII bytes as question marks.
 
 Supported filesystem scope: FAT16/FAT32 over 512-byte sectors with
 superfloppy BPB, primary FAT MBR partition, or CRC-checked GPT Microsoft
 Basic Data partition. The reader checks capacity, geometry, FAT entry
 bounds, active FAT selection, directory and file chain length and
-cycles, short names, duplicate names and maximum reads. Partial root
-listings are explicitly labeled; lookup refuses incomplete/ambiguous
-root scans. This implementation never executes a USB file and does not
+cycles, valid VFAT ordinal/checksum/padding and UTF-16 sequences,
+duplicate displayed names and maximum reads. Partial directory listings
+are explicitly labeled; lookup refuses incomplete/ambiguous scans.
+Long UTF-8 names up to 128 bytes are preserved; malformed, unsupported
+or overlong names can only use a valid short alias, never a truncated
+long name. Every directory path is re-resolved from root with a depth
+limit of eight, a 192-byte GUI folder path and checked chain bounds. This implementation never executes a USB file and does not
 automatically read or print a private file at boot.
 
 Runtime bulk transactions hold a nonblocking controller-state guard
@@ -43,19 +47,24 @@ DMA page is never reused after a failed transaction.
 Files now exposes a separate **USB** chip in each pane when a read-only
 storage probe succeeded. A click reads the FAT root; clicking the USB
 chip again refreshes it. Search and sort filter the bounded 32-entry
-root listing. Space or Enter previews root text files up to 2048 bytes
-as sanitized ASCII, with no rich rendering or execution. Subfolders are
-listed but cannot be entered. All edit, rename, create, delete, trash,
-move, copy, archive, clipboard, program launch and drag/drop paths
-refuse USB; C: and D: are not aliases for USB. When a storage slot is
-unavailable or the FAT parser refuses the media, Files reports an
-error and remains on the USB pane until the user switches back.
-This is **not a writable USB mount**, USB disk install target,
-copy/write capability, or a replacement for FLOWDATA. AHCI/NVMe mount
-and guarded-write behavior is unchanged. Long filenames, recursive
-directories, FAT12, exFAT, NTFS, larger files, multiple USB storage
-devices, hotplug, hubs, UAS, superspeed and physical-device validation
-are not yet supported/verified.
+directory listing. Space or Enter previews text files up to 2048 bytes
+as sanitized ASCII, with no rich rendering or execution. Enter or double
+click enters a folder; Back/Backspace returns to the parent. The root USB
+chip reopens the root. Explicit **Copy >** from USB to C: copies one
+text file up to 2048 bytes with its unchanged bytes and full name,
+provided the existing guarded FLOWDATA writer accepts the destination.
+Read the entire validated USB file first, then recheck the destination
+under the disk lock, create with the NewFile door (never overwrite),
+and read back the result. Copy is not enabled for folders, large or
+non-text files, clipboard or drag/drop. All edit, rename, create, delete,
+trash, move, archive, clipboard, program launch, drag/drop and transfers
+into USB still refuse. C: and D: are not aliases for USB. If USB is
+unavailable or the FAT parser refuses, go Back or switch drives.
+This is **not a writable USB mount** or USB disk install target.
+AHCI/NVMe mount and guarded-write behavior is unchanged. Arbitrarily
+large/deep directories, larger file copy, names beyond the stated
+limits, FAT12, exFAT, NTFS, multiple devices, hotplug, hubs, UAS,
+superspeed and physical-device validation remain unsupported/unverified.
 
 ## Tests
 
@@ -88,6 +97,12 @@ separately verifies the USB chip, actual text preview, refusal of
 destructive/transfer actions, and returning to C:. Run the command
 above using `tests/usb_files_qemu.py` instead, with a new output directory.
 It expects the standard 1280x800 trial window layout and one USB file.
+For nested long-name and copy testing, create a new regular FAT16 image
+with `USB-NESTED/ملف اختبار طويل.txt` exactly 600 bytes. Run
+`tests/usb_nested_qemu.py` with the same arguments plus `--mcopy /path/to/mcopy`.
+It uses an independent writable trial copy, verifies both original image
+hashes, copies to C:/DOCUMENTS, checks duplicate refusal, then extracts the
+actual copied file and compares bytes after guest shutdown.
 
 ## Verified results
 
@@ -125,3 +140,25 @@ MBR FAT32 chained root, GPT CRC, fragmented file, invalid geometry,
 duplicate names, cyclic chains and read-budget refusal. The release
 build passed. FAT32/GPT/MBR parsing was verified at host-test level;
 only FAT16 superfloppy was exercised end-to-end in this QEMU milestone.
+
+## Nested UTF-8 and copy-out milestone
+
+The nine FAT host tests now additionally cover a fragmented nested FAT16
+directory with an Arabic long name across sector boundaries, FAT32 nested
+folders and ancestor cycles, malformed LFN checksums and unsafe path
+characters. Five BOT host tests and the locked kernel release build pass.
+
+The bounded native Files guest test on QEMU q35 booted a separate 16 MiB
+FAT16 USB image with `USB-NESTED/ملف اختبار طويل.txt` (600 bytes).
+It entered the nested directory using Enter, previewed its actual
+content, refused Delete, copied the full long name to C:/DOCUMENTS and
+read back all 600 bytes, refused a second copy without overwriting, and
+returned to the USB root. After guest exit, mtools extracted this
+file from the writable disposable trial copy; it matched the original USB
+fixture byte-for-byte. SHA-256 of the payload:
+`4e0eeedf184801fd1c2a4ea8704c11f0d2a5480ec6f3c06e9b2009b43573c25e`.
+The original trial and USB image hashes remained unchanged:
+`cad2658cc0ec085006e6c90a319a9b1eb5ebe65f2f772a371c1c175655ea01ab`
+and `12f8d42cc07e3d3d36cec80cfebddb5f647c6c33a06891ef47ceedb71c9d44f5`.
+No physical media were used. The FAT32 and malicious-name cases remain
+host-fixture validation, not physical hardware validation.

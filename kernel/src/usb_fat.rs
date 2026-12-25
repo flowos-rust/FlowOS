@@ -1,15 +1,18 @@
-//! Bounded read-only FAT16/FAT32 USB root filesystem reader.
+//! Bounded read-only FAT16/FAT32 USB filesystem reader.
 //!
 //! Sectors are supplied by the real transport or a host fixture. There
 //! is no write operation, no mounting as FLOWDATA and no executable path.
 //! We read only 512-byte sectors. The explicitly limited first data volume
 //! can be a superfloppy, a primary MBR FAT partition or a CRC-validated GPT
-//! Microsoft Basic Data partition. Root-directory short names only:
-//! long names, subdirectory traversal, FAT12, exFAT and NTFS are not claimed.
+//! Microsoft Basic Data partition. Bounded nested directories and verified long UTF-8 names.
+//! FAT12, exFAT and NTFS are not claimed.
 
 pub const SECTOR: usize = 512;
 pub const MAX_FILES: usize = 32;
 pub const MAX_PREVIEW: usize = 2048;
+pub const MAX_NAME: usize = 128;
+pub const MAX_PATH: usize = 384;
+const MAX_DEPTH: usize = 8;
 const MAX_ROOT_SECTORS: usize = 64;
 const MAX_ROOT_CLUSTERS: usize = 64;
 const MAX_SECTOR_READS: usize = 192;
@@ -219,13 +222,13 @@ fn mbr_parts<R: Reader>(r: &mut R, mbr: &[u8; 512], parts: &mut [Part; 128]) -> 
 
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
-    pub name: [u8; 12],
+    pub name: [u8; MAX_NAME],
     pub name_len: usize,
     pub size: u32,
     pub directory: bool,
     cluster: u32,
 }
-pub const NO_ENTRY: Entry = Entry { name: [0; 12], name_len: 0, size: 0, directory: false, cluster: 0 };
+pub const NO_ENTRY: Entry = Entry { name: [0; MAX_NAME], name_len: 0, size: 0, directory: false, cluster: 0 };
 pub struct Listing {
     pub kind: Kind,
     pub entries: [Entry; MAX_FILES],
@@ -251,7 +254,7 @@ fn parse_entry(e: &[u8], kind: Kind) -> Option<Entry> {
     let stem = component_len(&e[..8])?;
     let ext = component_len(&e[8..11])?;
     if stem == 0 { return None; }
-    let mut name = [0; 12];
+    let mut name = [0; MAX_NAME];
     name[..stem].copy_from_slice(&e[..stem]);
     let name_len = if ext > 0 {
         name[stem] = b'.';
@@ -262,6 +265,67 @@ fn parse_entry(e: &[u8], kind: Kind) -> Option<Entry> {
     if (kind == Kind::Fat16 && hi != 0) || hi & 0xf000 != 0 { return None; }
     let cluster = (u32::from(hi) << 16) | u32::from(le16(e, 26));
     Some(Entry { name, name_len, cluster, size: le32(e, 28), directory: e[11] & 0x10 != 0 })
+}
+
+// Check every VFAT record, including checksum over the exact short alias,
+// ordinal sequence and padding. A malformed sequence never supplies a path.
+struct LongName {
+    units: [u16; 260],
+    next: u8,
+    total: u8,
+    check: u8,
+}
+impl LongName {
+    fn new() -> Self { Self { units:[0xffff;260], next:0, total:0, check:0 } }
+    fn reset(&mut self) { self.next=0; self.total=0; }
+    fn record(&mut self, raw:&[u8]) {
+        let ord=raw[0]&0x1f;
+        let last=raw[0]&0x40!=0;
+        if raw[0]&0xa0!=0 || ord==0 || ord>20 || raw[11]!=0xf || raw[12]!=0 || le16(raw,26)!=0 {
+            self.reset(); return;
+        }
+        if last { self.total=ord; self.next=ord; self.check=raw[13]; }
+        if self.total==0 || self.next!=ord || raw[13]!=self.check {
+            self.reset(); return;
+        }
+        for (i, at) in [1usize,3,5,7,9,14,16,18,20,22,24,28,30].iter().copied().enumerate() {
+            self.units[(ord as usize-1)*13+i]=le16(raw,at);
+        }
+        self.next-=1;
+    }
+    fn apply(&self, raw:&[u8], entry:&mut Entry) {
+        if self.total==0 || self.next!=0 { return; }
+        let checksum=raw[..11].iter().fold(0u8, |sum,&b| sum.rotate_right(1).wrapping_add(b));
+        if checksum!=self.check { return; }
+        let units=&self.units[..self.total as usize*13];
+        let len=units.iter().position(|&u|u==0).unwrap_or(units.len());
+        if len==0 || len>255 || (len<units.len() && units[len+1..].iter().any(|&u|u!=0xffff))
+            || units[..len].contains(&0xffff) { return; }
+        let mut bytes=[0;MAX_NAME];
+        let mut n=0;
+        for c in core::char::decode_utf16(units[..len].iter().copied()) {
+            let Ok(c)=c else { return; };
+            // Don't accept confusing controls, separators or Windows
+            // reserved path punctuation. Natural Arabic text is fine.
+            if !valid_char(c) { return; }
+            let mut tmp=[0;4];
+            let b=c.encode_utf8(&mut tmp).as_bytes();
+            if n+b.len()>bytes.len() { return; }
+            bytes[n..n+b.len()].copy_from_slice(b); n+=b.len();
+        }
+        if valid_component(&bytes[..n]) {
+            entry.name=bytes;
+            entry.name_len=n;
+        }
+    }
+}
+fn valid_char(c:char)->bool {
+    !c.is_control() && !matches!(c,'/'|'\\'|':'|'*'|'?'|'"'|'<'|'>'|'|'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}'|'\u{feff}')
+}
+fn valid_component(name:&[u8])->bool {
+    !name.is_empty() && name.len()<=MAX_NAME && name!=b"." && name!=b".."
+    && !matches!(name.last(),Some(b'.'|b' '))
+    && core::str::from_utf8(name).is_ok_and(|s|s.chars().all(valid_char))
 }
 
 impl Volume {
@@ -308,17 +372,20 @@ impl Volume {
     }
     /// Returns true for a complete scan, false for a bounded partial
     /// scan or visitor stop (only listings may accept partial results).
-    fn scan<R: Reader>(&self, r: &mut R, mut visit: impl FnMut(Entry) -> bool) -> Result<bool, Error> {
+    fn scan<R: Reader>(&self, r: &mut R, directory: u32, mut visit: impl FnMut(Entry) -> bool) -> Result<bool, Error> {
         let mut sector = [0; 512];
         let mut scanned = 0;
         let mut seen = [0u32; MAX_ROOT_CLUSTERS];
         let mut clusters = 0;
-        let mut cluster = self.root_cluster;
+        // Zero denotes volume root (a fixed region on FAT16).
+        let fixed = directory == 0 && self.kind == Kind::Fat16;
+        let mut cluster = if directory == 0 { self.root_cluster } else { directory };
+        let mut long=LongName::new();
         loop {
-            let (start, limit) = if self.kind == Kind::Fat16 {
+            let (start, limit) = if fixed {
                 (self.root_start, self.root_sectors)
             } else {
-                if seen[..clusters].contains(&cluster) { return Err("cyclic FAT root directory"); }
+                if seen[..clusters].contains(&cluster) { return Err("cyclic FAT directory"); }
                 if clusters == seen.len() { return Ok(false); }
                 seen[clusters] = cluster;
                 clusters += 1;
@@ -330,12 +397,18 @@ impl Volume {
                 scanned += 1;
                 for raw in sector.chunks_exact(32) {
                     if raw[0] == 0 { return Ok(true); }
-                    if let Some(e) = parse_entry(raw, self.kind) {
+                    if raw[0] != 0xe5 && raw[11] == 0x0f { long.record(raw); continue; }
+                    if let Some(mut e) = parse_entry(raw, self.kind) {
+                        long.apply(raw,&mut e);
+                        if e.directory && (e.size!=0 || !self.valid_cluster(e.cluster)) {
+                            long.reset(); continue;
+                        }
                         if !visit(e) { return Ok(false); }
                     }
+                    long.reset();
                 }
             }
-            if self.kind == Kind::Fat16 { return Ok(true); }
+            if fixed { return Ok(true); }
             match self.next(r, cluster)? {
                 Some(next) => cluster = next,
                 None => return Ok(true),
@@ -343,9 +416,46 @@ impl Volume {
         }
     }
 
-    pub fn list<R: Reader>(&self, r: &mut R) -> Result<Listing, Error> {
+    // Resolve using only validated directory entries and an exact complete
+    // scan at every level. Don't trust a UI row's cached cluster number.
+    fn lookup<R:Reader>(&self,r:&mut R, dir:u32,name:&[u8])->Result<Entry,Error>{
+        if !valid_component(name) { return Err("invalid USB path component"); }
+        let mut found=None;
+        let mut duplicate=false;
+        let complete=self.scan(r,dir,|e|{
+            if e.name[..e.name_len].eq_ignore_ascii_case(name) {
+                if found.is_some(){ duplicate=true; }
+                found=Some(e);
+            }
+            true
+        })?;
+        if !complete || duplicate {return Err("USB directory scan incomplete or duplicate name");}
+        found.ok_or("USB path not found")
+    }
+    fn directory<R:Reader>(&self,r:&mut R,path:&[u8])->Result<u32,Error>{
+        if path.is_empty(){return Ok(0);}
+        if path.len()>MAX_PATH {return Err("USB path too long");}
+        let mut current=0;
+        let mut ancestors=[0u32;MAX_DEPTH+1];
+        ancestors[0]=self.root_cluster;
+        let mut depth=1;
+        for component in path.split(|&b|b==b'/'){
+            if depth>MAX_DEPTH {return Err("USB directory depth exceeds eight");}
+            let e=self.lookup(r,current,component)?;
+            if !e.directory || !self.valid_cluster(e.cluster) || ancestors[..depth].contains(&e.cluster) {
+                return Err("invalid or cyclic USB directory path");
+            }
+            current=e.cluster;
+            ancestors[depth]=current;
+            depth+=1;
+        }
+        Ok(current)
+    }
+    pub fn list<R: Reader>(&self, r: &mut R) -> Result<Listing, Error> { self.list_path(r,b"") }
+    pub fn list_path<R:Reader>(&self,r:&mut R,path:&[u8])->Result<Listing,Error>{
+        let dir=self.directory(r,path)?;
         let mut l = Listing { kind: self.kind, entries: [NO_ENTRY; MAX_FILES], count: 0, truncated: false };
-        l.truncated = !self.scan(r, |e| {
+        l.truncated = !self.scan(r,dir, |e| {
             if l.count >= MAX_FILES { return false; }
             l.entries[l.count] = e;
             l.count += 1;
@@ -353,23 +463,16 @@ impl Volume {
         })?;
         Ok(l)
     }
-
-    pub fn preview<R: Reader>(&self, r: &mut R, name: &[u8]) -> Result<Preview, Error> {
-        if name.is_empty() || name.len() > 12 || name.iter().any(|&b| b != b'.' && !name_valid(b)) {
-            return Err("use a root short filename, for example NOTES.TXT");
-        }
-        let mut found = None;
-        let mut duplicate = false;
-        let complete = self.scan(r, |e| {
-            if e.name[..e.name_len].eq_ignore_ascii_case(name) {
-                if found.is_some() { duplicate = true; }
-                found = Some(e);
-            }
-            true
-        })?;
-        if !complete || duplicate { return Err("root scan incomplete or duplicate name"); }
-        let e = found.ok_or("USB root file not found")?;
-        if e.directory { return Err("subdirectory traversal is not supported"); }
+    pub fn preview<R: Reader>(&self, r: &mut R, path: &[u8]) -> Result<Preview, Error> {
+        if path.len()>MAX_PATH {return Err("USB file path too long");}
+        let (parent,name)=match path.iter().rposition(|&b|b==b'/'){
+            Some(0)=>return Err("absolute USB path refused"),
+            Some(i)=>(&path[..i],&path[i+1..]),
+            None=>(&[][..],path)
+        };
+        let dir=self.directory(r,parent)?;
+        let e=self.lookup(r,dir,name)?;
+        if e.directory {return Err("USB folder is not a file");}
         let size = e.size as usize;
         if size > MAX_PREVIEW { return Err("USB preview exceeds 2048 bytes"); }
         let mut out = Preview { bytes: [0; MAX_PREVIEW], count: 0 };
@@ -492,6 +595,88 @@ mod tests {
         let mut r=Bounded::new(&mut d); let v=Volume::open(&mut r).unwrap(); assert_eq!(v.start,2048);
         assert_eq!(v.preview(&mut r,b"FLOWTEST.TXT").unwrap().count,600);
         d.sector(2)[40]^=1; assert!(Volume::open(&mut Bounded::new(&mut d)).is_err());
+    }
+    // Create on-disk LFN records, last-first, followed by the exact
+    // short entry. Tests exercise names both across sectors and in a
+    // nested directory with a fragmented file.
+    fn lfn_records(name:&str, alias:&[u8;11]) -> std::vec::Vec<[u8;32]> {
+        let mut units:std::vec::Vec<u16>=name.encode_utf16().collect();
+        units.push(0);
+        while units.len()%13!=0 {units.push(0xffff);}
+        let total=units.len()/13;
+        let sum=alias.iter().fold(0u8,|a,&b|a.rotate_right(1).wrapping_add(b));
+        (1..=total).rev().map(|ord|{
+            let mut raw=[0u8;32];
+            raw[0]=ord as u8 | if ord==total {0x40} else {0};
+            raw[11]=0xf; raw[13]=sum;
+            for (i,at) in [1usize,3,5,7,9,14,16,18,20,22,24,28,30].iter().copied().enumerate() {
+                put16(&mut raw,at,units[(ord-1)*13+i]);
+            }
+            raw
+        }).collect()
+    }
+    fn nested(d:&mut Disk){
+        fat16(d,0);
+        let fat=d.sector(1);
+        put16(fat,8,5); put16(fat,10,0xffff); // cluster 4→5 dir
+        put16(fat,12,7); put16(fat,14,0xffff); // cluster 6→7 file
+        put16(fat,16,0xffff); // cluster 8 subfolder
+        let root=d.sector(41); root.fill(0);
+        let mut raw=[0;32]; entry(&mut raw,b"SUBDIR     ",4,0); raw[11]=0x10;
+        root[..32].copy_from_slice(&raw);
+        let dir=d.sector(45); dir.fill(0xe5);
+        let records=lfn_records("ملف اختبار طويل.txt",b"FILE~1  TXT");
+        assert_eq!(records.len(),2);
+        dir[480..512].copy_from_slice(&records[0]);
+        let dir=d.sector(46);
+        dir[..32].copy_from_slice(&records[1]);
+        entry(&mut dir[32..64],b"FILE~1  TXT",6,600);
+        entry(&mut dir[64..96],b"DEEP       ",8,0); dir[75]=0x10;
+        d.sector(47).fill(b'A'); d.sector(48).fill(b'B');
+        let deep=d.sector(49); entry(deep,b"EMPTY   TXT",0,0);
+    }
+    #[test] fn nested_fat16_long_arabic_name_crosses_sectors(){
+        let mut d=Disk::new(10000); nested(&mut d);
+        let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
+        let l=v.list_path(&mut Bounded::new(&mut d),b"subdir").unwrap();
+        assert_eq!(l.count,2);
+        assert_eq!(&l.entries[0].name[..l.entries[0].name_len],"ملف اختبار طويل.txt".as_bytes());
+        let p=v.preview(&mut Bounded::new(&mut d),"SUBDIR/ملف اختبار طويل.txt".as_bytes()).unwrap();
+        assert_eq!(p.count,600); assert_eq!(&p.bytes[512..600],&[b'B';88]);
+        let p=v.preview(&mut Bounded::new(&mut d),b"SUBDIR/DEEP/EMPTY.TXT").unwrap(); assert_eq!(p.count,0);
+        assert!(v.preview(&mut Bounded::new(&mut d),b"SUBDIR/../FLOWTEST.TXT").is_err());
+        assert!(v.preview(&mut Bounded::new(&mut d),b"/SUBDIR/FILE~1.TXT").is_err());
+        // Invalid LFN checksum falls back to the actual validated short name.
+        d.sector(46)[13]^=1;
+        let l=v.list_path(&mut Bounded::new(&mut d),b"SUBDIR").unwrap();
+        assert_eq!(&l.entries[0].name[..l.entries[0].name_len],b"FILE~1.TXT");
+        assert!(v.preview(&mut Bounded::new(&mut d),"SUBDIR/ملف اختبار طويل.txt".as_bytes()).is_err());
+        assert_eq!(v.preview(&mut Bounded::new(&mut d),b"SUBDIR/FILE~1.TXT").unwrap().count,600);
+    }
+    #[test] fn nested_fat32_folder_and_cycle_refusal(){
+        let mut d=Disk::new(70000); fat32(&mut d,0);
+        let fat=d.sector(32); put32(fat,20,0x0fff_ffff);
+        let r=d.sector(633); r.fill(0);
+        entry(r,b"WORK       ",5,0); r[11]=0x10;
+        let work=d.sector(635); entry(work,b"BACK       ",2,0); work[11]=0x10;
+        entry(&mut work[32..64],b"NOTE    TXT",4,4);
+        let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
+        assert_eq!(v.list_path(&mut Bounded::new(&mut d),b"WORK").unwrap().count,2);
+        assert_eq!(&v.preview(&mut Bounded::new(&mut d),b"WORK/NOTE.TXT").unwrap().bytes[..4],b"TEST");
+        assert!(v.list_path(&mut Bounded::new(&mut d),b"WORK/BACK").is_err());
+        assert!(v.list_path(&mut Bounded::new(&mut d),b"WORK//BACK").is_err());
+    }
+    #[test] fn invalid_long_name_never_becomes_a_path(){
+        let mut d=Disk::new(10000); fat16(&mut d,0);
+        for name in ["../unsafe.txt","bad\\name.txt","bad:name.txt","bad\u{202e}.txt","trail."]{
+            let r=d.sector(41); r.fill(0);
+            let records=lfn_records(name,b"SAFE~1  TXT");
+            for (i,b) in records.iter().enumerate(){ r[i*32..i*32+32].copy_from_slice(b); }
+            entry(&mut r[records.len()*32..],b"SAFE~1  TXT",0,0);
+            let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
+            let l=v.list(&mut Bounded::new(&mut d)).unwrap();
+            assert_eq!(&l.entries[0].name[..l.entries[0].name_len],b"SAFE~1.TXT");
+        }
     }
     #[test] fn reader_budget() {
         let mut d=Disk::new(4); let mut b=[0;512]; let mut r=Bounded::new(&mut d);

@@ -28,6 +28,7 @@ use super::*;
 const STD_HANDLE: u64 = pe::STD_HANDLE;
 const HEAP_HANDLE: u64 = 0xf1ea;
 const INVALID: u64 = u64::MAX;
+const CURRENT_PROCESS_HANDLE: u64 = u64::MAX;
 const MAX_FILE: usize = storage::MAX_STREAM_FILE; // 32 MiB, streamed
 const FILE_CHUNK: usize = 64 * 1024;
 const HANDLES: usize = 4;
@@ -18151,7 +18152,7 @@ fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
     let mut info = [0u8; 48];
     let size: u32 = match class {
         0 => { // x64 PROCESS_BASIC_INFORMATION
-            info[..4].copy_from_slice(&259u32.to_le_bytes()); // STILL_ACTIVE
+            info[..4].copy_from_slice(&STILL_ACTIVE.to_le_bytes());
             info[8..16].copy_from_slice(&pe::PEB_ADDR.to_le_bytes());
             info[16..24].copy_from_slice(&1u64.to_le_bytes()); // one CPU, as in PEB
             info[24..28].copy_from_slice(&8u32.to_le_bytes()); // normal Win32 base priority profile
@@ -18162,7 +18163,7 @@ fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
         26 => 8, // ProcessWow64Information: native x64, no 32-bit PEB
         _ => return STATUS_INVALID_INFO_CLASS,
     };
-    if a[0] != u64::MAX {
+    if a[0] != CURRENT_PROCESS_HANDLE {
         return STATUS_INVALID_HANDLE;
     }
     let output = a[2];
@@ -18301,7 +18302,7 @@ fn get_module_file_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u
 }
 
 fn query_full_process_image_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
-    if a[0] != u64::MAX { return fail(state, ERROR_INVALID_HANDLE, 0); }
+    if a[0] != CURRENT_PROCESS_HANDLE { return fail(state, ERROR_INVALID_HANDLE, 0); }
     match a[1] as u32 {
         0 => {}, // Win32 C: path
         1 => return fail(state, ERROR_NOT_SUPPORTED, 0), // no NT native device namespace
@@ -19642,7 +19643,18 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         55 => module_handle_a(process, state, a[0], true),
         56 => free_library(process, state, a[0]),
         57 => pe_pid(active_slot()) as u64,
-        58 => u64::MAX, // GetCurrentProcess: the -1 pseudo-handle
+        58 => CURRENT_PROCESS_HANDLE, // GetCurrentProcess: the -1 pseudo-handle
+        475 => { // GetProcessId: current-process pseudohandle only
+            if a[0] != CURRENT_PROCESS_HANDLE { return fail(state, ERROR_INVALID_HANDLE, 0); }
+            pe_pid(active_slot()) as u64
+        }
+        476 => { // GetExitCodeProcess: the current caller is still executing
+            if a[0] != CURRENT_PROCESS_HANDLE { return fail(state, ERROR_INVALID_HANDLE, 0); }
+            if !copy_to_user(process, a[1], &STILL_ACTIVE.to_le_bytes()) {
+                return fail(state, ERROR_NOACCESS, 0);
+            }
+            1
+        }
         59 => u64::MAX - 1, // GetCurrentThread: the -2 pseudo-handle
         60 => 0, // IsDebuggerPresent: PEB.BeingDebugged is 0, and so is this
         61 => get_module_file_name_a(process, state, &a),

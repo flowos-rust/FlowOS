@@ -809,6 +809,32 @@ fn tag_end(body: &[u8], at: usize) -> Option<usize> {
     None
 }
 
+// Both the renderer and stylesheet prepass distinguish markup from a
+// literal '<', as in "2 < 3". A comment or declaration isn't an element.
+enum Markup {
+    Literal,
+    Skip(usize),
+    Element { start: usize, end: usize, closing: bool },
+    Incomplete,
+}
+
+fn markup(body: &[u8], at: usize) -> Markup {
+    if body[at..].starts_with(b"<!--") {
+        return body[at + 4..].windows(3).position(|w| w == b"-->")
+            .map_or(Markup::Incomplete, |n| Markup::Skip(at + 7 + n));
+    }
+    let next = body.get(at + 1);
+    if matches!(next, Some(b'!' | b'?')) {
+        return tag_end(body, at).map_or(Markup::Incomplete, |end| Markup::Skip(end + 1));
+    }
+    let closing = next == Some(&b'/');
+    let start = at + if closing { 2 } else { 1 };
+    if !body.get(start).is_some_and(u8::is_ascii_alphabetic) {
+        return Markup::Literal;
+    }
+    tag_end(body, at).map_or(Markup::Incomplete, |end| Markup::Element { start, end, closing })
+}
+
 // Names end at markup boundaries, not at punctuation inside a custom tag.
 fn tag_name_len(inside: &[u8]) -> usize {
     inside.iter().position(|b| b.is_ascii_whitespace() || *b == b'/')
@@ -842,17 +868,14 @@ fn page_styles(body: &[u8], rules: &mut [CssRule; MAX_CSS_RULES], count: &mut us
     let mut at = 0;
     while let Some(n) = body[at..].iter().position(|&b| b == b'<') {
         at += n;
-        if body[at..].starts_with(b"<!--") {
-            let Some(end) = body[at + 4..].windows(3).position(|w| w == b"-->") else { break };
-            at += 4 + end + 3;
-            continue;
-        }
-        if !body.get(at + 1).is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'!' | b'?' | b'/')) {
-            at += 1;
-            continue;
-        }
-        let Some(end) = tag_end(body, at) else { break };
-        let inside = &body[at + 1..end];
+        let (start, end) = match markup(body, at) {
+            Markup::Literal => { at += 1; continue; }
+            Markup::Skip(next) => { at = next; continue; }
+            Markup::Element { end, closing: true, .. } => { at = end + 1; continue; }
+            Markup::Element { start, end, closing: false } => (start, end),
+            Markup::Incomplete => break,
+        };
+        let inside = &body[start..end];
         let name = &inside[..tag_name_len(inside)];
         at = end + 1;
         let style = name.eq_ignore_ascii_case(b"style");
@@ -1380,22 +1403,20 @@ fn html_text(
             i += 1; // display:none text is not page text
             continue;
         }
-        if starts_with_ignore_case(&body[i..], b"<!--") {
-            match body[i + 4..].windows(3).position(|w| w == b"-->") {
-                Some(end) => i += 4 + end + 3,
-                None => break,
-            }
-            continue;
-        }
         match body[i] {
             b'<' => {
-                let Some(end) = tag_end(body, i) else {
-                    break; // an unterminated tag is not page text
+                let (start, end, closing) = match markup(body, i) {
+                    Markup::Literal => {
+                        if !stack[..depth_el].iter().any(|o| o.eff.hidden) { text.byte(b'<'); }
+                        i += 1;
+                        continue;
+                    }
+                    Markup::Skip(next) => { i = next; continue; }
+                    Markup::Element { start, end, closing } => (start, end, closing),
+                    Markup::Incomplete => break,
                 };
-                let inside = body[i + 1..end].trim_ascii();
+                let inside = body[start..end].trim_ascii_end();
                 i = end + 1;
-                let closing = inside.first() == Some(&b'/');
-                let inside = if closing { &inside[1..] } else { inside };
                 let name_len = tag_name_len(inside);
                 let name = &inside[..name_len];
                 let is = |wanted: &[u8]| name.eq_ignore_ascii_case(wanted);
@@ -3855,4 +3876,22 @@ mod inert_script_tests {
         assert_eq!(&text_buf[..n], b"Before\n\nAfter\n\nCustom tag text");
         assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (2, 1, 0));
     }
+
+    #[test]
+    fn comparisons_and_comments_preserve_visible_text() {
+        let html = br#"<!doctype html><style>p {color:blue}</style>
+            <p title="a > b">2 < 3 and 4 > 1</p>
+            <!-- note > still a comment --> <p>Footer: &lt;ended&gt; and <</p>
+            <p hidden>4 < 5</p><!-- no visible tail"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"2 < 3 and 4 > 1\n\nFooter: <ended> and <");
+        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (0, 1, 0));
+    }
+
 }

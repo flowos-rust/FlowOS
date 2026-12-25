@@ -1546,6 +1546,12 @@ fn html_text(
                     i = next;
                 } else if !closing && special {
                     if is(b"script") { scripts_skipped += 1; }
+                    // Even though its contents stay out of the text view, a
+                    // textarea still makes this form unsupported. Do not offer
+                    // to submit only the fields that fit the simple form UI.
+                    if is(b"textarea") {
+                        if let Some((_, bad)) = &mut current_form { *bad = true; }
+                    }
                     // Unclosed raw text stays inert to the end of the reply.
                     let Some((_, next)) = raw_close(body, i, name) else { break };
                     i = next;
@@ -1681,7 +1687,7 @@ fn html_text(
                     } else if current_form.is_none() {
                         current_form = Some(start_form(inside, name_len, base));
                     }
-                } else if (is(b"select") || is(b"textarea")) && !closing {
+                } else if is(b"select") && !closing {
                     if let Some((_, bad)) = &mut current_form {
                         *bad = true;
                     }
@@ -3894,4 +3900,19 @@ mod inert_script_tests {
         assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (0, 1, 0));
     }
 
+    #[test]
+    fn forms_with_a_textarea_are_not_offered_for_partial_submission() {
+        let mut text_buf = [0; 256];
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        for (html, usable) in [
+            (&br#"<form action='/query'><input name='q'></form>"#[..], true),
+            (&br#"<form action='/query'><input name='q'>
+                <textarea name='notes'>Plain notes</textarea></form>"#[..], false),
+        ] {
+            let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+            let doc = html_text(html, &url, b"", &mut text, &mut links);
+            assert_eq!(doc.form.is_some(), usable);
+        }
+    }
 }

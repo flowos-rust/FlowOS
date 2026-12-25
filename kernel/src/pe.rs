@@ -1162,6 +1162,9 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"DeleteFileW", 460, 1),
     (b"kernel32.dll", b"MoveFileW", 461, 2),
     (b"kernel32.dll", b"CopyFileW", 462, 3),
+    (b"kernel32.dll", b"WaitOnAddress", 879, 4),
+    (b"kernel32.dll", b"WakeByAddressSingle", 880, 1),
+    (b"kernel32.dll", b"WakeByAddressAll", 881, 1),
     (b"d3d11.dll", b"D3D11CreateDevice", 99, 10),
 ];
 
@@ -2020,6 +2023,9 @@ global_asm!(
     FLOW_WIN32 460, 1
     FLOW_WIN32 461, 2
     FLOW_WIN32 462, 3
+    FLOW_WIN32 879, 4
+    FLOW_WIN32 880, 1
+    FLOW_WIN32 881, 1
     FLOW_WIN32 99, 10
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
@@ -2706,6 +2712,8 @@ global_asm!(
         cmp r11d, 389
         je 5f
         cmp r11d, 391
+        je 5f
+        cmp r11d, 879
         je 5f
         cmp r11d, 512
         jne 3f
@@ -3531,6 +3539,16 @@ pub fn thread_return_address() -> u64 {
 /// The trampoline one system function lives at, for imports and
 /// for GetProcAddress alike: one address, however it was found.
 pub fn compat_address(dll: &[u8], name: &[u8]) -> Option<u64> {
+    // This is one specific Windows API-set contract, not generic DLL
+    // name rewriting. Unimplemented exports still fail binding.
+    let dll = if dll.eq_ignore_ascii_case(SYNCH_ADDRESS_API_SET) {
+        if !matches!(name, b"WaitOnAddress" | b"WakeByAddressSingle" | b"WakeByAddressAll") {
+            return None;
+        }
+        b"kernel32.dll".as_slice()
+    } else {
+        dll
+    };
     if dll.eq_ignore_ascii_case(b"kernel32.dll") && name == b"ExitProcess" {
         let start = flow_win32_compat as *const () as u64;
         return Some(COMPAT + (flow_win32_exit_process as *const () as u64 - start));
@@ -3755,8 +3773,11 @@ struct Descriptor {
     first: u64,
 }
 
+const SYNCH_ADDRESS_API_SET: &[u8] = b"api-ms-win-core-synch-l1-2-0.dll";
+
 fn system_dll(name: &[u8]) -> bool {
     [
+        SYNCH_ADDRESS_API_SET,
         b"kernel32.dll".as_slice(),
         b"user32.dll",
         b"gdi32.dll",

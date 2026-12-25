@@ -2130,6 +2130,7 @@ fn gfx_wait_tick() -> u64 {
             active: true, kind: 2, handle: 0, handles: [0; 16],
             handle_count: 0, wait_all: false, timeout: 10,
             deadline: now + 1, infinite: false,
+            ..NO_WAIT
         };
         return RING3_WAIT;
     }

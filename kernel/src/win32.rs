@@ -135,7 +135,7 @@ const NO_THREAD: Thread = Thread {
 #[derive(Clone, Copy)]
 struct WaitState {
     active: bool,
-    kind: u8, // 1 WaitForSingleObject, 2 Sleep, 3 WaitForMultipleObjects
+    kind: u8, // 2 Sleep, 3 wait on handles, 4 WaitOnAddress
     handle: u64,
     handles: [u64; 16],
     handle_count: usize,
@@ -143,6 +143,8 @@ struct WaitState {
     timeout: u32,
     deadline: u64, // PIT ticks
     infinite: bool,
+    address_signaled: bool,
+    address_wait_order: u64,
 }
 
 const NO_WAIT: WaitState = WaitState {
@@ -155,6 +157,8 @@ const NO_WAIT: WaitState = WaitState {
     timeout: 0,
     deadline: 0,
     infinite: false,
+    address_signaled: false,
+    address_wait_order: 0,
 };
 
 
@@ -239,6 +243,7 @@ struct State {
     /// Index 0 is the main thread, 1.. the extra-thread slots.
     last_errors: [u32; PE_THREADS + 1],
     waits: [WaitState; PE_THREADS + 1],
+    next_address_wait_order: u64,
     /// The loaded images, for module handles and GetProcAddress:
     /// FLOWDATA paths as loaded, every DLL the loader mapped (in
     /// initialization order, pinned), and the named exports it
@@ -323,6 +328,7 @@ const EMPTY: State = State {
     threads: [NO_THREAD; PE_THREADS],
     last_errors: [0; PE_THREADS + 1],
     waits: [NO_WAIT; PE_THREADS + 1],
+    next_address_wait_order: 0,
     exe_path: [0; 64],
     exe_path_len: 0,
     dlls: [pe::NO_DLL; pe::MAX_DLLS],
@@ -412,6 +418,7 @@ pub fn reset(slot: usize) {
     s.threads = [NO_THREAD; PE_THREADS];
     s.last_errors = [0; PE_THREADS + 1];
     s.waits = [NO_WAIT; PE_THREADS + 1];
+    s.next_address_wait_order = 0;
     s.exe_path_len = 0;
     s.dlls = [pe::NO_DLL; pe::MAX_DLLS];
     s.dll_count = 0;
@@ -1440,6 +1447,7 @@ fn sleep(state: &mut State, a: &[u64; 12]) -> u64 {
             timeout: ms,
             deadline: now + ticks_for(ms),
             infinite: ms == INFINITE,
+            ..NO_WAIT
         };
         return RING3_WAIT;
     }
@@ -19041,7 +19049,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (217..=249).contains(&operation) || (282..=296).contains(&operation) {
         return gdi_call(process, state, operation, &wide);
     }
-    if (379..=395).contains(&operation) {
+    if (379..=395).contains(&operation) || (879..=881).contains(&operation) {
         return sync_call(process, state, operation, &a);
     }
     if (338..=364).contains(&operation) || (369..=378).contains(&operation) {

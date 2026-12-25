@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only audit of an official rustyfiles v1.2.2 x64 portable archive.
-Download from upstream release (never execute host EXEs):
-https://github.com/gelenmedya/rustyfiles/releases/tag/v1.2.2
-Pass the downloaded ZIP. No third-party binary is stored in this repo.
+"""Read-only audit of a checksum-pinned official RustyFiles x64 portable ZIP.
+Download the matching Windows x64 portable ZIP from upstream (never execute
+host EXEs): https://github.com/gelenmedya/rustyfiles/releases
+The ZIP and inner EXE are never stored in this repo.
 """
 import argparse
 import collections
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -13,9 +14,40 @@ import re
 import struct
 import zipfile
 
-EXPECTED_ZIP = "712cb569a2acb63660fe49b4ccf4b6dcffb14174b0bc92ea2c56c2ee91f311f7"
-EXPECTED_EXE = "f945eabe16e2d3443cc31a87cd46a3a50ea3e982c8358561c6247baa0c07a3d4"
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_VERSION = "1.2.2"
+RUNTIME_ENTRY = "current/rustyfiles.exe"
+
+
+@dataclass(frozen=True)
+class Release:
+    zip_sha256: str
+    exe_sha256: str
+
+
+RELEASES = {
+    "1.2.2": Release(
+        "712cb569a2acb63660fe49b4ccf4b6dcffb14174b0bc92ea2c56c2ee91f311f7",
+        "f945eabe16e2d3443cc31a87cd46a3a50ea3e982c8358561c6247baa0c07a3d4",
+    ),
+    "1.3.4": Release(
+        "df9e23ec6139bce9f3d00a5c3ec3bb52beb0b404459f56f264f1d1ea6ea5076e",
+        "d9245089d7bd792e18105644f33e765b4066933cc46bef78004b845292a06cd4",
+    ),
+}
+
+
+def sha256_path(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_zip(path, release):
+    if sha256_path(path) != release.zip_sha256:
+        raise ValueError("official portable ZIP SHA-256 mismatch for this version")
 
 
 def read_imports(buf):
@@ -69,12 +101,13 @@ def read_imports(buf):
     }, imported
 
 
-def audit(zip_path, repo):
-    with zip_path.open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").hexdigest() == EXPECTED_ZIP, "wrong release digest"
+def audit(zip_path, repo, version=DEFAULT_VERSION):
+    release = RELEASES[version]
+    verify_zip(zip_path, release)
     with zipfile.ZipFile(zip_path) as archive:
-        exe = archive.read("current/rustyfiles.exe")
-    assert hashlib.sha256(exe).hexdigest() == EXPECTED_EXE
+        exe = archive.read(RUNTIME_ENTRY)
+    if hashlib.sha256(exe).hexdigest() != release.exe_sha256:
+        raise ValueError("inner release EXE SHA-256 mismatch")
     info, imports = read_imports(exe)
     source = (repo / "kernel/src/pe.rs").read_text()
     static = set((d.lower(), n) for d, n in re.findall(
@@ -88,8 +121,9 @@ def audit(zip_path, repo):
     for dll, names in imports:
         unknown.setdefault(dll, []).extend(n for n in names if (dll.lower(), n) not in static)
     return {
-        "release_zip_sha256": EXPECTED_ZIP,
-        "actual_exe_sha256": EXPECTED_EXE,
+        "version": version,
+        "release_zip_sha256": release.zip_sha256,
+        "actual_exe_sha256": release.exe_sha256,
         **info,
         "flow_import_descriptor_limit": limit,
         "descriptor_count_exceeds_limit": info["import_descriptors"] > limit,
@@ -103,5 +137,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--repo", type=Path, default=ROOT)
+    parser.add_argument("--version", choices=RELEASES, default=DEFAULT_VERSION)
     args = parser.parse_args()
-    print(json.dumps(audit(args.archive, args.repo), indent=2))
+    try:
+        result = audit(args.archive, args.repo, args.version)
+    except ValueError as err:
+        parser.error(str(err))
+    print(json.dumps(result, indent=2))

@@ -3719,15 +3719,15 @@ mod procs {
         peb_put32(frame, 0xec, 1); // MaximumNumberOfHeaps
         peb_put64(frame, 0xf0, peb + pe::PEB_HEAPS_OFFSET); // ProcessHeaps
         peb_put64(frame, pe::PEB_HEAPS_OFFSET, pe::HEAP_ARENA);
-        peb_put32(frame, 0x118, 10); // OSMajorVersion
-        peb_put32(frame, 0x11c, 0); // OSMinorVersion
-        peb_put16(frame, 0x120, 0); // OSBuildNumber: no Windows build claimed
-        peb_put32(frame, 0x124, 2); // OSPlatformId: VER_PLATFORM_WIN32_NT
+        peb_put32(frame, 0x118, pe::WIN_MAJOR); // OSMajorVersion
+        peb_put32(frame, 0x11c, pe::WIN_MINOR); // OSMinorVersion
+        peb_put16(frame, 0x120, pe::WIN_BUILD); // OSBuildNumber: no Windows build claimed
+        peb_put32(frame, 0x124, pe::WIN_PLATFORM); // OSPlatformId: VER_PLATFORM_WIN32_NT
         peb_put32(frame, 0x128, loaded.subsystem as u32); // ImageSubsystem
         peb_put64(frame, 0x138, 1); // ActiveProcessAffinityMask
 
         // Modules: the EXE, its DLLs in initialization order, and the
-        // fifteen system subsets.  Full names use Flow's C: mapping of
+        // built-in system subsets.  Full names use Flow's C: mapping of
         // FLOWDATA (the same C: CreateFileA accepts); system modules
         // get their plain name, because there is no file behind them.
         struct Module {
@@ -3818,6 +3818,7 @@ mod procs {
         add(&mut modules, &mut count, pe::DWMAPI_BASE, 0, 0, None, b"DWMAPI.DLL");
         add(&mut modules, &mut count, pe::WINDOWSCODECS_BASE, 0, 0, None, b"WINDOWSCODECS.DLL");
         add(&mut modules, &mut count, pe::SHLWAPI_BASE, 0, 0, None, b"SHLWAPI.DLL");
+        add(&mut modules, &mut count, pe::NTDLL_BASE, 0, 0, None, b"NTDLL.DLL");
         // PEB_LDR_DATA: length, initialized, three list heads.
         peb_put32(frame, LDR, 0x58);
         unsafe { ((frame + LDR + 4) as *mut u8).write(1) }; // Initialized

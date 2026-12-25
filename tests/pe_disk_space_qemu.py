@@ -172,15 +172,17 @@ success_end:
 '''
 
 
-def build_kernel32_fixture(folder, name, source, imports, definitions=()):
-    """Build a small source-only x64 PE with one Kernel32 import descriptor."""
+def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntdll=()):
+    """Build a source-only x64 PE with Kernel32 and optional NT DLL imports."""
     asm, obj, binfile = [folder / (name + suffix) for suffix in ('.s', '.o', '.bin')]
     asm.write_text(source)
     defs = [part for value in definitions for part in ('--defsym', value)]
     run('as', '--64', *defs, '-o', obj, asm)
     run('objcopy', '-O', 'binary', '-j', '.text', obj, binfile)
     code = binfile.read_bytes()
-    if len(code) > 1024 or len(imports) > 12 or any(len(name) > 29 for name in imports):
+    if (len(code) > 1024 or len(imports) > 12 or len(ntdll) > 10
+            or len(imports) + len(ntdll) > 14
+            or any(len(symbol) > 29 for symbol in (*imports, *ntdll))):
         raise ValueError('fixture does not fit its bounded sections')
     header = bytearray(512)
     header[:2] = b'MZ'
@@ -194,7 +196,7 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=()):
     pack_into('<II', header, x+56, 0x4000, 512)
     pack_into('<H', header, x+68, 3)
     pack_into('<QQQQII', header, x+72, 1024*1024, 4096, 1024*1024, 4096, 0, 16)
-    pack_into('<II', header, x+112+8, 0x2000, 40)
+    pack_into('<II', header, x+112+8, 0x2000, 60 if ntdll else 40)
     for i, (section_name, size, raw, characteristics) in enumerate([
         (b'.text', 1024, 512, 0x60000020), (b'.rdata', 1024, 1536, 0x40000040),
         (b'.data', 512, 2560, 0xC0000040),
@@ -204,11 +206,16 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=()):
     rdata = bytearray(1024)
     pack_into('<IIIII', rdata, 0, 0x2100, 0, 0, 0x2050, 0x2180)
     rdata[0x50:0x5d] = b'kernel32.dll\0'
-    for i, symbol in enumerate(imports):
-        at = 0x240 + 0x20*i
-        for table in (0x100, 0x180):
-            pack_into('<Q', rdata, table+8*i, 0x2000+at)
-        rdata[at+2:at+3+len(symbol)] = symbol+b'\0'
+    if ntdll:
+        pack_into('<IIIII', rdata, 20, 0x2080, 0, 0, 0x2060, 0x21e8)
+        rdata[0x60:0x6a] = b'NtDll.DlL\0'  # Case-insensitive library name.
+    for symbols, lookup, iat, first in [(imports, 0x100, 0x180, 0),
+                                        (ntdll, 0x80, 0x1e8, len(imports))]:
+        for i, symbol in enumerate(symbols):
+            at = 0x240 + 0x20*(first+i)
+            for table in (lookup, iat):
+                pack_into('<Q', rdata, table+8*i, 0x2000+at)
+            rdata[at+2:at+3+len(symbol)] = symbol+b'\0'
     path = folder / (name + '.EXE')
     path.write_bytes(header + code.ljust(1024, b'\0') + rdata + bytes(512))
     return path

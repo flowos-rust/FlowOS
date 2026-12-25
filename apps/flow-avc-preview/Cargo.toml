@@ -1,0 +1,19 @@
+[package]
+name = "flowavc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+z264 = "=0.1.0"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[[bin]]
+name = "flowavc"
+path = "main.rs"

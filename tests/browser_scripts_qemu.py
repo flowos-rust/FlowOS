@@ -18,7 +18,9 @@ HTML = b'''<!doctype html><title>Script boundary check</title><style>p {color:bl
 <SCRIPT>ignored </script-data><style>h1 {display:none}</style>
 <a href="/wrong">Script text must not appear</a></SCRIPT >
 <!-- comment > stays hidden --><p title="a > b">Visible after</p>
-<p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>'''
+<p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>
+<form action="/feedback"><p>Feedback form with a notes field</p>
+<input name="subject"><textarea name="notes">Draft notes</textarea></form>'''
 
 
 @contextmanager
@@ -99,11 +101,15 @@ def main():
                 q.shot(out / 'address.ppm')
                 q.key('ret')
                 wait_text(log, 'scripts-skipped=2', 10)
+                wait_text(log, 'desktop: browser RAM receipt', 10)
                 time.sleep(1.2)
                 q.shot(out / 'result.ppm')
-                status = next(line for line in log.read_text().splitlines() if 'scripts-skipped=2' in line)
-                if 'css-rules=1' not in status or 'links=0 ' not in status or 'text=69 ' not in status or paths != ['/']:
-                    raise RuntimeError(f'unexpected browser receipt: {status}; requests: {paths}')
+                lines = log.read_text().splitlines()
+                status = next(line for line in lines if 'scripts-skipped=2' in line)
+                ram = next(line for line in lines if 'desktop: browser RAM receipt' in line)
+                if ('css-rules=1' not in status or 'links=0 ' not in status
+                        or 'text=103 ' not in status or 'form=0 ' not in ram or paths != ['/']):
+                    raise RuntimeError(f'unexpected browser receipt: {status}; {ram}; requests: {paths}')
             finally:
                 if proc.poll() is None:
                     proc.terminate()

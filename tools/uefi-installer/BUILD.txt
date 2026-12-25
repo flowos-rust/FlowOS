@@ -1,0 +1,12 @@
+On a Debian-like x86_64 Linux builder, use gcc, binutils, gnu-efi, mtools and dosfstools.
+The tested build used Debian gnu-efi 3.0.18. Set INCLUDE and LIB for the installed headers/libs.
+Compile:
+ gcc -I$INCLUDE/efi -I$INCLUDE/efi/x86_64 -fpic -fshort-wchar -mno-red-zone -fno-stack-protector -fno-strict-aliasing -ffreestanding -DGNU_EFI_USE_MS_ABI -O2 -Wall -Wextra -c installer.c -o installer.o
+ ld -nostdlib -znocombreloc -T $LIB/elf_x86_64_efi.lds -shared -Bsymbolic $LIB/crt0-efi-x86_64.o installer.o -L$LIB -lefi -lgnuefi -o installer.so
+ objcopy -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym -j .dynstr -j .rel -j .rela -j .rela.plt -j .reloc --target=efi-app-x86_64 installer.so BOOTX64.EFI
+
+Create a FAT32 regular file esp.fat (256 MiB), mcopy BOOTX64.EFI into EFI/BOOT and
+the verified original flow-os.img into root as FLOW-OS.IMG. Use make_media.py to
+wrap it in GPT. The script only writes a regular local output file.
+The test harness expects a rootless QEMU installation in ./root and runs only
+regular image files, never real block devices. No original Rust source included.

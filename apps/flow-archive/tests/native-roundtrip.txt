@@ -1,0 +1,7 @@
+PASS ZIP compression, list, extraction, identical bytes
+PASS no overwrite / no recursive output
+PASS TAR.GZ list and extraction
+PASS 7z compression, list and extraction
+PASS TAR.GZ compression and extraction
+PASS RAR listing and extraction (library fixture)
+PASS path traversal rejection

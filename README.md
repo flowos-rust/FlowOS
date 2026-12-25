@@ -21,7 +21,7 @@ from UEFI and runs in QEMU, with a Mac-inspired desktop in Arabic and English.
 ## شو ما بيشتغل لسا / What does not work yet
 
 - برامج ويندوز الكبيرة الحقيقية (Android Studio وAdobe وUnity) ما بتشتغل.
-- rustyfiles وNanaZip وPdfCraft أهداف مسجلة، ما اشتغلوا لسا.
+- rustyfiles وPdfCraft أهداف مسجلة، ما اشتغلوا لسا.
 - ما في كرت شاشة حقيقي ولا DirectX كامل؛ الرسم على المعالج.
 - التجربة بـ QEMU بس، مش على جهاز حقيقي ولا قرص أساسي.
 - ما في واي فاي ولا بلوتوث ولا بصمة وجه.
@@ -36,3 +36,10 @@ from UEFI and runs in QEMU, with a Mac-inspired desktop in Arabic and English.
 
 المشروع واقف من 18 كانون الأول 2026، وهاد المستودع نسخة من حالته وقتها.
 الصور والملفات الثنائية ونسخ البناء مش مرفوعة؛ الكود المصدري بس.
+
+## 25 December 2026 — development previews
+
+- `tools/uefi-installer/`: independent UEFI USB installer source. Tested with the previously supplied Flow image in QEMU, installing to an empty virtual NVMe disk, verifying the copy and booting without USB. **Physical hardware and Secure Boot remain unverified. Do not use a Windows/data disk.** Image generation requires the exact verified source image; the image is not included in this source tree.
+- `apps/flow-archive/`: Rust desktop archive application preview, built for Windows (not yet tested on physical Windows) and engine-tested on Linux. ZIP/7z/TAR.GZ creation and ZIP/RAR/7z/TAR/TAR.GZ extraction. It is **not yet a native Flow OS application** and cannot be run inside the current kernel. RAR creation and password UI are not supported.
+- `scripts/windows-trial/`: tested 512 MiB VM configuration for the supplied trial image; Windows script itself needs a Windows run. Copy into the same directory as `flow-os.img`.
+- `docs/QA-2026-12-25.md`: results and limitations for testing the supplied original image, before the independent installer was built.

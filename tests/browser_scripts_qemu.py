@@ -13,11 +13,12 @@ import time
 from pe_address_wait_qemu import DEFAULT_KERNEL, build_disk
 from usb_fat_qemu import Qmp, regular, wait_text
 
-HTML = b'''<title>Script boundary check</title><style>p {color:blue}</style>
+HTML = b'''<!doctype html><title>Script boundary check</title><style>p {color:blue}</style>
 <h1>Visible before</h1><script src="/worker.js">ignored</script>
 <SCRIPT>ignored </script-data><style>h1 {display:none}</style>
 <a href="/wrong">Script text must not appear</a></SCRIPT >
-<p>Visible after</p><script-data>Custom element text</script-data>'''
+<!-- comment > stays hidden --><p title="a > b">Visible after</p>
+<p>2 < 3 and 4 > 1</p><script-data>Custom element text</script-data>'''
 
 
 @contextmanager
@@ -101,7 +102,7 @@ def main():
                 time.sleep(1.2)
                 q.shot(out / 'result.ppm')
                 status = next(line for line in log.read_text().splitlines() if 'scripts-skipped=2' in line)
-                if 'css-rules=1' not in status or 'links=0 ' not in status or paths != ['/']:
+                if 'css-rules=1' not in status or 'links=0 ' not in status or 'text=69 ' not in status or paths != ['/']:
                     raise RuntimeError(f'unexpected browser receipt: {status}; requests: {paths}')
             finally:
                 if proc.poll() is None:

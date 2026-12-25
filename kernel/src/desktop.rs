@@ -4787,6 +4787,16 @@ impl Desktop {
             serial::num(page.scripts.body_bytes as u64);
             serial::write(b" scripts-unclosed=");
             serial::num(page.scripts.unclosed as u64);
+            serial::write(b" scripts-classic=");
+            serial::num(page.scripts.classic as u64);
+            serial::write(b" scripts-module=");
+            serial::num(page.scripts.module as u64);
+            serial::write(b" scripts-import-map=");
+            serial::num(page.scripts.import_map as u64);
+            serial::write(b" scripts-speculation-rules=");
+            serial::num(page.scripts.speculation_rules as u64);
+            serial::write(b" scripts-data-or-unknown=");
+            serial::num(page.scripts.data_or_unknown as u64);
         }
         serial::write(b" css-spans=");
         serial::num(self.br_tabs[self.br_tab].style_count as u64);

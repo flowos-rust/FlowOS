@@ -4696,7 +4696,7 @@ impl Desktop {
                 append_bytes(&mut status, &mut n, b" (more plain)");
             }
         }
-        if page.scripts_skipped > 0 {
+        if page.scripts.count > 0 {
             append_bytes(&mut status, &mut n, b"  -  Scripts not run");
         }
         if page.css_rules > 0 {
@@ -4777,7 +4777,17 @@ impl Desktop {
         serial::write(b" css-rules=");
         serial::num(page.css_rules as u64);
         serial::write(b" scripts-skipped=");
-        serial::num(page.scripts_skipped as u64);
+        serial::num(page.scripts.count as u64);
+        if page.scripts.count > 0 {
+            serial::write(b" scripts-with-src=");
+            serial::num(page.scripts.with_src as u64);
+            serial::write(b" scripts-with-type=");
+            serial::num(page.scripts.with_type as u64);
+            serial::write(b" script-body-bytes=");
+            serial::num(page.scripts.body_bytes as u64);
+            serial::write(b" scripts-unclosed=");
+            serial::num(page.scripts.unclosed as u64);
+        }
         serial::write(b" css-spans=");
         serial::num(self.br_tabs[self.br_tab].style_count as u64);
         serial::write(b" sheets=");

@@ -495,13 +495,24 @@ pub struct Page {
     pub style_count: usize,
     pub page_bg: u32,
     pub css_rules: usize,
-    /// Script elements left inert; their bodies and URLs are never run or fetched.
-    pub scripts_skipped: usize,
+    /// Counts only. Script contents and attributes do not leave the parser.
+    pub scripts: ScriptSummary,
     /// Linked stylesheets the caller may fetch (same scheme rules
     /// as pictures) and render the page again with.
     pub sheets: [[u8; MAX_URL]; MAX_STYLESHEETS],
     pub sheet_lens: [usize; MAX_STYLESHEETS],
     pub sheet_count: usize,
+}
+
+/// Read-only metadata about script elements encountered by the static parser.
+/// These are observations, not an execution or fetch list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScriptSummary {
+    pub count: usize,
+    pub with_src: usize,
+    pub with_type: usize,
+    pub body_bytes: usize,
+    pub unclosed: usize,
 }
 
 struct Text<'a> {
@@ -854,6 +865,36 @@ fn raw_close(body: &[u8], mut at: usize, name: &[u8]) -> Option<(usize, usize)> 
         at = start + 2;
     }
     None
+}
+
+// Borrow from the decoded HTML only while the parser holds the reply.
+// Attribute values are raw bytes, and a missing src differs from an
+// empty one. No decoding, URL resolution, evaluation or fetch happens here.
+struct ScriptElement<'a> {
+    src: Option<&'a [u8]>,
+    kind: Option<&'a [u8]>,
+    body: &'a [u8],
+    next: Option<usize>,
+}
+
+fn script_element<'a>(html: &'a [u8], start: usize, tag: &'a [u8]) -> ScriptElement<'a> {
+    let close = raw_close(html, start, b"script");
+    ScriptElement {
+        src: attribute(tag, b"script".len(), b"src"),
+        kind: attribute(tag, b"script".len(), b"type"),
+        body: &html[start..close.map_or(html.len(), |(end, _)| end)],
+        next: close.map(|(_, next)| next),
+    }
+}
+
+impl ScriptSummary {
+    fn observe(&mut self, script: &ScriptElement<'_>) {
+        self.count += 1;
+        self.with_src += usize::from(script.src.is_some());
+        self.with_type += usize::from(script.kind.is_some());
+        self.body_bytes += script.body.len();
+        self.unclosed += usize::from(script.next.is_none());
+    }
 }
 
 // Flow does not run scripts. Show authored noscript fallback in the page
@@ -1365,7 +1406,7 @@ struct HtmlOut {
     title: [u8; 96], title_len: usize,
     images: [ImageRef; MAX_IMAGE_CANDIDATES], image_count: usize,
     styles: [StyleSpan; MAX_STYLE_SPANS], style_count: usize,
-    page_bg: u32, css_rules: usize, scripts_skipped: usize,
+    page_bg: u32, css_rules: usize, scripts: ScriptSummary,
     sheets: [[u8; MAX_URL]; MAX_STYLESHEETS], sheet_lens: [usize; MAX_STYLESHEETS],
     sheet_count: usize,
 }
@@ -1427,7 +1468,7 @@ fn html_text(
     let mut rule_count = 0usize;
     parse_stylesheet(external_css, &mut rules, &mut rule_count);
     page_styles(body, &mut rules, &mut rule_count);
-    let mut scripts_skipped = 0;
+    let mut scripts = ScriptSummary::default();
     let mut in_head = false;
     let mut styles = [NO_STYLE; MAX_STYLE_SPANS];
     let mut style_count = 0usize;
@@ -1597,8 +1638,12 @@ fn html_text(
                         }
                     }
                     i = next;
+                } else if !closing && is(b"script") {
+                    let script = script_element(body, i, inside);
+                    scripts.observe(&script);
+                    let Some(next) = script.next else { break };
+                    i = next;
                 } else if !closing && special {
-                    if is(b"script") { scripts_skipped += 1; }
                     // Even though its contents stay out of the text view, a
                     // textarea still makes this form unsupported. Do not offer
                     // to submit only the fields that fit the simple form UI.
@@ -1895,7 +1940,7 @@ fn html_text(
         emit_style!(o, text.len);
     }
     HtmlOut { link_count, links_omitted, form: found_form, title, title_len,
-        images, image_count, styles, style_count, page_bg, css_rules: rule_count, scripts_skipped,
+        images, image_count, styles, style_count, page_bg, css_rules: rule_count, scripts,
         sheets, sheet_lens, sheet_count }
 }
 
@@ -3464,7 +3509,7 @@ pub fn render_response_css(
         images: [NO_IMAGE; MAX_IMAGE_CANDIDATES],
         image_count: 0,
         styles: [NO_STYLE; MAX_STYLE_SPANS], style_count: 0,
-        page_bg: 0, css_rules: 0, scripts_skipped: 0,
+        page_bg: 0, css_rules: 0, scripts: ScriptSummary::default(),
         sheets: [[0; MAX_URL]; MAX_STYLESHEETS],
         sheet_lens: [0; MAX_STYLESHEETS], sheet_count: 0,
     };
@@ -3580,7 +3625,7 @@ pub fn render_response_css(
             page.style_count = h.style_count;
             page.page_bg = h.page_bg;
             page.css_rules = h.css_rules;
-            page.scripts_skipped = h.scripts_skipped;
+            page.scripts = h.scripts;
             page.sheets = h.sheets;
             page.sheet_lens = h.sheet_lens;
             page.sheet_count = h.sheet_count;
@@ -3933,7 +3978,7 @@ mod inert_script_tests {
         let (n, truncated) = text.finish();
         assert!(!truncated);
         assert_eq!(&text_buf[..n], b"Before\n\nAfter\n\nCustom tag text");
-        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (2, 1, 0));
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (2, 1, 0));
     }
 
     #[test]
@@ -3950,7 +3995,7 @@ mod inert_script_tests {
         let (n, truncated) = text.finish();
         assert!(!truncated);
         assert_eq!(&text_buf[..n], b"2 < 3 and 4 > 1\n\nFooter: <ended> and <");
-        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (0, 1, 0));
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (0, 1, 0));
     }
 
     #[test]
@@ -3984,7 +4029,7 @@ mod inert_script_tests {
         let (n, truncated) = text.finish();
         assert!(!truncated);
         assert_eq!(&text_buf[..n], b"Page\n\nUse the static guide.");
-        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (1, 1, 1));
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (1, 1, 1));
         assert_eq!(&links[0].url[..links[0].url_len], b"http://example.invalid/guide");
         assert_eq!(&text_buf[links[0].start..links[0].end], b"static guide");
     }
@@ -4004,6 +4049,41 @@ mod inert_script_tests {
         let (n, truncated) = text.finish();
         assert!(!truncated);
         assert_eq!(&text_buf[..n], b"Before\n\nAfter");
-        assert_eq!((doc.scripts_skipped, doc.css_rules, doc.link_count), (0, 1, 0));
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (0, 1, 0));
     }
+
+    #[test]
+    fn script_metadata_borrows_raw_attributes_and_bounded_body() {
+        let tag = br#"ScRiPt TYPE="text/example" SRC="/a&amp;b" src="/duplicate""#;
+        let body = b"raw </script-data>&amp;</SCRIPT >tail";
+        let script = script_element(body, 0, tag);
+        assert_eq!(script.src, Some(b"/a&amp;b".as_slice()));
+        assert_eq!(script.kind, Some(b"text/example".as_slice()));
+        assert_eq!(script.body, b"raw </script-data>&amp;");
+        assert_eq!(&body[script.next.unwrap()..], b"tail");
+        let unclosed = script_element(b"remaining", 0, b"script src");
+        assert_eq!(unclosed.src, Some(b"".as_slice()));
+        assert_eq!(unclosed.kind, None);
+        assert_eq!(unclosed.body, b"remaining");
+        assert_eq!(unclosed.next, None);
+    }
+
+    #[test]
+    fn script_summary_is_not_a_fetch_list() {
+        let html = br#"<script src="/asset.js">fallback</script>
+            <template><script src="/template.js"></script></template>
+            <!-- <script src="/comment.js"></script> -->
+            <script type="application/json">{}</script><script>unfinished"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        assert_eq!(text.finish(), (0, false));
+        assert_eq!(doc.link_count, 0);
+        assert_eq!(doc.scripts, ScriptSummary {
+            count: 3, with_src: 1, with_type: 1, body_bytes: 20, unclosed: 1,
+        });
+    }
+
 }

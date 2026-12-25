@@ -20,9 +20,9 @@
 //! declares, Exp-Golomb parsed from the de-emulated RBSP) and the
 //! length-prefixed NAL units of every sample are checked and
 //! counted, so the player can say precisely what the file is.  No
-//! H.264 picture is decoded anywhere in Flow yet, and nothing here
-//! pretends otherwise: an `avc1` file comes back `playable: false`
-//! with that refusal in words.
+//! H.264 picture is decoded by this module: `avc1` still comes back
+//! `playable: false` for the built-in Motion JPEG player. The ring-3
+//! preview uses the indexed AVC and AAC packet ranges.
 //!
 //! Bounds are part of the format claim: at most 640x480, at most
 //! 30 fps, at most 3600 frames and 4096 audio chunks in one file,
@@ -52,8 +52,10 @@ pub struct Index {
     pub audio: [Span; MAX_AUDIO_CHUNKS],
     /// Bounds-checked avcC data, present only after validating every AVC sample.
     pub avc_config: Span,
-    /// Single-description, constant-rate samples with no edit or composition offsets.
+    /// Single-description, constant-rate video without composition offsets or nonidentity edits.
     pub avc_simple_timing: bool,
+    /// Optional AAC-LC AudioSpecificConfig and a bounded linear timeline.
+    pub aac: Option<AacTrack>,
 }
 
 impl Index {
@@ -63,8 +65,20 @@ impl Index {
             audio: [NO_SPAN; MAX_AUDIO_CHUNKS],
             avc_config: NO_SPAN,
             avc_simple_timing: false,
+            aac: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct AacTrack {
+    pub config: Span,
+    pub samples: usize,
+    pub rate: u32,
+    /// Decoded PCM frames before the presentation start.
+    pub skip: usize,
+    /// Frames in the presentation, after trimming encoder priming and padding.
+    pub frames: usize,
 }
 
 /// What one file turned out to be.  `codec`/`audio_codec` are the
@@ -197,6 +211,7 @@ fn eq_ci(a: &[u8; 4], b: &[u8; 4]) -> bool {
 pub fn parse(bytes: &[u8], index: &mut Index) -> Info {
     index.avc_config = NO_SPAN;
     index.avc_simple_timing = false;
+    index.aac = None;
     if bytes.len() > MAX_FILE {
         let mut info = Info::blank(0);
         info.refusal = "video file over 16 MiB; no streaming yet";
@@ -550,7 +565,9 @@ struct Mp4Track {
     stco: (usize, usize),
     co64: bool,
     avcc: (usize, usize),
-    has_ctts_or_elst: bool,
+    esds: (usize, usize),
+    elst: (usize, usize),
+    has_ctts: bool,
     sample_descriptions: u32,
 }
 
@@ -570,7 +587,9 @@ const NO_TRACK: Mp4Track = Mp4Track {
     stco: (0, 0),
     co64: false,
     avcc: (0, 0),
-    has_ctts_or_elst: false,
+    esds: (0, 0),
+    elst: (0, 0),
+    has_ctts: false,
     sample_descriptions: 0,
 };
 
@@ -596,11 +615,93 @@ fn mp4_box(b: &[u8], at: usize, end: usize) -> Option<([u8; 4], usize, usize)> {
     Some((kind, at + header, box_end))
 }
 
+/// Bounded expandable descriptor length (at most four seven-bit groups).
+fn descriptor(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, mut tail) = bytes.split_first()?;
+    let mut len = 0usize;
+    for _ in 0..4 {
+        let (&next, rest) = tail.split_first()?;
+        tail = rest;
+        len = len * 128 + usize::from(next & 127);
+        if next & 128 == 0 {
+            return Some((tag, tail.get(..len)?, tail.get(len..)?));
+        }
+    }
+    None
+}
+
+fn aac_config(b: &[u8], t: &Mp4Track) -> Option<Span> {
+    if t.esds.0 == 0 || t.esds.1 - t.esds.0 > 256 {
+        return None;
+    }
+    let body = b.get(t.esds.0..t.esds.1)?;
+    if body.get(..4)? != [0; 4] { return None; }
+    let (3, es, _) = descriptor(body.get(4..)?)? else { return None; };
+    // ES_ID and flags. Reject dependency, URL and OCR fields in the preview.
+    if *es.get(2)? & 0xe0 != 0 { return None; }
+    let (4, dc, _) = descriptor(es.get(3..)?)? else { return None; };
+    if dc.get(..2)? != [0x40, 0x15] { return None; }
+    let (5, config, _) = descriptor(dc.get(13..)?)? else { return None; };
+    if !(2..=16).contains(&config.len()) { return None; }
+    Some(Span { offset: (config.as_ptr() as usize - b.as_ptr() as usize) as u32,
+        len: config.len() as u32 })
+}
+
+/// No delay edits or speed changes. One non-negative media start and rate 1.0.
+/// Returns (segment duration in movie ticks, start in media ticks).
+fn simple_edit(b: &[u8], t: &Mp4Track) -> Option<(u64, u64)> {
+    let bytes = b.get(t.elst.0..t.elst.1)?;
+    if bytes.get(1..4)? != [0; 3] || u32be(bytes, 4)? != 1 { return None; }
+    let (duration, start, rate) = match (bytes[0], bytes.len()) {
+        (0, 20) => (u32be(bytes, 8)? as u64,
+            u64::try_from(u32be(bytes, 12)? as i32).ok()?, u32be(bytes, 16)?),
+        (1, 28) => (u64be(bytes, 8)?,
+            u64::try_from(u64be(bytes, 16)? as i64).ok()?, u32be(bytes, 24)?),
+        _ => return None,
+    };
+    (duration > 0 && rate == 0x10000).then_some((duration, start))
+}
+
+fn inspect_aac(b: &[u8], t: &Mp4Track, movie_rate: u32, samples: usize) -> Option<AacTrack> {
+    let config = aac_config(b, t)?;
+    if samples == 0 || t.timescale != t.sample_rate || t.has_ctts || t.sample_descriptions != 1
+        || !matches!(t.sample_rate, 44100 | 48000)
+    { return None; }
+    let time = b.get(t.stts.0..t.stts.1)?;
+    let duration = match (u32be(time, 4)?, time.len()) {
+        (1, 16) if u32be(time, 8)? as usize == samples && u32be(time, 12)? == 1024 =>
+            samples * 1024,
+        (2, 24) if samples >= 2 && u32be(time, 8)? as usize == samples - 1
+            && u32be(time, 12)? == 1024 && u32be(time, 16)? == 1 => {
+            let last = u32be(time, 20)? as usize;
+            if !(1..1024).contains(&last) { return None; }
+            (samples - 1) * 1024 + last
+        }
+        _ => return None,
+    };
+    if t.duration != duration as u64 { return None; }
+    let (skip, frames) = if t.elst.0 == 0 {
+        (0, duration)
+    } else {
+        let (movie_len, start) = simple_edit(b, t)?;
+        if movie_rate == 0 || start > 4096 { return None; }
+        let frames = movie_len.checked_mul(u64::from(t.sample_rate))? / u64::from(movie_rate);
+        let available = duration.checked_sub(start as usize)?;
+        // Movie timescale may round the duration by one movie tick.
+        if frames > (available as u64) + u64::from(t.sample_rate).div_ceil(u64::from(movie_rate)) {
+            return None;
+        }
+        (start as usize, (frames as usize).min(available))
+    };
+    (frames > 0).then_some(AacTrack { config, samples, rate: t.sample_rate, skip, frames })
+}
+
 fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
     let mut info = Info::blank(2);
     let mut tracks = [NO_TRACK; 4];
     let mut track_count = 0usize;
     let mut saw_moov = false;
+    let mut movie_rate = 0;
 
     fn walk(
         b: &[u8],
@@ -611,6 +712,7 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
         track_count: &mut usize,
         current: Option<usize>,
         saw_moov: &mut bool,
+        movie_rate: &mut u32,
     ) -> Result<(), &'static str> {
         if depth > 8 { return Err("MP4 boxes nested too deep"); }
         while at < end {
@@ -620,7 +722,7 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
             match &kind {
                 b"moov" => {
                     *saw_moov = true;
-                    walk(b, body, box_end, depth + 1, tracks, track_count, None, saw_moov)?;
+                    walk(b, body, box_end, depth + 1, tracks, track_count, None, saw_moov, movie_rate)?;
                 }
                 b"trak" => {
                     let cur = if *track_count < tracks.len() {
@@ -629,10 +731,18 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                     } else {
                         None
                     };
-                    walk(b, body, box_end, depth + 1, tracks, track_count, cur, saw_moov)?;
+                    walk(b, body, box_end, depth + 1, tracks, track_count, cur, saw_moov, movie_rate)?;
                 }
                 b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" => {
-                    walk(b, body, box_end, depth + 1, tracks, track_count, current, saw_moov)?;
+                    walk(b, body, box_end, depth + 1, tracks, track_count, current, saw_moov, movie_rate)?;
+                }
+                b"mvhd" => {
+                    let movie = &b[body..box_end];
+                    *movie_rate = match movie.first() {
+                        Some(0) => u32be(movie, 12).unwrap_or(0),
+                        Some(1) => u32be(movie, 20).unwrap_or(0),
+                        _ => 0,
+                    };
                 }
                 b"mdhd" => {
                     if let Some(t) = current.and_then(|i| tracks.get_mut(i)) {
@@ -686,10 +796,21 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                                     // +24, sample size +26, rate (16.16)
                                     // at +32, from the entry start.
                                     let entry_at = body + 8;
-                                    t.channels = u16be(b, entry_at + 24).unwrap_or(0);
-                                    t.sample_bits = u16be(b, entry_at + 26).unwrap_or(0);
-                                    t.sample_rate =
-                                        u32be(b, entry_at + 32).unwrap_or(0) >> 16;
+                                    let entry = &b[entry_at..entry_end];
+                                    if &entry_kind != b"mp4a" || u16be(entry, 16) == Some(0) {
+                                        t.channels = u16be(entry, 24).unwrap_or(0);
+                                        t.sample_bits = u16be(entry, 26).unwrap_or(0);
+                                        t.sample_rate = u32be(entry, 32).unwrap_or(0) >> 16;
+                                        if &entry_kind == b"mp4a" {
+                                            let mut child = entry_at + 36;
+                                            while child < entry_end {
+                                                let Some((ck, cb, ce)) = mp4_box(b, child, entry_end)
+                                                else { break; };
+                                                if &ck == b"esds" { t.esds = (cb, ce); }
+                                                child = ce;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -697,7 +818,8 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                 }
                 b"ctts" | b"elst" => {
                     if let Some(t) = current.and_then(|i| tracks.get_mut(i)) {
-                        t.has_ctts_or_elst = true;
+                        if &kind == b"ctts" { t.has_ctts = true; }
+                        else { t.elst = (body, box_end); }
                     }
                 }
                 b"stts" | b"stsc" | b"stsz" | b"stco" | b"co64" => {
@@ -720,7 +842,7 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
         Ok(())
     }
 
-    if let Err(why) = walk(b, 0, b.len(), 0, &mut tracks, &mut track_count, None, &mut saw_moov) {
+    if let Err(why) = walk(b, 0, b.len(), 0, &mut tracks, &mut track_count, None, &mut saw_moov, &mut movie_rate) {
         info.refusal = why;
         return info;
     }
@@ -804,20 +926,24 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                 u32be(b, stsz_at + 12 + i * 4).unwrap_or(0) as usize
             }
         };
+        // stsc is sorted by first_chunk. Validate it once and walk in
+        // linear time even for a malformed file with many chunk records.
+        let mut last = 0;
+        for e in 0..stsc_count {
+            let at = stsc_at + 8 + e * 12;
+            let first = u32be(b, at).unwrap_or(0) as usize;
+            if first <= last || first > chunk_count || (e == 0 && first != 1)
+                || u32be(b, at + 4) == Some(0) || u32be(b, at + 8) != Some(1)
+            { return Err("invalid or multiple MP4 sample descriptions"); }
+            last = first;
+        }
         let mut sample = 0usize;
+        let mut entry = 0;
         for chunk in 0..chunk_count {
-            // Samples per chunk from the last stsc entry whose
-            // first_chunk is not past this chunk (chunks are 1-based).
-            let mut per_chunk = 0usize;
-            for e in 0..stsc_count {
-                let first = u32be(b, stsc_at + 8 + e * 12).unwrap_or(0) as usize;
-                if first >= 1 && first <= chunk + 1 {
-                    per_chunk = u32be(b, stsc_at + 12 + e * 12).unwrap_or(0) as usize;
-                }
-            }
-            if per_chunk == 0 {
-                return Err("the MP4 sample-to-chunk table names no samples");
-            }
+            if entry + 1 < stsc_count
+                && u32be(b, stsc_at + 8 + (entry + 1) * 12) == Some(chunk as u32 + 1)
+            { entry += 1; }
+            let per_chunk = u32be(b, stsc_at + 12 + entry * 12).unwrap_or(0) as usize;
             let mut offset = if t.co64 {
                 u64be(b, stco_at + 8 + chunk * 8).ok_or("damaged MP4 co64")? as usize
             } else {
@@ -879,6 +1005,14 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
             }
         }
     }
+    if &vt.codec == b"avc1" {
+        if let Some(ai) = audio_at.filter(|&i| &tracks[i].codec == b"mp4a") {
+            let a = &tracks[ai];
+            if let Ok(n) = index_track(b, a, &mut index.audio) {
+                index.aac = inspect_aac(b, a, movie_rate, n);
+            }
+        }
+    }
     finish_duration(&mut info);
     if info.duration_ms == 0 && vt.timescale > 0 && vt.duration > 0 {
         info.duration_ms = vt.duration.saturating_mul(1000) / vt.timescale as u64;
@@ -889,7 +1023,13 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
             info.refusal = why;
             return info;
         }
-        index.avc_simple_timing = vt.sample_descriptions == 1 && !vt.has_ctts_or_elst
+        let identity_edit = vt.elst.0 == 0 || (movie_rate != 0 && simple_edit(b, &vt)
+            .is_some_and(|(duration, start)| {
+                start == 0 && ((duration as u128) * (vt.timescale as u128))
+                    .abs_diff((vt.duration as u128) * (movie_rate as u128))
+                    <= vt.timescale as u128
+            }));
+        index.avc_simple_timing = vt.sample_descriptions == 1 && !vt.has_ctts && identity_edit
             && vt.stts.1 >= vt.stts.0 + 16
             && u32be(b, vt.stts.0 + 4) == Some(1)
             && u32be(b, vt.stts.0 + 8) == Some(info.frame_count as u32)

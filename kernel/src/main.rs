@@ -1441,6 +1441,7 @@ extern "C" fn flow_on_breakpoint(context: u64) -> u64 {
 #[no_mangle]
 extern "C" fn flow_on_timer(interrupted: u64) -> u64 {
     TICKS.fetch_add(1, Ordering::SeqCst);
+    audio::preview_timer();
     usb::poll(); // xHCI event ring; a no-op until enumeration is done
     unsafe { io::outb(0x20, 0x20) }; // EOI, before switching away
     tasks::schedule(interrupted)
@@ -3568,6 +3569,7 @@ mod procs {
         // -- exit, crash, kill or the next load reclaiming its
         // slot.  The other program's contexts are untouched.
         gpu::close_process(process);
+        audio::preview_close(process);
         win32::reset(slot);
         unsafe {
             (*ptr::addr_of_mut!(REGION_COUNTS))[process] = 0;
@@ -4695,6 +4697,10 @@ mod procs {
                     ) as u64);
                 }
             }
+            10 if is_pe(process) => {
+                set_rax(audio::preview_call(process, reg(64), reg(72), reg(96),
+                    &|at, out| copy_from_user(process, at, out)) as u64);
+            }
             _ => set_rax(u64::MAX),
         }
         context
@@ -5149,6 +5155,7 @@ fn kernel_main(info: BootInfo) -> ! {
     let (mut gui_n, mut gui_cycles) = (0u64, 0u64);
     loop {
         let tick = TICKS.load(Ordering::SeqCst) / 50; // live values 2x/s
+        audio::preview_poll();
         let mut input = desktop.update();
         if desktop.take_wallpaper_dirty() {
             desktop::draw_wallpaper(&canvas, desktop.wallpaper());

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot a disposable Flow VM and check bounded H.264 playback.
+"""Boot a disposable Flow VM and check bounded H.264/AAC playback.
 
 Requires Python 3, ffmpeg with libx264, QEMU, OVMF, sfdisk and mtools.
 Build the kernel and FLOWAVC.EXE as described in apps/flow-avc-preview/README.md.
@@ -7,10 +7,13 @@ No third-party video, existing disk image, physical disk, or network is used.
 """
 import argparse
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import time
+import wave
 
 from pe_address_wait_qemu import DEFAULT_KERNEL, ROOT, build_disk, run
 from usb_fat_qemu import Qmp, regular, wait_text
@@ -19,14 +22,28 @@ from usb_fat_qemu import Qmp, regular, wait_text
 def clips(directory):
     clip = directory / "CLIP.MP4"
     run("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-        "testsrc2=size=160x120:rate=10:duration=5", "-c:v", "libx264",
+        "testsrc2=size=160x120:rate=10:duration=5", "-f", "lavfi", "-i",
+        "sine=frequency=997:sample_rate=48000:duration=5", "-c:a", "aac",
+        "-ac", "2", "-c:v", "libx264",
         "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-bf", "0",
-        "-x264-params", "slices=1:keyint=20", "-use_editlist", "0", clip)
+        "-x264-params", "slices=1:keyint=20", clip)
     original = clip.read_bytes()
     avcc = original.index(b"avcC")
     broken = directory / "BROKEN.MP4"
     broken.write_bytes(original[:avcc + 4] + b"\x00" + original[avcc + 5:])
     return clip, broken
+
+
+def video_pixels(path):
+    # Compare the rendered picture, not a clock/notification behind the player.
+    with path.open("rb") as f:
+        if f.readline().strip() != b"P6":
+            raise RuntimeError("expected QEMU P6 screendump")
+        width, height = map(int, f.readline().split())
+        if f.readline().strip() != b"255" or width < 810 or height < 530:
+            raise RuntimeError("unexpected QEMU screendump dimensions")
+        rgb = f.read()
+    return b"".join(rgb[3 * (width * y + 355):3 * (width * y + 805)] for y in range(195, 520))
 
 
 def main():
@@ -44,6 +61,8 @@ def main():
         p.error("firmware code path must not contain a comma")
     args.out.mkdir(parents=True, exist_ok=False)
     out = args.out.resolve()
+    if "," in str(out):
+        p.error("output path must not contain a comma")
     serial = out / "flow.serial"
     with TemporaryDirectory(prefix="flow-avc-qemu-") as tmp:
         folder = Path(tmp)
@@ -58,6 +77,9 @@ def main():
         argv += [
             "-machine", "q35,accel=tcg", "-m", "768", "-nic", "none", "-display", "none",
             "-vga", "none", "-device", "virtio-gpu-pci", "-monitor", "none", "-qmp", "stdio",
+            "-device", "ich9-intel-hda,id=hda",
+            "-audiodev", f"wav,id=audio,path={out / 'audio.wav'}",
+            "-device", "hda-output,audiodev=audio",
             "-no-reboot", "-serial", f"file:{serial}",
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={vars_copy}",
@@ -81,9 +103,26 @@ def main():
                     q.text("flowavc.exe clip.mp4")
                     wait_text(serial, "win32 gui: SetTimer id=1 ms=10", 15)
                     wait_text(serial, "win32 gui: EXE painted", 12)
-                    time.sleep(1.2)
+                    wait_text(serial, "AUDIO preview start rate=48000 frame=0", 10)
+                    time.sleep(0.9)
                     q.shot(out / "playing-a.ppm")
-                    time.sleep(1.2)
+                    # Focus the playback window at the screen's center.
+                    for down in (True, False):
+                        q.call("input-send-event", events=[
+                            {"type": "btn", "data": {"button": "left", "down": down}},
+                        ])
+                        time.sleep(.15)
+                    q.key("spc")
+                    wait_text(serial, "Flow AVC: paused", 4)
+                    time.sleep(1.45)
+                    q.shot(out / "paused-a.ppm")
+                    time.sleep(1)
+                    q.shot(out / "paused-b.ppm")
+                    if video_pixels(out / "paused-a.ppm") != video_pixels(out / "paused-b.ppm"):
+                        raise RuntimeError("paused player did not hold the same frame")
+                    q.key("spc")
+                    wait_text(serial, "Flow AVC: resumed", 4)
+                    time.sleep(.9)
                     q.shot(out / "playing-b.ppm")
                     wait_text(serial, "Flow AVC: playback ended", 15)
                     time.sleep(.6)
@@ -105,12 +144,47 @@ def main():
                     wait_text(serial, "flowavc.exe exited, code 0 ", 10)
                 finally:
                     if proc.poll() is None:
+                        try:
+                            q.call("quit")
+                        except (OSError, RuntimeError):
+                            pass
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if proc.poll() is None:
                         proc.terminate()
                         try:
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             proc.kill()
-    print(f"H.264 preview and invalid configuration refusal passed. Evidence: {out}")
+    if video_pixels(out / "playing-a.ppm") == video_pixels(out / "playing-b.ppm"):
+        raise RuntimeError("the playing screenshots show the same frame")
+    starts = re.findall(r"AUDIO preview start rate=48000 frame=(\d+)",
+                        serial.read_text(errors="replace"))
+    if len(starts) != 2 or starts[0] != "0" or not 0 < int(starts[1]) < 240000:
+        raise RuntimeError(f"missing bounded HDA resume position: {starts}")
+    with wave.open(str(out / "audio.wav"), "rb") as capture:
+        if capture.getsampwidth() != 2 or capture.getnchannels() != 2:
+            raise RuntimeError("expected stereo S16 audio capture")
+        rate = capture.getframerate()
+        pcm = capture.readframes(capture.getnframes())
+        left = [x[0] for x in struct.iter_unpack("<hh", pcm)]
+        active = [i for i, x in enumerate(left) if abs(x) > 300]
+        # A WAV backend may omit paused time or record zeros. Count only
+        # active 20 ms blocks, not gaps, and detect repetition/truncation.
+        block = rate // 50
+        active_seconds = len({i // block for i in active}) / 50
+        # Measure pitch in the most energetic contiguous quarter-second.
+        stride = rate // 4
+        windows = [left[i:i + stride] for i in range(0, len(left) - stride, stride)]
+        if not windows: raise RuntimeError("no audio was captured")
+        peak = max(windows, key=lambda w: sum(x * x for x in w))
+        tone = sum(a <= 0 < b for a, b in zip(peak, peak[1:])) * rate / stride
+        if not 4.5 <= active_seconds <= 5.4 or not 960 <= tone <= 1035:
+            raise RuntimeError(f"expected five seconds of a 997 Hz tone, got {active_seconds:g}s at {tone:g}Hz")
+        print(f"Captured {active_seconds:g}s at {tone:g} Hz; DMA resumed at frame {starts[1]}.")
+    print(f"H.264/AAC preview, captured audio and invalid configuration refusal passed. Evidence: {out}")
 
 
 if __name__ == "__main__":

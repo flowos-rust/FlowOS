@@ -8,6 +8,7 @@ license = "MIT"
 
 [dependencies]
 z264 = "=0.1.0"
+ruaac = { version = "=0.2.0", default-features = false }
 
 [profile.release]
 panic = "abort"

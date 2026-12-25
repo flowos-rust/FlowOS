@@ -16,9 +16,11 @@ use z264::{
 
 // Use the same bounded MP4 sample index as the built-in player. The
 // decoder and its allocations remain in a separate ring-3 PE process.
+mod sound;
 #[path = "../../kernel/src/video.rs"]
 #[allow(dead_code)]
 mod video;
+use sound::{Position, Sound};
 
 type Handle = usize;
 type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -154,11 +156,13 @@ unsafe impl GlobalAlloc for ProcessHeap {
 const MAX_SAMPLE: usize = 1024 * 1024;
 const CLASS: &[u8] = b"FlowAvc\0";
 const TITLE: &[u8] = b"H.264 Preview | Space: pause\0";
+const TITLE_AUDIO: &[u8] = b"H.264 + AAC | Space: pause\0";
+const TITLE_MUTE: &[u8] = b"H.264 | Audio unavailable | Space: pause\0";
 const PAUSED: &[u8] = b"H.264 Preview | Paused\0";
 const ENDED: &[u8] = b"H.264 Preview | Ended\0";
 const BAD: &[u8] = b"H.264 Preview | Decode error\0";
 const UNSUPPORTED: &str =
-    "use Baseline avc1 MP4, constant frame rate, no edits or composition offsets";
+    "use Baseline avc1 MP4, constant frame rate, no nonidentity video edits or composition offsets";
 
 // Only the app's UI thread touches these. The shared parser writes
 // into INDEX before the first window exists and never changes it again.
@@ -181,6 +185,9 @@ struct Player {
     paused: bool,
     ended: bool,
     error: bool,
+    sound: Option<Sound>,
+    sound_clock: Option<u32>,
+    audio_unavailable: bool,
 }
 
 impl Player {
@@ -238,6 +245,9 @@ impl Player {
             paused: false,
             ended: false,
             error: false,
+            sound: None,
+            sound_clock: None,
+            audio_unavailable: info.audio_kind != 0,
         })
     }
 
@@ -328,6 +338,73 @@ impl Player {
         }
         self.displayed += 1;
         Ok(true)
+    }
+
+    fn load_sound(&mut self) {
+        let index = unsafe { &*ptr::addr_of!(INDEX) };
+        if let Some(track) = index.aac {
+            match Sound::upload(
+                &self.bytes,
+                track,
+                &index.audio,
+                self.total,
+                self.fps_num,
+                self.fps_den,
+            ) {
+                Ok(sound) => {
+                    self.sound = Some(sound);
+                    self.audio_unavailable = false;
+                }
+                Err(why) => unsafe { log(why) },
+            }
+        }
+    }
+
+    fn start_sound(&mut self) {
+        if let Some(sound) = &self.sound {
+            if sound.play() {
+                self.sound_clock = Some(self.elapsed);
+            } else {
+                self.sound = None;
+                self.audio_unavailable = true;
+            }
+        }
+    }
+
+    fn title(&self) -> &'static [u8] {
+        if self.paused {
+            PAUSED
+        } else if self.audio_unavailable {
+            TITLE_MUTE
+        } else if self.sound.is_some() {
+            TITLE_AUDIO
+        } else {
+            TITLE
+        }
+    }
+
+    fn timeline(&mut self, now: u32) -> u32 {
+        if let (Some(sound), Some(last)) = (&self.sound, self.sound_clock) {
+            let (position, lost) = match sound.position() {
+                Position::Waiting => return last,
+                Position::Sounding(ms) => {
+                    let next = last.max(ms);
+                    self.sound_clock = Some(next);
+                    return next;
+                }
+                Position::Finished(ms) => (last.max(ms), false),
+                Position::Lost => (last, true),
+            };
+            self.elapsed = position;
+            self.anchor = now;
+            self.sound_clock = None;
+            if lost {
+                self.sound = None;
+                self.audio_unavailable = true;
+                unsafe { log("Flow AVC: audio unavailable; continuing with picture") };
+            }
+        }
+        self.elapsed.saturating_add(now.wrapping_sub(self.anchor))
     }
 
     fn due_ms(&self) -> u32 {
@@ -474,13 +551,15 @@ unsafe extern "system" fn wndproc(hwnd: Handle, msg: u32, w: usize, l: isize) ->
         }
         0x0113 if w == 1 => {
             // WM_TIMER; one frame per dispatch, UI stays responsive.
-            if p.paused
-                || p.ended
-                || p.error
-                || p.elapsed
-                    .saturating_add(GetTickCount().wrapping_sub(p.anchor))
-                    < p.due_ms()
-            {
+            if p.paused || p.ended || p.error {
+                return 0;
+            }
+            let was_audio_unavailable = p.audio_unavailable;
+            let elapsed = p.timeline(GetTickCount());
+            if p.audio_unavailable != was_audio_unavailable {
+                SetWindowTextA(hwnd, p.title().as_ptr());
+            }
+            if elapsed < p.due_ms() {
                 return 0;
             }
             match p.step() {
@@ -489,12 +568,14 @@ unsafe extern "system" fn wndproc(hwnd: Handle, msg: u32, w: usize, l: isize) ->
                 }
                 Ok(false) => {
                     p.ended = true;
+                    p.sound = None;
                     KillTimer(hwnd, 1);
                     SetWindowTextA(hwnd, ENDED.as_ptr());
                     log("Flow AVC: playback ended");
                 }
                 Err(why) => {
                     p.error = true;
+                    p.sound = None;
                     KillTimer(hwnd, 1);
                     SetWindowTextA(hwnd, BAD.as_ptr());
                     log(why);
@@ -506,11 +587,20 @@ unsafe extern "system" fn wndproc(hwnd: Handle, msg: u32, w: usize, l: isize) ->
             let now = GetTickCount();
             if p.paused {
                 p.anchor = now;
+                // No restart once the shorter audio track has completed.
+                if p.sound_clock.is_some() {
+                    p.start_sound();
+                }
+                log("Flow AVC: resumed");
             } else {
-                p.elapsed = p.elapsed.saturating_add(now.wrapping_sub(p.anchor));
+                if let Some(sound) = &p.sound {
+                    sound.pause();
+                }
+                p.elapsed = p.timeline(now);
+                log("Flow AVC: paused");
             }
             p.paused = !p.paused;
-            SetWindowTextA(hwnd, if p.paused { PAUSED } else { TITLE }.as_ptr());
+            SetWindowTextA(hwnd, p.title().as_ptr());
             0
         }
         _ => DefWindowProcA(hwnd, msg, w, l),
@@ -530,7 +620,8 @@ unsafe extern "system" fn flow_entry() -> ! {
         log(why);
         ExitProcess(3);
     }
-    player.anchor = GetTickCount();
+    player.load_sound();
+    let title = player.title();
     ptr::addr_of_mut!(PLAYER).write(Some(player));
     let instance = GetModuleHandleA(ptr::null());
     let wc = WindowClass {
@@ -552,7 +643,7 @@ unsafe extern "system" fn flow_entry() -> ! {
     let hwnd = CreateWindowExA(
         0,
         CLASS.as_ptr(),
-        TITLE.as_ptr(),
+        title.as_ptr(),
         0x00cf_0000,
         280,
         140,
@@ -568,6 +659,11 @@ unsafe extern "system" fn flow_entry() -> ! {
         ExitProcess(4);
     }
     ShowWindow(hwnd, 1);
+    if let Some(p) = (&mut *ptr::addr_of_mut!(PLAYER)).as_mut() {
+        p.anchor = GetTickCount();
+        p.start_sound();
+        SetWindowTextA(hwnd, p.title().as_ptr());
+    }
     let mut msg = [0u64; 6];
     loop {
         let result = GetMessageA(msg.as_mut_ptr(), 0, 0, 0);
@@ -667,3 +763,7 @@ __chkstk:
     ret
 "
 );
+
+// The MSVC code generator expects this symbol when emitting FP operations.
+#[no_mangle]
+static _fltused: i32 = 0;

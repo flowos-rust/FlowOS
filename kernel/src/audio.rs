@@ -40,6 +40,11 @@
 use super::{io, ptr, serial, storage, Frames, PAGE, TICKS};
 use core::arch::asm;
 use core::sync::atomic::{fence, Ordering};
+
+#[path = "audio_preview.rs"]
+mod preview;
+pub(crate) use preview::{call as preview_call, close as preview_close,
+    poll as preview_poll, timer as preview_timer};
 #[path = "mp3.rs"]
 mod mp3;
 
@@ -701,6 +706,14 @@ impl State {
     fn reset_stream(&self) -> bool {
         self.set_sd_ctl(0);
         self.set_sd_ctl(1); // SRST
+        // QEMU 6.2's emulated stream performs the reset in the write
+        // handler, then clears SRST immediately. Do not waive the latch
+        // check on physical codecs. FIFORDY is set by the emulator's reset.
+        if self.codec_vendor >> 16 == 0x1af4
+            && self.sd_ctl() & 3 == 0 && self.r8(self.stream + 3) & (1 << 5) != 0
+        {
+            return true;
+        }
         let deadline = ticks() + 50;
         while self.sd_ctl() & 1 == 0 {
             if ticks() >= deadline {
@@ -736,11 +749,52 @@ impl State {
         &mut self, address: u64, capacity: usize, data: usize, rate: u32,
         format: u16, mp3: bool,
     ) -> Result<u64, &'static str> {
+        let padded = self.prepare_finite_dma(address, capacity, data, rate, format, mp3)?;
+        fence(Ordering::SeqCst);
+        let started = ticks();
+        self.set_sd_ctl(STREAM_TAG << 20 | 1 << 1); // RUN
+        let expected = (padded as u64) * 100 / ((rate as u64) * 4);
+        let deadline = started + if mp3 { expected.saturating_mul(4) + 1000 } else { expected + 200 };
+        let mut done = false;
+        while ticks() < deadline {
+            if self.r8(self.stream + 3) & (1 << 2) != 0 {
+                done = true; // BCIS: the sound buffer completed
+                break;
+            }
+            unsafe { asm!("hlt", options(nomem, nostack)) };
+        }
+        if done {
+            sleep_ticks(3); // let the FIFO drain into the silence
+        }
+        let lpib = self.r32(self.stream + 0x04);
+        self.set_sd_ctl(STREAM_TAG << 20); // stop
+        if !done {
+            return Err("sound: the stream never completed");
+        }
+        self.plays += 1;
+        self.last_frames = (data / 4) as u64;
+        serial::write(b"AUDIO played frames=");
+        serial::num(self.last_frames);
+        serial::write(b" rate=");
+        serial::num(rate as u64);
+        serial::write(b" ticks=");
+        serial::num(ticks() - started);
+        serial::write(b" LPIB=");
+        serial::num(lpib as u64);
+        serial::write(b"\n");
+        Ok(ticks() - started)
+    }
+
+    /// Install a finite buffer and silence tail, but leave RUN off.
+    fn prepare_finite_dma(
+        &mut self, address: u64, capacity: usize, data: usize, rate: u32,
+        format: u16, long_tail: bool,
+    ) -> Result<usize, &'static str> {
         // One output stream: a one-shot sound ends any video stream
         // rather than fighting it for the descriptor.
         self.stop_stream();
         let padded = data.div_ceil(128) * 128;
-        let silence = ((rate as usize) * 4 / if mp3 { 1 } else { 10 }).div_ceil(128) * 128;
+        let silence = ((rate as usize) * 4 / if long_tail { 1 } else { 10 }).div_ceil(128) * 128;
         if data == 0 || padded.checked_add(silence).is_none_or(|total| total > capacity) {
             return Err("sound: longer than the DMA buffer");
         }
@@ -772,40 +826,7 @@ impl State {
         self.set_sd_ctl(STREAM_TAG << 20);
         self.configure(format)
             .ok_or("sound: the codec stopped answering")?;
-        fence(Ordering::SeqCst);
-        let started = ticks();
-        self.set_sd_ctl(STREAM_TAG << 20 | 1 << 1); // RUN
-                                                    // The sound's own length, plus two seconds of grace.
-        let expected = (padded as u64) * 100 / ((rate as u64) * 4);
-        let deadline = started + if mp3 { expected.saturating_mul(4) + 1000 } else { expected + 200 };
-        let mut done = false;
-        while ticks() < deadline {
-            if self.r8(self.stream + 3) & (1 << 2) != 0 {
-                done = true; // BCIS: the sound buffer completed
-                break;
-            }
-            unsafe { asm!("hlt", options(nomem, nostack)) };
-        }
-        if done {
-            sleep_ticks(3); // let the FIFO drain into the silence
-        }
-        let lpib = self.r32(self.stream + 0x04);
-        self.set_sd_ctl(STREAM_TAG << 20); // stop
-        if !done {
-            return Err("sound: the stream never completed");
-        }
-        self.plays += 1;
-        self.last_frames = (data / 4) as u64;
-        serial::write(b"AUDIO played frames=");
-        serial::num(self.last_frames);
-        serial::write(b" rate=");
-        serial::num(rate as u64);
-        serial::write(b" ticks=");
-        serial::num(ticks() - started);
-        serial::write(b" LPIB=");
-        serial::num(lpib as u64);
-        serial::write(b"\n");
-        Ok(ticks() - started)
+        Ok(padded)
     }
 
     fn buffer_bytes(&mut self) -> &'static mut [u8] {
@@ -1125,6 +1146,7 @@ pub fn init(device: Option<Device>, frames: &mut Frames) {
             serial::write(b" PCM cache bytes=");
             serial::num(state.mp3_pcm.map_or(BUFFER_PAGES * PAGE, |(_, len)| len as u64));
             serial::write(b"\n");
+            preview::init(frames, gcap);
             unsafe { *ptr::addr_of_mut!(STATE) = Some(state) };
             return;
         }
@@ -1205,6 +1227,7 @@ pub fn beep(freq: u32, ms: u32) -> Result<Played, &'static str> {
     if !(100..=4000).contains(&freq) || !(50..=1200).contains(&ms) {
         return Err("beep [100-4000 Hz] [50-1200 ms]");
     }
+    preview::preempt();
     with_state(|state| {
         let frames = (48000 * ms / 1000) as usize;
         let buffer = state.buffer_bytes();
@@ -1235,6 +1258,7 @@ pub fn beep(freq: u32, ms: u32) -> Result<Played, &'static str> {
 /// extensible, compressed and oversized files are refused by name
 /// rather than played as noise.
 pub fn play_file(path: &[u8]) -> Result<Played, &'static str> {
+    preview::preempt();
     if path.len() >= 4 && path[path.len()-4..].eq_ignore_ascii_case(b".MP3") {
         return play_mp3(path);
     }
@@ -1424,6 +1448,7 @@ pub fn stream_start(
     start_frame: u64,
     fill: &mut dyn FnMut(&mut [u8], u64),
 ) -> Result<(), &'static str> {
+    preview::preempt();
     with_state(|state| state.start_stream(rate, start_frame, fill))
 }
 

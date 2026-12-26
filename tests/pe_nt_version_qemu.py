@@ -158,7 +158,10 @@ def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None, ram_m
     log = out / 'flow.serial'
     with TemporaryDirectory(prefix='flow-nt-test-') as tmp:
         tmp = Path(tmp)
-        disk = build_disk(tmp, kernel, make_fixture(tmp))
+        fixtures = make_fixture(tmp)
+        if isinstance(fixtures, Path):
+            fixtures = (fixtures,)
+        disk = build_disk(tmp, kernel, *fixtures)
         vars_copy = tmp / 'vars.fd'
         shutil.copyfile(fw_vars, vars_copy)
         command = ['qemu-system-x86_64']

@@ -3652,6 +3652,7 @@ mod procs {
         unsafe { asm!("cli", options(nomem, nostack)) };
         let result = if STATES[process].load(Ordering::SeqCst) == 1 {
             let stopped = tasks::stop_process(process);
+            win32::report_child_exit(process, 0xc000_010a, true);
             finish_pe(process);
             STATES[process].store(4, Ordering::SeqCst);
             serial::write(b"pe: slot ");
@@ -3759,7 +3760,7 @@ mod procs {
     /// each, twelve at most: EXE, four DLLs, seven system subsets),
     /// their name buffers at 0x1900 (0x100 each), parameter strings
     /// at 0x2500, the process-heaps array at 0x2F00.
-    fn build_peb(frame: u64, path: &[u8], command_line: &[u8], loaded: &pe::Loaded) {
+    fn build_peb(frame: u64, path: &[u8], command_line: &[u8], cwd: &[u8], loaded: &pe::Loaded) {
         const LDR: u64 = pe::PEB_LDR_OFFSET;
         const PARAMS: u64 = pe::PEB_PARAMS_OFFSET;
         const ENTRIES: u64 = pe::PEB_ENTRIES_OFFSET;
@@ -3928,10 +3929,15 @@ mod procs {
         peb_put64(frame, PARAMS + pe::PARAMS_STD_INPUT, 0); // no console input handle
         peb_put64(frame, PARAMS + pe::PARAMS_STD_OUTPUT, pe::STD_HANDLE);
         peb_put64(frame, PARAMS + pe::PARAMS_STD_ERROR, pe::STD_HANDLE);
-        let cwd = peb_wide(frame, STRINGS, b"C:\\");
-        peb_unicode(frame, PARAMS + 0x38, peb + STRINGS, cwd); // CurrentDirectory
-        let dll_path = peb_wide(frame, STRINGS + 0x20, b"");
-        peb_unicode(frame, PARAMS + 0x50, peb + STRINGS + 0x20, dll_path); // DllPath
+        let mut directory = [0; 196];
+        directory[..3].copy_from_slice(b"C:\\");
+        for (dst, &b) in directory[3..].iter_mut().zip(cwd) {
+            *dst = if b == b'/' { b'\\' } else { b };
+        }
+        let cwd_units = peb_wide(frame, STRINGS, &directory[..3 + cwd.len()]);
+        peb_unicode(frame, PARAMS + 0x38, peb + STRINGS, cwd_units); // CurrentDirectory
+        let dll_path = peb_wide(frame, STRINGS + 0x1f0, b"");
+        peb_unicode(frame, PARAMS + 0x50, peb + STRINGS + 0x1f0, dll_path); // DllPath
                                                                            // ImagePathName: the EXE module's full name, already written.
         peb_unicode(frame, PARAMS + 0x60, peb + NAMES, modules[0].full_len);
         peb_unicode(frame, PARAMS + 0x70, pe::COMMAND_LINE_W, command_line.len());
@@ -4003,7 +4009,7 @@ mod procs {
     /// its finish under its own name.
     pub fn run_pe(requested: &[u8], command_line: &[u8]) -> Result<usize, pe::Error> {
         unsafe { asm!("cli", options(nomem, nostack)) };
-        let result = run_pe_locked(requested, command_line);
+        let result = run_pe_locked(requested, command_line, b"");
         if let Err(error) = &result {
             serial::write(b"pe: run refused: ");
             serial::write(error.as_bytes());
@@ -4026,13 +4032,39 @@ mod procs {
         command[..prefix.len()].copy_from_slice(prefix);
         command[prefix.len()..prefix.len()+path.len()].copy_from_slice(path);
         unsafe { asm!("cli", options(nomem, nostack)) };
-        let result = run_pe_locked(exe, &command[..prefix.len()+path.len()]);
+        let result = run_pe_locked(exe, &command[..prefix.len()+path.len()], b"");
         if let Ok(slot) = result { native_video::bind(pe_process(slot), info); }
         unsafe { asm!("sti", options(nomem, nostack)) };
         result.map(|_| ())
     }
 
-    fn run_pe_locked(requested: &[u8], command_line: &[u8]) -> Result<usize, pe::Error> {
+    // Desktop worker only: keep large PE parsing off the caller's syscall
+    // stack and never let its address space become the loader's scratch.
+    fn launch_win32_child(requested: &[u8], command_line: &[u8], cwd: &[u8]) -> Result<usize, u32> {
+        if (0..PE_SLOTS).all(|slot| {
+            STATES[pe_process(slot)].load(Ordering::SeqCst) == 1
+                || unsafe { (*ptr::addr_of!(PE_SLOTS_STATE))[slot].is_none() }
+        }) {
+            return Err(8); // ERROR_NOT_ENOUGH_MEMORY: no PE slot
+        }
+        if !storage::flowdata_mounted() { return Err(3); } // ERROR_PATH_NOT_FOUND
+        let mut checked = [0; 64];
+        let len = safe_exe_path(requested, &mut checked).map_err(|_| 123u32)?;
+        match storage::path_info(&checked[..len]) {
+            None => return Err(2), // ERROR_FILE_NOT_FOUND
+            Some((true, _)) => return Err(5), // ERROR_ACCESS_DENIED
+            Some((false, 0)) => return Err(193), // ERROR_BAD_EXE_FORMAT
+            _ => {}
+        }
+        run_pe_locked(&checked[..len], command_line, cwd).map_err(|error| {
+            serial::write(b"pe child: launch refused: ");
+            serial::write(error.as_bytes());
+            serial::write(b"\n");
+            193
+        })
+    }
+
+    fn run_pe_locked(requested: &[u8], command_line: &[u8], cwd: &[u8]) -> Result<usize, pe::Error> {
         // A free slot, or an honest refusal naming both programs
         // that hold the two there are.
         let Some(pe) = (0..PE_SLOTS).find(|&slot| {
@@ -4089,6 +4121,9 @@ mod procs {
             return Err(error);
         }
 
+        // The desktop's kernel CR3 is loaded, and this slot is dead.
+        // Clear its old state before borrowing its allocator again.
+        finish_pe(process);
         let Some(slot) = (unsafe { (*ptr::addr_of_mut!(PE_SLOTS_STATE))[pe].as_mut() })
         else {
             return Err(pe::Error::new(
@@ -4101,12 +4136,8 @@ mod procs {
             slot.kernel_stack,
             slot.kernel_stack_size,
         );
-        // Reclaim the previous image, tables, stack, command line and
-        // arenas wholesale.  The process is dead, interrupts are off
-        // and the desktop's kernel CR3 is loaded, so none of the old
-        // tables can be in use.  A refusal below leaves the slot dead
-        // and the next attempt resets the same pool again.
-        finish_pe(process);
+        // Reclaim all old mappings wholesale. A refusal leaves the
+        // slot dead so another attempt can reset the same pool again.
         slot.frames.reset_pool(slot.pool_base, slot.pool_pages);
         let exhausted = || pe::Error::new("process pool exhausted: images, memory and stacks together are too large");
         let mut space =
@@ -4214,7 +4245,7 @@ mod procs {
                 (pe::TEB_STRIDE * (PE_THREADS as u64 + 1)) as usize,
             );
         }
-        build_peb(peb_frames, path, command_line, &loaded);
+        build_peb(peb_frames, path, command_line, cwd, &loaded);
         build_teb(teb_frames, 0, pe_main_thread_id(pe), pe_pid(pe));
         for thread in 0..PE_THREADS {
             build_teb(
@@ -4546,13 +4577,15 @@ mod procs {
         unsafe { asm!("mov cr3, {}", in(reg) previous, options(nostack)) };
     }
 
-    pub fn poll_pe_io(turn: &mut usize) {
+    pub fn poll_pe_io(turn: &mut usize) -> Option<(usize, usize)> {
         // This entry point is called only from the desktop loop, whose
         // IRQs are enabled. Polling disk I/O shares the storage DMA state
         // with the synchronous paths, so do not preempt it with a syscall.
         unsafe { asm!("cli", options(nostack)) };
         if let Some(serviced) = win32::poll_overlapped_reads(*turn) { *turn = serviced; }
+        let launched = win32::service_spawn();
         unsafe { asm!("sti", options(nostack)) };
+        launched
     }
 
     /// A whole declared range inside one of the caller's own
@@ -4716,6 +4749,7 @@ mod procs {
             }
             4 => {
                 if is_pe(process) {
+                    win32::report_child_exit(process, reg(64) as u32, true);
                     finish_pe(process);
                 }
                 STATES[process].store(2, Ordering::SeqCst);
@@ -4754,6 +4788,7 @@ mod procs {
             7 if is_pe(process) => {
                 let result = win32::call(process, reg(64), reg(72));
                 if result == win32::KILL_PROCESS {
+                    win32::report_child_exit(process, win32::unhandled_exit_code(), true);
                     finish_pe(process);
                     STATES[process].store(3, Ordering::SeqCst);
                     serial::write(b"user P");
@@ -4767,8 +4802,12 @@ mod procs {
                 // ExitThread, or a thread procedure's return.  One
                 // thread ends; the process ends only when it was the
                 // last one running, with that thread's code.
+                if tasks::current_thread().is_none() {
+                    win32::report_child_exit(process, reg(64) as u32, false);
+                }
                 match win32::thread_exited(process, reg(64) as u32) {
                     Some(code) => {
+                        win32::report_child_exit(process, code, true);
                         finish_pe(process);
                         STATES[process].store(2, Ordering::SeqCst);
                         EXIT_CODES[process].store(code as u64, Ordering::SeqCst);
@@ -4866,6 +4905,15 @@ mod procs {
         if is_pe(process) {
             // Handles and syscall regions die now; the frame pool
             // is reset wholesale by the next load in this slot.
+            let status = match vector {
+                0 => 0xc000_0094,
+                3 => 0x8000_0003,
+                6 => 0xc000_001d,
+                12 => 0xc000_00fd,
+                13 | 14 => 0xc000_0005,
+                _ => 0xc000_0144,
+            };
+            win32::report_child_exit(process, status, true);
             finish_pe(process);
         }
         STATES[process].store(3, Ordering::SeqCst);
@@ -5276,7 +5324,9 @@ fn kernel_main(info: BootInfo) -> ! {
         let now = TICKS.load(Ordering::SeqCst);
         if now != last_io_tick {
             last_io_tick = now;
-            procs::poll_pe_io(&mut io_turn);
+            if let Some((parent, child)) = procs::poll_pe_io(&mut io_turn) {
+                desktop.accept_child_launch(parent, child);
+            }
         }
         let tick = now / 50; // live values 2x/s
         audio::preview_poll();

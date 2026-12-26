@@ -273,6 +273,7 @@ fn sync_thread_exited(caller_index: usize) {
 #[derive(Clone, Copy, PartialEq)]
 enum WaitTarget {
     Thread(usize),
+    Child(usize, bool),
     File(usize),
     Sync(usize),
     /// A change-notification watch (win_files.rs).
@@ -282,6 +283,11 @@ enum WaitTarget {
 fn wait_target(state: &State, handle: u64) -> Option<WaitTarget> {
     if let Some(slot) = find_thread(state, handle) {
         return Some(WaitTarget::Thread(slot));
+    }
+    for thread in [false, true] {
+        if let Some(record) = find_child(state, handle, thread) {
+            return Some(WaitTarget::Child(record, thread));
+        }
     }
     if let Some(slot) = find_watch(state, handle) {
         return Some(WaitTarget::Change(slot));
@@ -301,6 +307,11 @@ fn wait_ready(
 ) -> bool {
     match target {
         WaitTarget::Thread(slot) => !state.threads[slot].running,
+        WaitTarget::Child(record, thread) => {
+            let child = state.children[record];
+            (if thread { child.thread_exit } else { child.process_exit }).is_some()
+        }
+
         WaitTarget::File(slot) => state.files[slot].io_signalled,
         WaitTarget::Change(slot) => {
             let watch = &state.watches[slot];
@@ -449,7 +460,7 @@ fn wait_for_objects(
             }
             simulated[i] = match target {
                 WaitTarget::Sync(object) => (object, 1, true),
-                WaitTarget::Thread(_) | WaitTarget::Change(_) | WaitTarget::File(_) => {
+                WaitTarget::Thread(_) | WaitTarget::Child(..) | WaitTarget::Change(_) | WaitTarget::File(_) => {
                     (usize::MAX, 0, false)
                 }
             };

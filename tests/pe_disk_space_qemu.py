@@ -172,7 +172,7 @@ success_end:
 '''
 
 
-def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntdll=()):
+def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntdll=(), text_size=1024):
     """Build a source-only x64 PE with Kernel32 and optional NT DLL imports."""
     asm, obj, binfile = [folder / (name + suffix) for suffix in ('.s', '.o', '.bin')]
     asm.write_text(source)
@@ -182,7 +182,7 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntd
     code = binfile.read_bytes()
     # Each IMAGE_IMPORT_BY_NAME has a 2-byte hint, a NUL, and word alignment.
     name_bytes = sum((len(symbol) + 4) & ~1 for symbol in (*imports, *ntdll))
-    if (len(code) > 1024 or len(imports) > 12 or len(ntdll) > 10
+    if (text_size not in (1024, 1536) or len(code) > text_size or len(imports) > 12 or len(ntdll) > 10
             or len(imports) + len(ntdll) > 14 or name_bytes > 1024 - 0x240):
         raise ValueError('fixture does not fit its bounded sections')
     header = bytearray(512)
@@ -199,8 +199,9 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntd
     pack_into('<QQQQII', header, x+72, 1024*1024, 4096, 1024*1024, 4096, 0, 16)
     pack_into('<II', header, x+112+8, 0x2000, 60 if ntdll else 40)
     for i, (section_name, size, raw, characteristics) in enumerate([
-        (b'.text', 1024, 512, 0x60000020), (b'.rdata', 1024, 1536, 0x40000040),
-        (b'.data', 512, 2560, 0xC0000040),
+        (b'.text', text_size, 512, 0x60000020),
+        (b'.rdata', 1024, 512 + text_size, 0x40000040),
+        (b'.data', 512, 1536 + text_size, 0xC0000040),
     ]):
         pack_into('<8sIIIIIIHHI', header, x+240+40*i, section_name, size, 0x1000*(i+1),
                   size, raw, 0, 0, 0, 0, characteristics)
@@ -218,7 +219,7 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntd
             rdata[at+2:at+3+len(symbol)] = symbol+b'\0'
             at += (len(symbol) + 4) & ~1
     path = folder / (name + '.EXE')
-    path.write_bytes(header + code.ljust(1024, b'\0') + rdata + bytes(512))
+    path.write_bytes(header + code.ljust(text_size, b'\0') + rdata + bytes(512))
     return path
 
 

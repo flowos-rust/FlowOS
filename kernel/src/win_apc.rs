@@ -1,4 +1,4 @@
-// A bounded FIFO of user APCs per thread, for WaitForSingleObjectEx.
+// A bounded FIFO of user APCs per thread, for alertable waits.
 // Targets are handles from this process or the current-thread pseudo-handle.
 // The syscall only dequeues checked guest addresses. Only the ring-3
 // trampoline invokes callbacks, on the waiting thread's own user stack.
@@ -75,18 +75,11 @@ fn queue_user_apc(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     1
 }
 
-fn wait_for_single_object_ex(process: usize, state: &mut State, args_at: u64, a: &[u64; 12]) -> u64 {
-    if a[2] as u32 == 0 {
-        return wait_for_single_object(state, a);
-    }
+/// Drain one callback in the shared ring-3 alertable-wait trampoline.
+/// A callback clears the current wait before entering guest code, so a
+/// nested wait uses its own deadline and cannot inherit its caller's.
+fn deliver_apc(process: usize, state: &mut State, args_at: u64) -> Option<u64> {
     let me = caller();
-    let draining = a[3] != 0; // set only by this API's trampoline after a callback
-    if !draining {
-        if let Err(error) = wait_target(state, a[0]) {
-            state.waits[me] = NO_WAIT;
-            return fail(state, error, WAIT_FAILED);
-        }
-    }
     let queue = &mut state.apcs[me];
     if queue.len != 0 {
         let item = queue.values[queue.head];
@@ -99,13 +92,36 @@ fn wait_for_single_object_ex(process: usize, state: &mut State, args_at: u64, a:
         // area. Prove it is also writable before removing the entry.
         if !copy_to_user(process, args_at + 32, &raw) {
             state.waits[me] = NO_WAIT;
-            return fail(state, ERROR_NOACCESS, WAIT_FAILED);
+            return Some(fail(state, ERROR_NOACCESS, WAIT_FAILED));
         }
         queue.head = (queue.head + 1) % APC_SLOTS;
         queue.len -= 1;
         state.waits[me] = NO_WAIT;
-        return RING3_APC;
+        return Some(RING3_APC);
     }
-    if draining { return WAIT_IO_COMPLETION; }
-    wait_for_single_object(state, a)
+    None
+}
+
+fn wait_for_single_object_ex(process: usize, state: &mut State, args_at: u64, a: &[u64; 12]) -> u64 {
+    if a[2] as u32 == 0 {
+        return wait_for_single_object(state, a);
+    }
+    let draining = a[3] != 0; // set by the trampoline after a callback
+    if !draining {
+        if let Err(error) = wait_target(state, a[0]) {
+            state.waits[caller()] = NO_WAIT;
+            return fail(state, error, WAIT_FAILED);
+        }
+    }
+    if let Some(result) = deliver_apc(process, state, args_at) { return result; }
+    if draining { WAIT_IO_COMPLETION } else { wait_for_single_object(state, a) }
+}
+
+fn sleep_ex(process: usize, state: &mut State, args_at: u64, a: &[u64; 12]) -> u64 {
+    if a[1] as u32 != 0 {
+        if let Some(result) = deliver_apc(process, state, args_at) { return result; }
+        if a[3] != 0 { return WAIT_IO_COMPLETION; }
+    }
+    // Same real PIT deadline, infinite wait and zero-time yield as Sleep.
+    sleep(state, a)
 }

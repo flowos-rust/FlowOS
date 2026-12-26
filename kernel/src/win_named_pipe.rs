@@ -71,6 +71,25 @@ fn valid_pipe_path(raw: &[u8]) -> bool {
     local_pipe_path(raw) && raw.len() > PIPE_PREFIX.len() && raw.len() < 64
         && raw[PIPE_PREFIX.len()..].iter().all(|&c| (0x20..=0x7e).contains(&c) && c != b'\\' && c != b'/')
 }
+enum PipeCreateError { Exists, Limit }
+
+fn install_named_pipe(process: usize, name: [u8; 64], len: usize, access: u32, default_ms: u32)
+    -> Result<u64, PipeCreateError>
+{
+    let table = pipes();
+    if table.iter().any(|p| p.ends[0].is_some() && p.name[..p.len].eq_ignore_ascii_case(&name[..len])) {
+        return Err(PipeCreateError::Exists);
+    }
+    let pipe = table.iter_mut().find(|p| p.ends.iter().all(Option::is_none))
+        .ok_or(PipeCreateError::Limit)?;
+    let end = pipe_end(process, access);
+    pipe.name = name;
+    pipe.len = len;
+    pipe.default_timeout_ms = if default_ms == 0 { PIPE_DEFAULT_TIMEOUT_MS } else { default_ms };
+    pipe.ends = [Some(end), None];
+    Ok(end.handle)
+}
+
 fn create_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let mut name = [0; 64];
     let len = match wide_path(process, a[0], &mut name) {
@@ -88,21 +107,14 @@ fn create_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     {
         return fail(state, ERROR_NOT_SUPPORTED, INVALID);
     }
-    let table = pipes();
-    if table.iter().any(|p| p.ends[0].is_some() && p.name[..p.len].eq_ignore_ascii_case(&name[..len])) {
-        return fail(state, if mode & 0x0008_0000 != 0 { ERROR_ACCESS_DENIED } else { PIPE_BUSY }, INVALID);
+    match install_named_pipe(process, name, len, access, a[6] as u32) {
+        Ok(handle) => { state.last_error = 0; handle }
+        Err(PipeCreateError::Exists) => fail(state,
+            if mode & 0x0008_0000 != 0 { ERROR_ACCESS_DENIED } else { PIPE_BUSY }, INVALID),
+        Err(PipeCreateError::Limit) => fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID),
     }
-    let Some(pipe) = table.iter_mut().find(|p| p.ends.iter().all(Option::is_none)) else {
-        return fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID);
-    };
-    let end = pipe_end(process, access);
-    pipe.name = name;
-    pipe.len = len;
-    pipe.default_timeout_ms = match a[6] as u32 { 0 => PIPE_DEFAULT_TIMEOUT_MS, ms => ms };
-    pipe.ends = [Some(end), None];
-    state.last_error = 0;
-    end.handle
 }
+
 fn open_named_pipe(process: usize, state: &mut State, a: &[u64; 12], name: &[u8]) -> u64 {
     if !valid_pipe_path(name) { return fail(state, ERROR_INVALID_NAME, INVALID); }
     let flags = a[1] as u32;
@@ -230,4 +242,106 @@ fn named_pipe_io(process: usize, state: &mut State, a: &[u64; 12], which: (usize
     let _ = put_dword(process, a[3], done as u32);
     state.last_error = 0;
     1
+}
+
+// Native creation for one synchronous local byte-stream server instance.
+// Parse the actual x64 counted-name ABI and keep it out of the FAT namespace.
+fn nt_create_named_pipe_file(process: usize, a: &[u64; 16]) -> u64 {
+    const ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const INVALID_PARAMETER: u64 = 0xc000_000d;
+    const OBJECT_NAME_INVALID: u64 = 0xc000_0033;
+    const OBJECT_NAME_COLLISION: u64 = 0xc000_0035;
+    const INSUFFICIENT_RESOURCES: u64 = 0xc000_009a;
+    const INSTANCE_NOT_AVAILABLE: u64 = 0xc000_00ab;
+    const NOT_SUPPORTED: u64 = 0xc000_00bb;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_CREATE: u32 = 2;
+    const FILE_OPEN_IF: u32 = 3;
+    const FILE_CREATED: u64 = 2;
+    let (out, iosb) = (a[0], a[3]);
+    if !user_write_range(process, out, 8) || !user_write_range(process, iosb, 16) {
+        return ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(out, 8, iosb, 16) { return INVALID_PARAMETER; }
+    let desired = a[1] as u32;
+    let access = u32::from(desired & (GENERIC_READ | 1) != 0)
+        | (u32::from(desired & (GENERIC_WRITE | 2) != 0) << 1);
+    if access == 0 || desired & SYNCHRONIZE == 0 { return INVALID_PARAMETER; }
+    if desired & !(SYNCHRONIZE | GENERIC_READ | GENERIC_WRITE | 3) != 0 { return NOT_SUPPORTED; }
+    let share = ((access & 1) << 1) | ((access & 2) >> 1);
+    let disposition = a[5] as u32;
+    // Reserve the real 4 KiB buffer for supported advisory quotas, never
+    // promise a larger reservation. Only synchronous queued byte mode.
+    if a[4] as u32 != share || !matches!(disposition, FILE_CREATE | FILE_OPEN_IF)
+        || !matches!(a[6] as u32, 0x20 | 0x60) || a[7] as u32 != 0
+        || a[8] as u32 != 0 || a[9] as u32 != 0 || a[10] as u32 != 1
+        || a[11] as u32 as usize > PIPE_BYTES || a[12] as u32 as usize > PIPE_BYTES
+    {
+        return NOT_SUPPORTED;
+    }
+    let read_u32 = |bytes: &[u8], offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let read_u64 = |bytes: &[u8], offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let mut attr = [0u8; 48];
+    if !copy_from_user(process, a[2], &mut attr) { return ACCESS_VIOLATION; }
+    if read_u32(&attr, 0) != 48 { return INVALID_PARAMETER; }
+    // This local namespace is case insensitive and non-inheritable. It
+    // supports neither a relative directory handle nor custom ACLs/SQOS.
+    if read_u64(&attr, 8) != 0 || read_u32(&attr, 24) != 0x40
+        || read_u64(&attr, 32) != 0 || read_u64(&attr, 40) != 0
+    {
+        return NOT_SUPPORTED;
+    }
+    let mut desc = [0u8; 16];
+    if !copy_from_user(process, read_u64(&attr, 16), &mut desc) { return ACCESS_VIOLATION; }
+    let bytes = u16::from_le_bytes([desc[0], desc[1]]) as usize;
+    let capacity = u16::from_le_bytes([desc[2], desc[3]]) as usize;
+    let mut raw = [0u8; 160];
+    if bytes == 0 || bytes > raw.len() || bytes > capacity || (bytes | capacity) & 1 != 0 {
+        return OBJECT_NAME_INVALID;
+    }
+    if !copy_from_user(process, read_u64(&desc, 8), &mut raw[..bytes]) { return ACCESS_VIOLATION; }
+    let mut chars = [0u8; 80];
+    for (i, unit) in raw[..bytes].chunks_exact(2).enumerate() {
+        if unit[1] != 0 || !(0x20..=0x7e).contains(&unit[0]) { return OBJECT_NAME_INVALID; }
+        chars[i] = unit[0];
+    }
+    let chars = &chars[..bytes / 2];
+    let mut tail = None;
+    for prefix in [&br"\Device\NamedPipe\"[..], &br"\??\pipe\"[..]] {
+        if chars.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+            tail = Some(&chars[prefix.len()..]);
+            break;
+        }
+    }
+    let Some(tail) = tail else { return OBJECT_NAME_INVALID; };
+    let mut name = [0u8; 64];
+    let len = PIPE_PREFIX.len() + tail.len();
+    if len >= name.len() { return OBJECT_NAME_INVALID; }
+    name[..PIPE_PREFIX.len()].copy_from_slice(PIPE_PREFIX);
+    name[PIPE_PREFIX.len()..len].copy_from_slice(tail);
+    if !valid_pipe_path(&name[..len]) { return OBJECT_NAME_INVALID; }
+
+    let default_ms = if a[13] == 0 { 0 } else {
+        let mut raw_timeout = [0; 8];
+        if !copy_from_user(process, a[13], &mut raw_timeout) { return ACCESS_VIOLATION; }
+        let timeout = i64::from_le_bytes(raw_timeout);
+        if timeout > 0 { return NOT_SUPPORTED; } // no absolute timeout conversion
+        let Ok(ms) = u32::try_from(timeout.unsigned_abs().div_ceil(10_000)) else {
+            return NOT_SUPPORTED;
+        };
+        ms
+    };
+    let handle = match install_named_pipe(process, name, len, access, default_ms) {
+        Ok(handle) => handle,
+        Err(PipeCreateError::Exists) if disposition == FILE_CREATE => return OBJECT_NAME_COLLISION,
+        Err(PipeCreateError::Exists) => return INSTANCE_NOT_AVAILABLE,
+        Err(PipeCreateError::Limit) => return INSUFFICIENT_RESOURCES,
+    };
+    let mut info = [0u8; 16];
+    info[8..].copy_from_slice(&FILE_CREATED.to_le_bytes());
+    let _ = copy_to_user(process, out, &handle.to_le_bytes());
+    let _ = copy_to_user(process, iosb, &info);
+    0
 }

@@ -45,6 +45,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_WRITE_PROTECT: u32 = 19;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_NEGATIVE_SEEK: u32 = 131;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -74,6 +75,7 @@ struct File {
     generation: u32,
     readable: bool,
     writable: bool,
+    write_attributes: bool,
     append: bool,
     overlapped: bool,
     io_signalled: bool,
@@ -91,6 +93,7 @@ const NO_FILE: File = File {
     generation: 0,
     readable: false,
     writable: false,
+    write_attributes: false,
     append: false,
     overlapped: false,
     io_signalled: false,
@@ -757,9 +760,10 @@ fn open_regular_file(
     let readable = access & 0x8000_0001 != 0;
     let append = access & 4 != 0;
     let writable = access & 0x4000_0002 != 0 || append;
+    let write_attributes = access & (0x4000_0000 | FILE_WRITE_ATTRIBUTES) != 0;
     let disposition = a[4] as u32;
     let overlapped = a[5] as u32 & FILE_FLAG_OVERLAPPED != 0;
-    if (!readable && !writable) || !(1..=5).contains(&disposition) || a[6] != 0 {
+    if (!readable && !writable && !write_attributes) || !(1..=5).contains(&disposition) || a[6] != 0 {
         return fail(state, ERROR_INVALID_PARAMETER, INVALID);
     }
     // Security attributes, directories/reparse points, POSIX names,
@@ -862,6 +866,7 @@ fn open_regular_file(
     file.generation = generation;
     file.readable = readable;
     file.writable = writable;
+    file.write_attributes = write_attributes;
     file.append = append;
     file.overlapped = overlapped;
     file.io_signalled = false;
@@ -20007,6 +20012,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 914 { return get_file_information_by_handle_ex(process, state, &a); }
     if operation == 915 { return get_long_path_name_w(process, state, &a); }
     if operation == 916 { return get_full_path_name_w(process, state, &a); }
+    if operation == 917 { return set_file_time(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

@@ -593,6 +593,48 @@ fn get_file_attributes_ex(process: usize, state: &mut State, a: &[u64; 12], wide
     1
 }
 
+/// Set FAT creation/access/write metadata through a live handle that was
+/// granted FILE_WRITE_ATTRIBUTES. Convert the whole request before writing.
+fn set_file_time(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let file = &state.files[slot];
+    if !file.write_attributes { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    if file.drive != DRIVE_C || !storage::flowdata_mounted() || file.overlapped {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut changes = [None; 3];
+    for (slot, &pointer) in changes.iter_mut().zip(&a[1..4]) {
+        if pointer == 0 { continue; }
+        let mut raw = [0; 8];
+        if !copy_from_user(process, pointer, &mut raw) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+        let value = u64::from_le_bytes(raw);
+        if value == 0 { continue; } // FILETIME zero also means leave it alone
+        // No per-handle override for future automatic timestamp updates.
+        if value == u64::MAX { return fail(state, ERROR_NOT_SUPPORTED, 0); }
+        let Some(time) = decode_filetime(value) else {
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        };
+        let word = |at: usize| u16::from_le_bytes([time[at], time[at + 1]]);
+        let (year, month, day) = (word(0), word(2), word(6));
+        let (hour, minute, second, millis) = (word(8), word(10), word(12), word(14));
+        if !(1980..=2107).contains(&year) { return fail(state, ERROR_INVALID_PARAMETER, 0); }
+        *slot = Some(storage::FatTimestamp {
+            date: ((year - 1980) << 9) | (month << 5) | day,
+            time: (hour << 11) | (minute << 5) | (second / 2),
+            ten_milliseconds: ((second % 2) * 100 + millis / 10) as u8,
+        });
+    }
+    match storage::set_file_times(&file.path[..file.path_len], changes) {
+        Ok(()) => { state.last_error = 0; 1 }
+        Err("disk flush failed") => fail(state, ERROR_GEN_FAILURE, 0),
+        Err(why) => fail(state, storage_error(why), 0),
+    }
+}
+
 fn set_file_attributes(process: usize, state: &mut State, at: u64, attributes: u32, wide: bool) -> u64 {
     let mut raw = [0; PATH_INPUT_MAX];
     let n = match if wide {
@@ -1612,7 +1654,7 @@ fn nt_regular_file(process: usize, state: &mut State, a: &[u64; 12], create: boo
     const NOT_SUPPORTED: u64 = 0xc000_00bb;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const GENERIC_READ_WRITE: u32 = 0xc000_0000;
-    const DATA_RIGHTS: u32 = 0x0000_0007;
+    const FILE_RIGHTS: u32 = 0x0000_0007 | FILE_WRITE_ATTRIBUTES;
     const ORDINARY_WRITE: u32 = 0x4000_0002;
     const FILE_SUPERSEDE: u32 = 0;
     const FILE_OPEN: u32 = 1;
@@ -1649,8 +1691,8 @@ fn nt_regular_file(process: usize, state: &mut State, a: &[u64; 12], create: boo
     {
         return INVALID_PARAMETER;
     }
-    if desired & !(SYNCHRONIZE | GENERIC_READ_WRITE | DATA_RIGHTS) != 0
-        || desired & (GENERIC_READ_WRITE | DATA_RIGHTS) == 0
+    if desired & !(SYNCHRONIZE | GENERIC_READ_WRITE | FILE_RIGHTS) != 0
+        || desired & (GENERIC_READ_WRITE | FILE_RIGHTS) == 0
         || !matches!(options, 0x20 | 0x60)
         || !storage::flowdata_mounted()
     {
@@ -1737,7 +1779,7 @@ fn nt_regular_file(process: usize, state: &mut State, a: &[u64; 12], create: boo
     }
     if overwrites && desired & ORDINARY_WRITE == 0 { return ACCESS_DENIED; }
     let mut open_args = [0u64; 12];
-    let mut data_access = desired & (GENERIC_READ_WRITE | DATA_RIGHTS);
+    let mut data_access = desired & (GENERIC_READ_WRITE | FILE_RIGHTS);
     // FILE_APPEND_DATA only forces append when no ordinary write right
     // is granted. Do not let a combined native mask become append-only.
     if data_access & ORDINARY_WRITE != 0 { data_access &= !4; }

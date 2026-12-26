@@ -654,6 +654,8 @@ fn storage_error(why: &str) -> u32 {
         "that name already exists" | "that name already exists; nothing replaced" => {
             ERROR_ALREADY_EXISTS
         }
+        "a folder in that path does not exist" | "a folder in that path is a file" => ERROR_PATH_NOT_FOUND,
+        "unsupported file attributes" | "unsupported existing file attributes" => ERROR_NOT_SUPPORTED,
         "that file does not exist" | "that source does not exist" | "source not found" => {
             ERROR_FILE_NOT_FOUND
         }
@@ -19112,29 +19114,8 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
                 None => fail(state, ERROR_INVALID_HANDLE, 0),
             }
         }
-        82 | 456 => {
-            // GetFileAttributesA/W: a folder, a plain file, or -1,
-            // on C: or the read-only NTFS D:.
-            let mut path = [0u8; PATH_MAX];
-            let (drive, n) = match drive_path_argument(
-                process,
-                state,
-                a[0],
-                operation == 456,
-                true,
-                &mut path,
-            ) {
-                Ok(v) => v,
-                Err(e) => return fail(state, e, 0xffff_ffff),
-            };
-            match drive_path_info(drive, &path[..n]) {
-                Some((directory, _)) => {
-                    state.last_error = 0;
-                    if directory { 0x10 } else { 0x80 }
-                }
-                None => fail(state, ERROR_FILE_NOT_FOUND, 0xffff_ffff),
-            }
-        }
+        82 | 456 => get_file_attributes(process, state, a[0], operation == 456),
+        890 | 891 => set_file_attributes(process, state, a[0], a[1] as u32, operation == 890),
         83 | 457 => {
             // GetCurrentDirectoryA/W(length, buffer): C:\ plus the
             // folder, or the size it needs when the buffer is short.
@@ -19823,6 +19804,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 887 { return local_alloc(process, state, a[0] as u32, a[1] as usize); }
     if operation == 888 { return local_free(state, a[0]); }
     if operation == 889 { return device_io_control(process, state, &a); }
+    if (890..=891).contains(&operation) { return file_call(process, state, operation, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

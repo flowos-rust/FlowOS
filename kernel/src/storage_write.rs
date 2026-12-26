@@ -1674,6 +1674,42 @@ impl State {
         Ok(())
     }
 
+    /// Change only the ordinary file's FAT attribute byte. This path does
+    /// not allocate clusters, edit long names or change timestamps.
+    fn set_file_attributes_inner(&self, path: &[u8], attributes: u8) -> Done {
+        if attributes & !SETTABLE_FILE_ATTRIBUTES != 0 {
+            return Err("unsupported file attributes");
+        }
+        guard_root_places(path, Door::Normal)?;
+        if !self.fat.writable {
+            return Err("this disk is read-only (not FLOWDATA)");
+        }
+        let (parts, count) = split_path(path)?;
+        let (parent, name) = self.parent_of(path, &parts, count)?;
+        validate_new_name(name)?;
+        let entry = self.scan_dir(parent, name)?.found.ok_or("that file does not exist")?;
+        if protected(name, Some(&entry.short))
+            || protected(&entry.name[..entry.name_len], None)
+            || (count == 1 && account_short(&entry.short))
+        {
+            return Err("protected: that file's attributes cannot be changed here");
+        }
+        // No DIRECTORY, VOLUME_ID, reserved bits, or READONLY mutations.
+        // In particular NORMAL must not clear a pre-existing READONLY bit.
+        if entry.attributes & !SETTABLE_FILE_ATTRIBUTES != 0 {
+            return Err("unsupported existing file attributes");
+        }
+        if entry.attributes != attributes {
+            let mut sector = self.read_sector(entry.slot.lba)?;
+            sector[entry.slot.offset + 11] = attributes;
+            self.write_checked(entry.slot.lba, 1, &sector)?;
+            if !self.disk.flush() {
+                return Err("disk flush failed");
+            }
+        }
+        Ok(())
+    }
+
     fn delete_file_inner(&self, path: &[u8], door: Door) -> Done {
         if is_trash_path(path) != (door == Door::Trash) {
             return Err("protected: the trash is only reached through the trash itself");
@@ -2201,6 +2237,14 @@ pub fn write_screenshot(
 
 pub fn create_dir(path: &[u8]) -> Done {
     let result = state()?.create_dir_inner(path, Door::Normal);
+    if result.is_ok() {
+        super::note_change(path);
+    }
+    result
+}
+
+pub fn set_file_attributes(path: &[u8], attributes: u8) -> Done {
+    let result = state()?.set_file_attributes_inner(path, attributes);
     if result.is_ok() {
         super::note_change(path);
     }

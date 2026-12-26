@@ -41,7 +41,7 @@ mod write;
 pub use write::{
     copy_file, copy_folder, create_dir, delete_account, delete_file, delete_folder, file_size,
     flush_writes, folder_copy_check, folder_delete_check, folder_move_check, free_space, rename,
-    flowdata_space_geometry,
+    flowdata_space_geometry, set_file_attributes,
     archive_destination, archive_folder_entries, archive_target_free, ArchiveSource,
     NO_ARCHIVE_SOURCE, read_archive_source, write_new_file, write_recording,
     store_install, store_remove, validate_new_name, trash_check, trash_delete, trash_empty, trash_file, trash_list,
@@ -652,6 +652,9 @@ pub const MAX_LISTED: usize = 128;
 /// alias here rather than arriving truncated.
 pub const MAX_NAME: usize = 128;
 
+/// FAT HIDDEN, SYSTEM and ARCHIVE may be changed by the Win32 setter.
+pub const SETTABLE_FILE_ATTRIBUTES: u8 = 0x02 | 0x04 | 0x20;
+
 #[derive(Clone, Copy)]
 pub struct FileInfo {
     pub name: [u8; MAX_NAME],
@@ -664,6 +667,8 @@ pub struct FileInfo {
     pub short_len: usize,
     pub size: u32,
     pub directory: bool,
+    /// Raw attributes in the FAT short directory entry.
+    pub attributes: u8,
     /// FAT write date and time words, exactly as stored (0 when
     /// the disk says nothing); the Win32 layer converts a valid
     /// pair to a FILETIME and invents no date for an invalid one.
@@ -678,6 +683,7 @@ pub const NO_FILE: FileInfo = FileInfo {
     short_len: 0,
     size: 0,
     directory: false,
+    attributes: 0,
     modified_date: 0,
     modified_time: 0,
 };
@@ -1064,6 +1070,7 @@ impl State {
                 }
                 info.size = le32(e, 28);
                 info.directory = attributes & 0x10 != 0;
+                info.attributes = attributes;
                 info.modified_time = le16(e, 22);
                 info.modified_date = le16(e, 24);
                 if !visit(Entry {

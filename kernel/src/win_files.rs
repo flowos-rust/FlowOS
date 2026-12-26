@@ -713,37 +713,28 @@ struct FindEntry {
     short_len: usize,
     size: u64,
     attributes: u32,
-    modified: u64, // FILETIME, 0 when unknown
+    times: [u64; 3], // Win32 FILETIMEs; unknown fields remain zero
 }
-
-const NO_FIND_ENTRY: FindEntry = FindEntry {
-    name: [0; 128],
-    name_len: 0,
-    short: [0; 12],
-    short_len: 0,
-    size: 0,
-    attributes: 0,
-    modified: 0,
-};
 
 /// The next raw entry of the search's folder at or after `skip`
 /// that matches the pattern, with the raw index just past it.
 /// Pages through storage in chunks; the folder is never held.
 fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
     let mut at = skip;
+    let batch = if find.large_fetch { 64 } else { 32 };
+    let pattern = &find.pattern[..find.pattern_len];
     loop {
         if find.drive == DRIVE_D {
-            let mut page = [storage::NO_NTFS_ENTRY; 32];
+            let mut page = [storage::NO_NTFS_ENTRY; 64];
             let (written, total) =
-                storage::ntfs_list_dir(&find.dir[..find.dir_len], at, &mut page);
+                storage::ntfs_list_dir(&find.dir[..find.dir_len], at, &mut page[..batch]);
             if written == 0 {
                 return None;
             }
             for (i, entry) in page[..written].iter().enumerate() {
-                if wildcard(
-                    &find.pattern[..find.pattern_len],
-                    &entry.name[..entry.name_len],
-                ) {
+                if (!find.directories || entry.directory)
+                    && wildcard(pattern, &entry.name[..entry.name_len])
+                {
                     return Some((
                         FindEntry {
                             name: entry.name,
@@ -752,7 +743,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                             short_len: 0,
                             size: entry.size,
                             attributes: if entry.directory { 0x10 } else { 0x80 },
-                            modified: entry.modified,
+                            times: [0, 0, entry.modified],
                         },
                         at + i + 1,
                     ));
@@ -763,17 +754,17 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                 return None;
             }
         } else {
-            let mut page = [storage::NO_FILE; 32];
+            let mut page = [storage::NO_FILE; 64];
             let (written, total) =
-                storage::list_dir_page(&find.dir[..find.dir_len], at, &mut page);
+                storage::list_dir_page(&find.dir[..find.dir_len], at, &mut page[..batch]);
             if written == 0 {
                 return None;
             }
             for (i, entry) in page[..written].iter().enumerate() {
-                if wildcard(
-                    &find.pattern[..find.pattern_len],
-                    &entry.name[..entry.name_len],
-                ) {
+                if (!find.directories || entry.directory)
+                    && (wildcard(pattern, &entry.name[..entry.name_len])
+                        || (entry.short_len != 0 && wildcard(pattern, &entry.short_name[..entry.short_len])))
+                {
                     let mut name = [0u8; 128];
                     name[..entry.name_len].copy_from_slice(&entry.name[..entry.name_len]);
                     return Some((
@@ -781,13 +772,10 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                             name,
                             name_len: entry.name_len,
                             short: entry.short_name,
-                            short_len: entry.short_len,
-                            size: entry.size as u64,
+                            short_len: if find.basic { 0 } else { entry.short_len },
+                            size: if entry.directory { 0 } else { entry.size as u64 },
                             attributes: windows_fat_attributes(entry.attributes),
-                            modified: fat_filetime(
-                                entry.modified_date,
-                                entry.modified_time,
-                            ),
+                            times: fat_entry_filetimes(entry),
                         },
                         at + i + 1,
                     ));
@@ -808,7 +796,9 @@ fn put_find_data(process: usize, at: u64, entry: &FindEntry, wide: bool) -> bool
     if !wide {
         let mut out = [0u8; 320];
         out[..4].copy_from_slice(&attributes.to_le_bytes());
-        out[20..28].copy_from_slice(&entry.modified.to_le_bytes());
+        for (field, time) in out[4..28].chunks_exact_mut(8).zip(entry.times) {
+            field.copy_from_slice(&time.to_le_bytes());
+        }
         out[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
         out[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
         let take = entry.name_len.min(259);
@@ -824,7 +814,9 @@ fn put_find_data(process: usize, at: u64, entry: &FindEntry, wide: bool) -> bool
     } else {
         let mut out = [0u8; 592];
         out[..4].copy_from_slice(&attributes.to_le_bytes());
-        out[20..28].copy_from_slice(&entry.modified.to_le_bytes());
+        for (field, time) in out[4..28].chunks_exact_mut(8).zip(entry.times) {
+            field.copy_from_slice(&time.to_le_bytes());
+        }
         out[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
         out[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
         // UTF-8 name back to UTF-16 units.
@@ -890,23 +882,49 @@ fn decode_utf8_scalar(bytes: &[u8]) -> (u32, usize) {
 }
 
 fn find_first(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
+    find_first_with_options(process, state, a[0], a[1], wide, false, false, false)
+}
+
+fn find_first_ex_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let level = a[1] as u32;
+    let search = a[3] as u32;
+    let flags = a[5] as u32;
+    if level > 1 || search > 1 || a[4] != 0 || (flags & !2) != 0 {
+        return fail(state, ERROR_INVALID_PARAMETER, INVALID);
+    }
+    find_first_with_options(process, state, a[0], a[2], true, level == 1, search == 1, flags == 2)
+}
+
+fn find_first_with_options(process: usize, state: &mut State, input: u64, output: u64,
+                           wide: bool, basic: bool, directories: bool, large_fetch: bool) -> u64 {
     let data_size = if wide { 592 } else { 320 };
-    if !writable_ok(process, a[1], data_size) {
+    if !writable_ok(process, output, data_size) {
         return fail(state, ERROR_NOACCESS, INVALID);
     }
     let mut raw = [0u8; PATH_MAX];
     let n = if wide {
-        match wide_path_utf8(process, a[0], &mut raw) {
+        match wide_path_utf8(process, input, &mut raw) {
             Ok(n) => n,
             Err(e) => return fail(state, e, INVALID),
         }
     } else {
-        match user_path(process, a[0], &mut raw) {
+        match user_path(process, input, &mut raw) {
             Some(n) => n,
             None => return fail(state, ERROR_NOACCESS, INVALID),
         }
     };
     let raw = &raw[..n];
+    // The only supported extended spelling is an absolute DOS drive.
+    // Do not turn a UNC or device request into a search of local files.
+    let raw = if let Some(rest) = raw.strip_prefix(br"\\?\") {
+        if rest.len() < 3 || rest[1] != b':' || rest[2] != b'\\' {
+            return fail(state, ERROR_NOT_SUPPORTED, INVALID);
+        }
+        rest
+    } else if raw.get(..2).is_some_and(|prefix| prefix.iter().all(|b| matches!(b, b'/' | b'\\'))) {
+        return fail(state, ERROR_NOT_SUPPORTED, INVALID);
+    } else { raw };
+    let n = raw.len();
     let last = raw
         .iter()
         .rposition(|&b| b == b'/' || b == b'\\')
@@ -965,14 +983,16 @@ fn find_first(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u
         find.pattern = pattern;
         find.pattern_len = pattern_len;
         find.next = 0;
-        find.wide = wide;
+        find.basic = basic;
+        find.directories = directories;
+        find.large_fetch = large_fetch;
     }
     let find = state.finds[slot];
     let Some((entry, next)) = find_scan(&find, 0) else {
         state.finds[slot].used = false;
         return fail(state, ERROR_FILE_NOT_FOUND, INVALID);
     };
-    if !put_find_data(process, a[1], &entry, wide) {
+    if !put_find_data(process, output, &entry, wide) {
         state.finds[slot].used = false;
         return fail(state, ERROR_NOACCESS, INVALID);
     }

@@ -701,6 +701,12 @@ fn halt() -> ! {
 
 const PAGE: u64 = 4096;
 
+// The global frame allocator hands out its last boot allocations before
+// the desktop starts. The two EXE pools are already reserved here;
+// allocations inside those pools never touch this unreserved headroom.
+static PHYSICAL_USABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_AVAILABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Copy)]
 struct Region {
     next: u64,
@@ -5175,6 +5181,11 @@ fn kernel_main(info: BootInfo) -> ! {
     // Sound on the same terms: codec enumeration delays need the
     // tick, and failure only means a quiet machine.
     audio::init(audio_controller, &mut frames);
+    PHYSICAL_USABLE_BYTES.store(frames.usable_pages * PAGE, Ordering::Relaxed);
+    PHYSICAL_AVAILABLE_BYTES.store(
+        frames.usable_pages.saturating_sub(frames.handed_out) * PAGE,
+        Ordering::Relaxed,
+    );
 
     let facts = Facts {
         usable_mib: frames.usable_pages * 4 / 1024,

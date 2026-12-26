@@ -15,6 +15,23 @@ const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_IO_INCOMPLETE: u32 = 996;
 const ERROR_IO_PENDING: u32 = 997;
 const IO_STATUS_PENDING: u64 = 0x103;
+const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 1;
+const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 2;
+
+fn set_file_completion_modes(state: &mut State, handle: u64, flags: u8) -> u64 {
+    let Some(slot) = find_file(state, handle) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    if flags & !(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !state.files[slot].overlapped || flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    // The accepted bit is sticky per open file, even after a call with 0.
+    state.files[slot].io_skip_file_event |= flags & FILE_SKIP_SET_EVENT_ON_HANDLE != 0;
+    1
+}
 
 #[derive(Clone, Copy)]
 struct OverlappedRead {
@@ -105,6 +122,7 @@ fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u
         obj.refs += 1;
         obj.signalled = false;
     }
+    state.files[file].io_signalled = false;
     state.next_io_order = state.next_io_order.saturating_add(1);
     state.overlapped_reads[index] = OverlappedRead {
         handle: a[0], at, buffer: a[1],
@@ -116,9 +134,9 @@ fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u
 }
 
 fn get_overlapped_result(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
-    if find_file(state, a[0]).is_none() {
+    let Some(file) = find_file(state, a[0]) else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
-    }
+    };
     if !writable_ok(process, a[2], 4) || !writable_ok(process, a[1], OVERLAPPED_BYTES) {
         return fail(state, ERROR_NOACCESS, 0);
     }
@@ -131,7 +149,15 @@ fn get_overlapped_result(process: usize, state: &mut State, a: &[u64; 12]) -> u6
         return fail(state, ERROR_INVALID_PARAMETER, 0);
     };
     match r.error {
-        ERROR_IO_PENDING if a[3] as u32 != 0 => RING3_WAIT,
+        ERROR_IO_PENDING if a[3] as u32 != 0 => {
+            // With no explicit event, waiting requires the file event.
+            // The caller opted out of that signal; refuse rather than hang.
+            if r.event.is_none() && state.files[file].io_skip_file_event {
+                fail(state, ERROR_NOT_SUPPORTED, 0)
+            } else {
+                RING3_WAIT
+            }
+        },
         ERROR_IO_PENDING => fail(state, ERROR_IO_INCOMPLETE, 0),
         error => {
             let bytes = r.transferred as u32;
@@ -152,7 +178,9 @@ fn release_io_event(event: Option<usize>, signal: bool) {
     }
 }
 
-fn finish_overlapped_read(process: usize, r: &mut OverlappedRead, error: u32) {
+fn finish_overlapped_read(process: usize, state: &mut State, index: usize, error: u32) {
+    let file = find_file(state, state.overlapped_reads[index].handle);
+    let r = &mut state.overlapped_reads[index];
     let status: u64 = match error {
         0 => 0, // STATUS_SUCCESS
         ERROR_HANDLE_EOF => 0xc000_0011, // STATUS_END_OF_FILE
@@ -166,23 +194,28 @@ fn finish_overlapped_read(process: usize, r: &mut OverlappedRead, error: u32) {
     raw[8..].copy_from_slice(&(r.transferred as u64).to_le_bytes());
     r.error = if copy_to_user(process, r.at, &raw) { error } else { ERROR_NOACCESS };
     release_io_event(r.event.take(), true);
+    if let Some(slot) = file {
+        if !state.files[slot].io_skip_file_event { state.files[slot].io_signalled = true; }
+    }
 }
 
 fn close_overlapped_file(process: usize, state: &mut State, handle: u64) {
-    for r in &mut state.overlapped_reads {
+    for index in 0..IO_SLOTS {
+        let r = state.overlapped_reads[index];
         if r.handle == handle {
             if r.error == ERROR_IO_PENDING {
-                finish_overlapped_read(process, r, ERROR_OPERATION_ABORTED);
+                finish_overlapped_read(process, state, index, ERROR_OPERATION_ABORTED);
             }
-            *r = NO_OVERLAPPED_READ;
+            state.overlapped_reads[index] = NO_OVERLAPPED_READ;
         }
     }
 }
 
 fn cancel_overlapped_on_thread_exit(process: usize, state: &mut State, thread: usize) {
-    for r in &mut state.overlapped_reads {
+    for index in 0..IO_SLOTS {
+        let r = state.overlapped_reads[index];
         if r.error == ERROR_IO_PENDING && r.issuer == thread {
-            finish_overlapped_read(process, r, ERROR_OPERATION_ABORTED);
+            finish_overlapped_read(process, state, index, ERROR_OPERATION_ABORTED);
         }
     }
 }
@@ -205,41 +238,41 @@ pub(super) fn poll_overlapped_reads(previous: usize) -> Option<usize> {
 fn advance_overlapped_read(process: usize, state: &mut State, index: usize) {
     let handle = state.overlapped_reads[index].handle;
     let Some(file) = find_file(state, handle).map(|i| state.files[i]) else {
-        finish_overlapped_read(process, &mut state.overlapped_reads[index], ERROR_OPERATION_ABORTED);
+        finish_overlapped_read(process, state, index, ERROR_OPERATION_ABORTED);
         return;
     };
     let r = &mut state.overlapped_reads[index];
     let remaining = r.wanted - r.transferred;
     if remaining == 0 {
-        finish_overlapped_read(process, r, 0);
+        finish_overlapped_read(process, state, index, 0);
         return;
     }
     let Some((false, size)) = drive_path_info(file.drive, &file.path[..file.path_len]) else {
-        finish_overlapped_read(process, r, ERROR_GEN_FAILURE);
+        finish_overlapped_read(process, state, index, ERROR_GEN_FAILURE);
         return;
     };
     let start = r.offset.saturating_add(r.transferred as u64);
     if start >= size {
         let error = if r.transferred == 0 { ERROR_HANDLE_EOF } else { 0 };
-        finish_overlapped_read(process, r, error);
+        finish_overlapped_read(process, state, index, error);
         return;
     }
     if start.saturating_add((remaining as u64).min(size - start)) > OVERLAPPED_READ_WINDOW {
-        finish_overlapped_read(process, r, ERROR_NOT_SUPPORTED);
+        finish_overlapped_read(process, state, index, ERROR_NOT_SUPPORTED);
         return;
     }
     let chunk = remaining.min(IO_CHUNK).min((size - start) as usize);
     let scratch = unsafe { &mut *ptr::addr_of_mut!(SCRATCH) };
     if storage::read_file_at(&file.path[..file.path_len], start as usize, &mut scratch[..chunk]) != Some(chunk) {
-        finish_overlapped_read(process, r, ERROR_GEN_FAILURE);
+        finish_overlapped_read(process, state, index, ERROR_GEN_FAILURE);
         return;
     }
     if !copy_to_user(process, r.buffer + r.transferred as u64, &scratch[..chunk]) {
-        finish_overlapped_read(process, r, ERROR_NOACCESS);
+        finish_overlapped_read(process, state, index, ERROR_NOACCESS);
         return;
     }
     r.transferred += chunk;
     if r.transferred == r.wanted || start + chunk as u64 == size {
-        finish_overlapped_read(process, r, 0);
+        finish_overlapped_read(process, state, index, 0);
     }
 }

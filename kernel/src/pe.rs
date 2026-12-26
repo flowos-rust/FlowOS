@@ -174,6 +174,10 @@ pub const PEB_ADDR: u64 = 0x0000_6000_0003_0000;
 pub const PEB_PAGES: u64 = 6;
 pub const PEB_LDR_OFFSET: u64 = 0x800;
 pub const PEB_PARAMS_OFFSET: u64 = 0x900;
+// x64 RTL_USER_PROCESS_PARAMETERS offsets, shared by the loader and API.
+pub const PARAMS_STD_INPUT: u64 = 0x20;
+pub const PARAMS_STD_OUTPUT: u64 = 0x28;
+pub const PARAMS_STD_ERROR: u64 = 0x30;
 pub const PEB_ENTRIES_OFFSET: u64 = 0xd00;
 pub const PEB_NAMES_OFFSET: u64 = 0x3500;
 pub const PEB_STRINGS_OFFSET: u64 = 0x5d00;
@@ -1202,6 +1206,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"IsValidCodePage", 486, 1),
     (b"kernel32.dll", b"GetCPInfo", 487, 2),
     (b"kernel32.dll", b"GetOverlappedResult", 488, 4),
+    (b"kernel32.dll", b"SetStdHandle", 489, 2),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2089,6 +2094,7 @@ global_asm!(
     FLOW_WIN32 486, 1
     FLOW_WIN32 487, 2
     FLOW_WIN32 488, 4
+    FLOW_WIN32 489, 2
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3

@@ -40,6 +40,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_WRITE_PROTECT: u32 = 19;
 const ERROR_GEN_FAILURE: u32 = 31;
+const ERROR_NEGATIVE_SEEK: u32 = 131;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_FILE_EXISTS: u32 = 80;
@@ -852,6 +853,37 @@ fn get_final_path_name_by_handle_w(process: usize, state: &mut State, a: &[u64; 
         return fail(state, ERROR_NOACCESS, 0);
     }
     units as u64
+}
+
+/// A cursor move does not allocate, extend, or otherwise modify the file.
+/// Flow accepts nonnegative signed 64-bit positions on its seekable disks.
+fn set_file_pointer_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let distance = a[1] as i64;
+    let candidate = match a[3] as u32 {
+        0 => i64::try_from(a[1]).ok(), // FILE_BEGIN takes an unsigned distance.
+        1 => (state.files[slot].position as i64).checked_add(distance),
+        2 => {
+            if !refresh_file(state, slot) {
+                return fail(state, ERROR_ACCESS_DENIED, 0);
+            }
+            (state.files[slot].size as i64).checked_add(distance)
+        }
+        _ => return fail(state, ERROR_INVALID_PARAMETER, 0),
+    };
+    let Some(position) = candidate else {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    };
+    if position < 0 {
+        return fail(state, ERROR_NEGATIVE_SEEK, 0);
+    }
+    if a[2] != 0 && !copy_to_user(process, a[2], &position.to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.files[slot].position = position as usize;
+    1
 }
 
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
@@ -19758,7 +19790,9 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 2 => file.size as i64,
                 _ => return fail(state, ERROR_INVALID_PARAMETER, 0xffff_ffff),
             };
-            let at = base + a[1] as u32 as i32 as i64;
+            let Some(at) = base.checked_add(a[1] as u32 as i32 as i64) else {
+                return fail(state, ERROR_INVALID_PARAMETER, 0xffff_ffff);
+            };
             let limit = if file.drive == DRIVE_D {
                 file.size as i64
             } else {
@@ -20064,6 +20098,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         480 => close_theme_data(state, a[0]),
         481 => hit_test_theme_background(process, state, &a),
         482 => open_theme_data(process, state, a[0], a[1], 96),
+        483 => set_file_pointer_ex(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

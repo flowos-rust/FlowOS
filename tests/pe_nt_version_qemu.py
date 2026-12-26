@@ -145,7 +145,7 @@ def fixture(folder):
          b'GetProcAddress', b'SetLastError', b'GetLastError'), ntdll=(b'RtlGetVersion',))
 
 
-def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None):
+def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None, ram_mib=768):
     cli = argparse.ArgumentParser(description=description)
     cli.add_argument('--kernel', type=Path, default=DEFAULT_KERNEL)
     cli.add_argument('--firmware', type=Path)
@@ -166,7 +166,7 @@ def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None):
             command += ['-L', str(args.firmware)]
         if rtc_base is not None:
             command += ['-rtc', f'base={rtc_base},clock=vm']
-        command += ['-machine', 'q35,accel=tcg', '-m', '768', '-nic', 'none',
+        command += ['-machine', 'q35,accel=tcg', '-m', str(ram_mib), '-nic', 'none',
                     '-display', 'none', '-vga', 'none', '-device', 'virtio-gpu-pci',
                     '-qmp', 'stdio', '-monitor', 'none', '-no-reboot', '-serial', f'file:{log}',
                     '-drive', f'if=pflash,format=raw,readonly=on,file={code}',

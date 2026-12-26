@@ -207,14 +207,9 @@ pub const STD_HANDLE: u64 = 0xf10f;
 pub const COMMAND_LINE_W: u64 = COMMAND_LINE + 512;
 pub const VIRTUAL_ARENA: u64 = 0x0000_6100_0000_0000;
 pub const HEAP_ARENA: u64 = 0x0000_6200_0000_0000;
-/// Arena ceilings: 64 MiB each for VirtualAlloc and the process
-/// heap.  What one program really gets is seven twenty-fourths
-/// of its pool (main.rs), capped here -- 56 MiB each at the
-/// full 192 MiB pool
-/// a 768 MiB machine gives each slot -- so a small machine still
-/// runs small programs with smaller arenas instead of refusing
-/// everything; the bitmaps in win32.rs are sized for these
-/// ceilings.
+/// Each RAM-backed arena is carved from its process's private pool,
+/// with a 72 MiB cap. The allocator bitmaps in win32.rs are derived
+/// from these caps so they can describe every page the loader maps.
 pub const VIRTUAL_PAGES: u64 = 18432; // 72 MiB ceiling
 pub const HEAP_PAGES: u64 = 18432; // 72 MiB ceiling
 /// Bound the primary PE independently from its dependencies. RustyFiles

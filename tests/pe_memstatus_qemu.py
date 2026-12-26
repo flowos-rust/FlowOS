@@ -3,7 +3,7 @@
 from pe_disk_space_qemu import build_kernel32_fixture
 from pe_nt_version_qemu import run_fixture
 
-RECEIPT = 'Memory status: physical bounds and live arena accounting passed'
+RECEIPT = 'Memory status: live accounting and both 72 MiB arena bounds passed'
 SRC = r'''
 .text
 .global _start
@@ -42,7 +42,8 @@ _start:
     jne fail
     mov 40(%r12),%rax
     test %rax,%rax
-    jz fail
+    cmp $0x4800000,%rax
+    jne fail
     cmp %rax,48(%r12)
     jne fail
     add %rax,%rax
@@ -52,29 +53,31 @@ _start:
     jne fail
     mov $12,%ebp
     xor %ecx,%ecx
-    mov $5000,%edx
+    mov $0x4400000,%edx
     mov $0x3000,%r8d
     mov $4,%r9d
     api 2
     test %rax,%rax
     jz fail
     mov %rax,%r13
+    movb $0x5a,0x43fffff(%r13)
     api 4
     mov %rax,%r14
     mov %rax,%rcx
     xor %edx,%edx
-    mov $257,%r8d
+    mov $0x4400000,%r8d
     api 5
     test %rax,%rax
     jz fail
     mov %rax,%r15
+    movb $0xa5,0x43fffff(%r15)
     status 64
     mov 48(%r12),%rax
-    sub $8192,%rax
+    sub $0x4400000,%rax
     cmp %rax,112(%r12)
     jne fail
     mov 32(%r12),%rax
-    sub $8704,%rax
+    sub $0x8800000,%rax
     cmp %rax,96(%r12)
     jne fail
     mov $13,%ebp
@@ -130,7 +133,7 @@ fail:
     mov %ebp,%ecx
     api 0
 read_only: .long 64
-receipt: .ascii "Memory status: physical bounds and live arena accounting passed"
+receipt: .ascii "Memory status: live accounting and both 72 MiB arena bounds passed"
 receipt_end:
 '''
 
@@ -143,4 +146,4 @@ def fixture(folder):
 
 
 if __name__ == '__main__':
-    run_fixture(fixture, 'memstat.exe', RECEIPT, __doc__)
+    run_fixture(fixture, 'memstat.exe', RECEIPT, __doc__, ram_mib=1024)

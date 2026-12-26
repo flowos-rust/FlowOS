@@ -6,6 +6,6 @@ Physical totals use the conventional memory accepted by Flow's frame allocator, 
 
 Flow has no paging file. The fields named `ullTotalPageFile` and `ullAvailPageFile` report the calling process's RAM-backed heap and VirtualAlloc commitment limits and remaining capacity together. The virtual fields report only the caller's VirtualAlloc arena, not the range of x64 addresses. Both free capacities use current allocations rounded to the arena's actual units. Availability describes aggregate capacity, not the largest contiguous allocation or whether a bookkeeping record is available. `ullAvailExtendedVirtual` is zero.
 
-The source-only `tests/pe_memstatus_qemu.py` fixture checks return bounds, load arithmetic, both arena allocations and releases, and rejected output arguments inside an offline QEMU guest.
+The source-only `tests/pe_memstatus_qemu.py` fixture checks return bounds, load arithmetic, 68 MiB allocations and releases in both 72 MiB arenas, and rejected output arguments inside an offline 1024 MiB QEMU guest.
 
 [Microsoft MEMORYSTATUSEX reference](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex)

@@ -133,7 +133,7 @@ exit:
 readonly: .long 276
 dll: .asciz "ntdll.dll"
 symbol: .asciz "RtlGetVersion"
-unknown: .asciz "NtWriteFile"
+unknown: .asciz "FlowOSFixtureMissingNtdllSymbol"
 message: .ascii "NT DLL version: static and dynamic bindings, both layouts and failure checks passed"
 message_end:
 '''

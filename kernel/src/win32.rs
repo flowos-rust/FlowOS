@@ -744,6 +744,15 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
         Ok(v) => v,
         Err(e) => return fail(state, e, INVALID),
     };
+    open_regular_file(process, state, a, drive, path, path_len)
+}
+
+// The Win32 and native entry points use the same open transaction,
+// including on-disk identity, access/sharing checks and handle lifetime.
+fn open_regular_file(
+    process: usize, state: &mut State, a: &[u64; 12],
+    drive: u8, path: [u8; PATH_MAX], path_len: usize,
+) -> u64 {
     let access = a[1] as u32;
     let readable = access & 0x8000_0001 != 0;
     let append = access & 4 != 0;
@@ -19993,6 +20002,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 907 { return disconnect_named_pipe(process, state, a[0]); }
     if operation == 908 { return rtl_compression_workspace_size(process, &a); }
     if operation == 909 { return rtl_compress_buffer(process, &a); }
+    if operation == 910 { return nt_open_file(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

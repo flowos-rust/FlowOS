@@ -32,6 +32,8 @@ const CURRENT_PROCESS_HANDLE: u64 = u64::MAX;
 const MAX_FILE: usize = storage::MAX_STREAM_FILE; // 32 MiB, streamed
 const FILE_CHUNK: usize = 64 * 1024;
 const HANDLES: usize = 4;
+const _: () = assert!(HANDLES * PE_SLOTS == storage::FLOW_OPEN_SLOTS);
+const ERROR_SHARING_VIOLATION: u32 = 32;
 // Derive every allocator bitmap from the loader's actual arena cap;
 // an increase in its pool budget must not outgrow the backing map.
 const VIRTUAL_BITMAP_WORDS: usize = (pe::VIRTUAL_PAGES as usize).div_ceil(64);
@@ -432,6 +434,7 @@ fn main_thread_id() -> u32 { pe_main_thread_id(active_slot()) }
 
 pub fn reset(slot: usize) {
     set_active(slot);
+    for i in 0..HANDLES { storage::release_flow_open(slot * HANDLES + i); }
     // COM objects die with the process too.  The GPU contexts and
     // resources under them were already closed by finish_pe,
     // before this reset, whatever ended the program.  The other
@@ -645,6 +648,7 @@ fn normalize_inner(
 
 fn storage_error(why: &str) -> u32 {
     match why {
+        storage::FLOW_SHARING_VIOLATION => ERROR_SHARING_VIOLATION,
         "that name is longer than 128 bytes; nothing written"
         | "that name is not well-formed UTF-8; nothing written"
         | "that is a DOS device name, not a file name"
@@ -763,11 +767,22 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     {
         return fail(state, ERROR_NOT_SUPPORTED, INVALID);
     }
-    // Share mode is accepted and ignored: handles stream the same
-    // disk file, each with its own position, and one handle's
-    // writes are the next handle's reads, as on Windows.  There
-    // is no snapshot to diverge.
-    let existing = drive_path_info(drive, &path[..path_len]);
+    let share_flags = a[2] as u32;
+    if share_flags & !u32::from(storage::FLOW_SHARE_ALL) != 0 {
+        return fail(state, ERROR_INVALID_PARAMETER, INVALID);
+    }
+    // Open handles are path-backed. DELETE access and moves of open
+    // entries cannot be honored, even when FILE_SHARE_DELETE is set.
+    if access & 0x0001_0000 != 0 { return fail(state, ERROR_NOT_SUPPORTED, INVALID); }
+    let tracked = drive == DRIVE_C && storage::flowdata_mounted();
+    let path_bytes = &path[..path_len];
+    if tracked && path_bytes.split(|&b| b == b'/').count() > 8 {
+        return fail(state, ERROR_NOT_SUPPORTED, INVALID);
+    }
+    let requested = (if readable { storage::FLOW_SHARE_READ } else { 0 })
+        | (if writable { storage::FLOW_SHARE_WRITE } else { 0 });
+    let shared = share_flags as u8;
+    let existing = drive_path_info(drive, path_bytes);
     if let Some((directory, _)) = existing {
         if directory {
             return fail(state, ERROR_ACCESS_DENIED, INVALID);
@@ -777,6 +792,9 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
         }
     } else if disposition == 3 || disposition == 5 {
         return fail(state, ERROR_FILE_NOT_FOUND, INVALID);
+    }
+    if tracked && existing.is_some() && storage::flow_sharing_conflict(path_bytes, requested, shared) {
+        return fail(state, ERROR_SHARING_VIOLATION, INVALID);
     }
     let truncate = disposition == 2 || disposition == 5;
     // Reading streams any size the disk holds; writing is bounded
@@ -827,6 +845,9 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     }
     let generation = state.next_generation;
     state.next_generation = state.next_generation.wrapping_add(1).max(1);
+    if tracked && !storage::track_flow_open(active_slot() * HANDLES + slot, path_bytes, requested, shared) {
+        return fail(state, ERROR_ACCESS_DENIED, INVALID);
+    }
     let file = &mut state.files[slot];
     file.used = true;
     file.generation = generation;
@@ -20156,6 +20177,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                     }
                     close_overlapped_file(process, state, a[0]);
                     release_file_locks(process, Some(a[0]));
+                    storage::release_flow_open(active_slot() * HANDLES + slot);
                     state.files[slot].used = false;
                     state.files[slot].size = 0;
                     state.last_error = 0;

@@ -1115,6 +1115,9 @@ impl State {
                 return Err("protected: the account file is never written here");
             }
         }
+        if existing.is_some() && super::flow_sharing_conflict(path, super::FLOW_SHARE_WRITE, super::FLOW_SHARE_ALL) {
+            return Err(super::FLOW_SHARING_VIOLATION);
+        }
         let (short, long_name) = match existing {
             Some(entry) => (entry.short, false),
             None => self.new_short(parent, name)?,
@@ -1739,6 +1742,7 @@ impl State {
         if count == 1 && account_short(&entry.short) && door != Door::Account {
             return Err("protected: the account file is never deleted here");
         }
+        if self.path_has_flow_open(path) { return Err(super::FLOW_SHARING_VIOLATION); }
         // The chain whole before the name goes, so a corrupt or
         // cycling chain is a refusal with the file still there.
         if entry.cluster != 0 {
@@ -1819,6 +1823,7 @@ impl State {
         if source_count == 1 && account_short(&entry.short) {
             return Err("protected: the account file is never renamed");
         }
+        if self.path_has_flow_open(source) { return Err(super::FLOW_SHARING_VIOLATION); }
         let target_scan = self.scan_dir(target_parent, target_name)?;
         if target_scan.found.is_some() {
             return Err("that name already exists; nothing replaced");
@@ -2304,6 +2309,12 @@ impl State {
         guard_root_places(source, Door::Normal)?;
         guard_root_places(target, Door::Normal)?;
         let entry = state.lookup(source).ok_or("source not found")?;
+        if state.lookup(target).is_some_and(|dest| dest.location == entry.location) {
+            return Err("source and target are the same file");
+        }
+        if super::flow_sharing_conflict(source, super::FLOW_SHARE_READ, super::FLOW_SHARE_ALL) {
+            return Err(super::FLOW_SHARING_VIOLATION);
+        }
         if protected(&entry.info.name[..entry.info.name_len], Some(&entry.short))
             || account_short(&entry.short)
         {
@@ -2735,6 +2746,7 @@ impl State {
         to_trash: bool,
     ) -> Result<(FolderStats, Slot), &'static str> {
         let (root, _) = self.folder_root(source, from_trash)?;
+        if self.path_has_flow_open(source) { return Err(super::FLOW_SHARING_VIOLATION); }
         let (_, stats, deepest) = self.plan_tree(root.cluster, TreeUse::Move)?;
         self.folder_target(root.cluster, target, deepest, to_trash)?;
         Ok((stats, self.dotdot(root.cluster)?))
@@ -2742,6 +2754,7 @@ impl State {
 
     fn delete_folder_plan(&self, source: &[u8], trash: bool) -> Result<(usize, FolderStats), &'static str> {
         let (root, components) = self.folder_root(source, trash)?;
+        if self.path_has_flow_open(source) { return Err(super::FLOW_SHARING_VIOLATION); }
         let (count, stats, deepest) = self.plan_tree(root.cluster, TreeUse::Delete)?;
         if components + deepest > 8 {
             return Err("that folder is nested too deep to name whole; nothing deleted");
@@ -3135,6 +3148,7 @@ pub fn trash_check(path: &[u8]) -> Done {
     let state = state()?;
     trashable_path(path)?;
     let entry = state.lookup(path).ok_or("that file does not exist")?;
+    if state.path_has_flow_open(path) { return Err(super::FLOW_SHARING_VIOLATION); }
     if entry.info.directory {
         state.delete_folder_plan(path, false)?;
         state.dotdot(entry.cluster)?;

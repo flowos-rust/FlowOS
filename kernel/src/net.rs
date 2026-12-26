@@ -7,8 +7,9 @@
 //! polling only: the PCI interrupt is disabled, the card's interrupt
 //! mask is clear, and every wait is bounded.  On top of the rings sit
 //! Ethernet, ARP with a small expiring cache, IPv4, ICMP echo, UDP,
-//! a real DHCP discover/offer/request/ack exchange, and DNS A
-//! lookups, one blocking bidirectional TCP client stream, and plain
+//! a real DHCP discover/offer/request/ack exchange with lease timers,
+//! DNS A lookups including TCP retry on truncation, one blocking
+//! bidirectional TCP client stream, and plain
 //! HTTP/1.1 and verified HTTPS (https.rs) GETs on top of it.  Checksums are computed on the way out and verified on
 //! the way in, and every length a packet claims is checked against
 //! the bytes actually received before any of it is trusted.
@@ -17,8 +18,8 @@
 //! control, window scaling, SACK, out-of-order reassembly,
 //! IPv6, VLAN tags, multicast,
 //! fragmented IPv4 (incoming fragments are dropped, not reassembled,
-//! and we never send anything large enough to fragment), DHCP lease
-//! lease-timer renewal, and network interrupts. Cable reconnect does
+//! and we never send anything large enough to fragment), and network
+//! interrupts. Cable reconnect does
 //! run a fresh, nonblocking DHCP exchange. If DHCP fails the address stays
 //! zero; nothing here invents an IP address to look connected.
 //!
@@ -1760,6 +1761,7 @@ fn skip_name(message: &[u8], start: usize) -> Option<usize> {
 enum DnsReply {
     Address([u8; 4]),
     Refused(&'static str),
+    Truncated,
     NotOurs,
 }
 
@@ -1767,35 +1769,31 @@ enum DnsReply {
 /// query, the question we asked, then answers walked one by one --
 /// CNAMEs stepped over -- until an A record or the end.  A name
 /// error is reported as itself instead of being waited out.
-fn parse_dns(message: &[u8], id: u16) -> DnsReply {
-    if message.len() < 12 || be16(message, 0) != id {
+fn parse_dns(message: &[u8], query: &[u8]) -> DnsReply {
+    if message.len() < 12 || be16(message, 0) != be16(query, 0) {
         return DnsReply::NotOurs;
     }
     let flags = be16(message, 2);
-    if flags & 0x8000 == 0 || flags & 0x7800 != 0 {
-        return DnsReply::NotOurs; // not a response, or not a standard query
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 || be16(message, 4) != 1 {
+        return DnsReply::NotOurs; // not a response to our one standard question
+    }
+    // The first question has no earlier name to compress against. Match
+    // its entire wire form (QNAME, QTYPE and QCLASS), ignoring case.
+    let Some(question) = message.get(12..query.len()) else {
+        return DnsReply::NotOurs;
+    };
+    if !question.eq_ignore_ascii_case(&query[12..]) {
+        return DnsReply::NotOurs;
     }
     if flags & 0x0200 != 0 {
-        return DnsReply::Refused("the DNS answer was truncated; DNS over TCP is not here");
+        return DnsReply::Truncated;
     }
     match flags & 0xf {
         0 => {}
         3 => return DnsReply::Refused("DNS says that name does not exist"),
         _ => return DnsReply::Refused("the DNS server refused the question"),
     }
-    if be16(message, 4) != 1 {
-        return DnsReply::NotOurs;
-    }
-    let Some(question) = skip_name(message, 12) else {
-        return DnsReply::NotOurs;
-    };
-    if question + 4 > message.len()
-        || be16(message, question) != 1
-        || be16(message, question + 2) != 1
-    {
-        return DnsReply::NotOurs;
-    }
-    let mut at = question + 4;
+    let mut at = query.len();
     for _ in 0..be16(message, 6) {
         let Some(record) = skip_name(message, at) else {
             return DnsReply::NotOurs;
@@ -1822,9 +1820,9 @@ fn parse_dns(message: &[u8], id: u16) -> DnsReply {
     DnsReply::Refused("DNS answered without an IPv4 address")
 }
 
-/// One A lookup against the server DHCP named.  Asked twice over
-/// three seconds, because UDP owes nobody a delivery, and accepted
-/// only from that server, to our port, with our transaction id.
+/// One A lookup against the server DHCP named. Asked twice over
+/// three seconds if UDP is silent. Retry the same accepted question
+/// via TCP only when the matching datagram says it was truncated.
 pub fn dns_lookup(name: &[u8]) -> Result<[u8; 4], &'static str> {
     let Some(_claim) = claim() else {
         return Err("the network is busy");
@@ -1896,9 +1894,13 @@ pub fn dns_lookup(name: &[u8]) -> Result<[u8; 4], &'static str> {
                 if udp.source_port != 53 || udp.destination_port != port {
                     continue;
                 }
-                match parse_dns(&frame[udp.at..udp.at + udp.bytes], id) {
+                match parse_dns(&frame[udp.at..udp.at + udp.bytes], query) {
                     DnsReply::Address(ip) => return Ok(ip),
                     DnsReply::Refused(why) => return Err(why),
+                    DnsReply::Truncated => {
+                        serial::write(b"NET DNS truncated UDP reply; retrying by TCP\n");
+                        return dns_over_tcp(n, server, query);
+                    }
                     DnsReply::NotOurs => {}
                 }
             }
@@ -1909,6 +1911,46 @@ pub fn dns_lookup(name: &[u8]) -> Result<[u8; 4], &'static str> {
         }
     }
     Err("the DNS server did not answer")
+}
+
+/// RFC 1035 section 4.2.2: one TCP message prefixed by its two-byte
+/// network-order length. Bound both the response storage and the time
+/// for this one exchange; a peer cannot reset the clock by dribbling.
+fn dns_over_tcp(n: &mut Net, server: [u8; 4], query: &[u8]) -> Result<[u8; 4], &'static str> {
+    let mut request = [0; 514];
+    put16(&mut request, 0, query.len() as u16);
+    request[2..2 + query.len()].copy_from_slice(query);
+    let mut stream = tcp_connect(n, server, 53)?;
+    let deadline = ticks() + 500;
+    let result = (|| {
+        stream_write_until(n, &mut stream, &request[..2 + query.len()], deadline)?;
+        let mut len = [0; 2];
+        stream_read_exact_until(n, &mut stream, &mut len, deadline)?;
+        let len = u16::from_be_bytes(len) as usize;
+        let mut response = [0; 4096];
+        if len < 12 || len > response.len() {
+            return Err("DNS TCP reply length outside 12 to 4096 bytes");
+        }
+        stream_read_exact_until(n, &mut stream, &mut response[..len], deadline)?;
+        match parse_dns(&response[..len], query) {
+            DnsReply::Address(ip) => Ok(ip),
+            DnsReply::Refused(why) => Err(why),
+            DnsReply::Truncated => Err("the DNS TCP reply was truncated"),
+            DnsReply::NotOurs => Err("the DNS TCP reply did not match the question"),
+        }
+    })();
+    stream_close(n, &mut stream, result.is_err());
+    result
+}
+
+fn stream_read_exact_until(n: &mut Net, s: &mut TcpStream, mut out: &mut [u8],
+                           deadline: u64) -> Result<(), &'static str> {
+    while !out.is_empty() {
+        let count = stream_read_until(n, s, out, deadline)?;
+        if count == 0 { return Err("DNS TCP reply ended early"); }
+        out = &mut out[count..];
+    }
+    Ok(())
 }
 
 // ---- TCP client and HTTP ----------------------------------------------------
@@ -2214,6 +2256,12 @@ fn stream_poll(n: &mut Net, s: &mut TcpStream) -> Result<bool, &'static str> {
 /// FIN at exactly the bytes already drained, an error for silence
 /// or a reset, so a cut reply never looks like a whole one.
 fn stream_read(n: &mut Net, s: &mut TcpStream, out: &mut [u8]) -> Result<usize, &'static str> {
+    stream_read_until(n, s, out, ticks() + 1000)
+}
+
+fn stream_read_until(n: &mut Net, s: &mut TcpStream, out: &mut [u8],
+                     deadline: u64) -> Result<usize, &'static str> {
+    if ticks() >= deadline { return Err("the server stopped sending"); }
     if s.rx_at == s.rx_len && !s.eof {
         s.rx_at = 0;
         s.rx_len = 0;
@@ -2221,7 +2269,6 @@ fn stream_read(n: &mut Net, s: &mut TcpStream, out: &mut [u8]) -> Result<usize, 
             s.c.window = TCP_WINDOW;
             send_segment(n, &s.c, s.snd_nxt, TCP_ACK, &[], false); // the window reopened
         }
-        let deadline = ticks() + 1000;
         while s.rx_len == 0 && !s.eof {
             if ticks() >= deadline {
                 return Err("the server stopped sending");
@@ -2241,9 +2288,15 @@ fn stream_read(n: &mut Net, s: &mut TcpStream, out: &mut [u8]) -> Result<usize, 
 /// waited for is buffered by `stream_segment`, never dropped --
 /// that is what makes this a stream TLS can handshake over.
 fn stream_write(n: &mut Net, s: &mut TcpStream, bytes: &[u8]) -> Result<(), &'static str> {
+    stream_write_until(n, s, bytes, u64::MAX)
+}
+
+fn stream_write_until(n: &mut Net, s: &mut TcpStream, bytes: &[u8],
+                      until: u64) -> Result<(), &'static str> {
     let mut done = 0;
     while done < bytes.len() {
-        let deadline = ticks() + 1000;
+        if ticks() >= until { return Err("the TCP send deadline expired"); }
+        let deadline = (ticks() + 1000).min(until);
         while s.peer_window == 0 {
             if s.eof {
                 return Err("the server closed the connection while Flow was sending");
@@ -2264,7 +2317,7 @@ fn stream_write(n: &mut Net, s: &mut TcpStream, bytes: &[u8]) -> Result<(), &'st
         }
         s.snd_nxt = s.snd_nxt.wrapping_add(take as u32);
         let mut last_send = ticks();
-        let deadline = ticks() + 1000;
+        let deadline = (ticks() + 1000).min(until);
         while s.snd_una != s.snd_nxt {
             if ticks() >= deadline {
                 return Err("the server never acknowledged what Flow sent");

@@ -338,6 +338,7 @@ struct Net {
     carrier: bool,
     recovery: DhcpRecovery,
     dhcp_sequence: u32,
+    lease_clock: Option<LeaseClock>,
     retries: u8,
 }
 
@@ -371,6 +372,7 @@ static mut STATE: Net = Net {
     carrier: false,
     recovery: DhcpRecovery::Idle,
     dhcp_sequence: 0,
+    lease_clock: None,
     retries: 0,
 };
 
@@ -659,7 +661,7 @@ pub struct Status {
 pub fn status() -> Status {
     let n = state();
     let link = n.present && reg(n.mmio + STATUS) & STATUS_LU != 0;
-    let leased = link && n.carrier && n.dhcp;
+    let leased = link && n.carrier && n.dhcp && !lease_expired(n, ticks());
     Status {
         present: n.present,
         link,
@@ -847,6 +849,7 @@ fn cached(n: &Net, ip: [u8; 4]) -> Option<[u8; 6]> {
 }
 
 fn arp_packet(n: &mut Net, operation: u16, to_mac: [u8; 6], to_ip: [u8; 4]) -> bool {
+    if n.ip == [0; 4] || lease_expired(n, ticks()) { return false; }
     let mut frame = [0u8; 42];
     ethernet(n, &mut frame, to_mac, 0x0806);
     put16(&mut frame, 14, 1); // Ethernet
@@ -958,7 +961,9 @@ fn send_ipv4(
     protocol: u8,
     payload: &[u8],
 ) -> bool {
-    if payload.len() > MAX_IP - 20 {
+    if payload.len() > MAX_IP - 20
+        || (source != [0; 4] && (source != n.ip || lease_expired(n, ticks())))
+    {
         return false;
     }
     let mut frame = [0u8; MAX_FRAME];
@@ -1055,6 +1060,7 @@ fn send_udp(
 /// replied to with their own data.  Broadcast echo requests are not
 /// answered; being an amplifier is not a feature.
 fn handle_background(n: &mut Net, frame: &[u8]) {
+    lease_receive(n, frame);
     if frame.len() < 14 {
         return;
     }
@@ -1100,8 +1106,11 @@ pub fn poll() -> bool {
     if !n.present {
         return false;
     }
-    let was_leased = n.dhcp;
+    let previous = (n.ip, n.mask, n.gateway, n.dns, n.dhcp_server);
     let changed = observe_carrier(n);
+    if lease_expired(n, ticks()) {
+        lose_lease(n, b"NET DHCP lease expired; IPv4 cleared\n");
+    }
     for _ in 0..RX_COUNT * 2 {
         match receive(n) {
             Received::Empty => break,
@@ -1117,7 +1126,8 @@ pub fn poll() -> bool {
         }
     }
     recovery_poll(n);
-    changed || n.dhcp != was_leased
+    lease_poll(n);
+    changed || previous != (n.ip, n.mask, n.gateway, n.dns, n.dhcp_server)
 }
 
 // ---- DHCP -------------------------------------------------------------------
@@ -1129,6 +1139,9 @@ struct Lease {
     gateway: [u8; 4],
     dns: [u8; 4],
     server: [u8; 4],
+    duration: u32,
+    t1: u32,
+    t2: u32,
     kind: u8,
 }
 
@@ -1137,13 +1150,21 @@ fn valid_mask(mask: [u8; 4]) -> bool {
     value != 0 && (!value).wrapping_add(1).is_power_of_two()
 }
 
-fn dhcp_send(n: &mut Net, xid: u32, kind: u8, offer: Option<&Lease>) -> bool {
+fn dhcp_send(
+    n: &mut Net, xid: u32, kind: u8, offer: Option<&Lease>,
+    target: Option<([u8; 6], [u8; 4])>,
+) -> bool {
     let mut packet = [0u8; 320];
     packet[0] = 1; // request
     packet[1] = 1; // Ethernet
     packet[2] = 6;
     packet[4..8].copy_from_slice(&xid.to_be_bytes());
-    put16(&mut packet, 10, 0x8000); // answer by broadcast; we have no address yet
+    let source = if target.is_some() { n.ip } else { [0; 4] };
+    if source == [0; 4] {
+        put16(&mut packet, 10, 0x8000); // no usable address yet
+    } else {
+        packet[12..16].copy_from_slice(&source); // ciaddr for renew/rebind
+    }
     packet[28..34].copy_from_slice(&n.mac);
     packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
     let mut at = 240;
@@ -1158,18 +1179,11 @@ fn dhcp_send(n: &mut Net, xid: u32, kind: u8, offer: Option<&Lease>) -> bool {
         option(&mut packet, 50, &offer.ip); // the address we were offered
         option(&mut packet, 54, &offer.server); // and who offered it
     }
-    option(&mut packet, 55, &[1, 3, 6, 51]); // mask, router, DNS, lease
+    option(&mut packet, 55, &[1, 3, 6, 51, 58, 59]); // lease, T1, T2
     packet[at] = 255;
     at += 1;
-    send_udp(
-        n,
-        BROADCAST_MAC,
-        [0; 4],
-        BROADCAST_IP,
-        68,
-        67,
-        &packet[..at],
-    )
+    let (mac, ip) = target.unwrap_or((BROADCAST_MAC, BROADCAST_IP));
+    send_udp(n, mac, source, ip, 68, 67, &packet[..at])
 }
 
 /// One DHCP reply, checked against the transaction we started: our
@@ -1198,6 +1212,9 @@ fn parse_dhcp(n: &Net, frame: &[u8], xid: u32) -> Option<Lease> {
         gateway: [0; 4],
         dns: [0; 4],
         server: ip.source,
+        duration: 0,
+        t1: 0,
+        t2: 0,
         kind: 0,
     };
     let mut at = 240;
@@ -1220,6 +1237,14 @@ fn parse_dhcp(n: &Net, frame: &[u8], xid: u32) -> Option<Lease> {
             3 if length >= 4 => lease.gateway.copy_from_slice(&value[..4]),
             6 if length >= 4 => lease.dns.copy_from_slice(&value[..4]),
             54 if length == 4 => lease.server.copy_from_slice(value),
+            51 | 58 | 59 => {
+                let seconds = u32::from_be_bytes(value.try_into().ok()?);
+                match code {
+                    51 => lease.duration = seconds,
+                    58 => lease.t1 = seconds,
+                    _ => lease.t2 = seconds,
+                }
+            }
             _ => {}
         }
     }
@@ -1227,6 +1252,7 @@ fn parse_dhcp(n: &Net, frame: &[u8], xid: u32) -> Option<Lease> {
     // there for a malformed offer, or a NAK for an address to install.
     if !matches!(lease.kind, 2 | 5 | 6)
         || (lease.kind != 6 && !unicast_ipv4(lease.ip))
+        || (lease.kind == 5 && lease.duration == 0)
         || !unicast_ipv4(lease.server)
         || (lease.mask != [0; 4] && !valid_mask(lease.mask))
     {
@@ -1259,7 +1285,7 @@ enum DhcpRecovery {
     Idle,
     RetryAt(u64),
     Offer { xid: u32, until: u64 },
-    Ack { xid: u32, offer: Lease, until: u64 },
+    Ack { xid: u32, offer: Lease, requested: u64, until: u64 },
 }
 
 fn clear_lease(n: &mut Net) {
@@ -1268,6 +1294,7 @@ fn clear_lease(n: &mut Net) {
     n.gateway = [0; 4];
     n.dns = [0; 4];
     n.dhcp = false;
+    n.lease_clock = None;
     n.dhcp_server = [0; 4];
     n.arp = [NO_ENTRY; 8];
     n.arp_next = 0;
@@ -1300,7 +1327,7 @@ fn next_dhcp_xid(n: &mut Net) -> u32 {
         ^ n.dhcp_sequence.wrapping_mul(0x9e37_79b9)
 }
 
-fn install_lease(n: &mut Net, offer: Lease, ack: Lease) {
+fn install_lease(n: &mut Net, offer: Lease, ack: Lease, requested: u64) {
     clear_lease(n);
     n.ip = ack.ip;
     n.mask = if ack.mask != [0; 4] { ack.mask } else { offer.mask };
@@ -1308,8 +1335,107 @@ fn install_lease(n: &mut Net, offer: Lease, ack: Lease) {
     n.dns = if ack.dns != [0; 4] { ack.dns } else { offer.dns };
     n.dhcp = true;
     n.dhcp_server = ack.server;
+    n.lease_clock = make_lease_clock(ack, requested);
     n.retries = 0;
     n.recovery = DhcpRecovery::Idle;
+}
+
+// RFC 2131 §4.4.5: unicast at T1, broadcast at T2, no use past
+// expiration. Keep the first send time for the current transaction.
+#[derive(Clone, Copy)]
+struct LeaseClock {
+    retry_at: u64,
+    t2: u64,
+    expires: u64,
+    rebinding: bool,
+    transaction: Option<(u32, u64)>,
+}
+
+fn make_lease_clock(ack: Lease, requested: u64) -> Option<LeaseClock> {
+    if ack.duration == u32::MAX { return None; } // DHCP's infinite lease
+    let ticks = u64::from(ack.duration) * 100;
+    let mut t1 = u64::from(ack.t1) * 100;
+    let mut t2 = u64::from(ack.t2) * 100;
+    if t1 == 0 { t1 = ticks / 2; }
+    if t2 == 0 { t2 = ticks * 7 / 8; }
+    if t1 >= t2 || t2 >= ticks {
+        (t1, t2) = (ticks / 2, ticks * 7 / 8);
+    }
+    Some(LeaseClock {
+        retry_at: requested + t1, t2: requested + t2, expires: requested + ticks,
+        rebinding: false, transaction: None,
+    })
+}
+
+fn dhcp_reply_expired(ack: Lease, requested: u64) -> bool {
+    make_lease_clock(ack, requested).is_some_and(|clock| ticks() >= clock.expires)
+}
+
+fn lease_expired(n: &Net, now: u64) -> bool {
+    n.lease_clock.is_some_and(|clock| now >= clock.expires)
+}
+
+fn lose_lease(n: &mut Net, notice: &[u8]) {
+    clear_lease(n);
+    n.retries = 0;
+    n.recovery = DhcpRecovery::RetryAt(ticks());
+    serial::write(notice);
+}
+
+fn lease_receive(n: &mut Net, frame: &[u8]) {
+    let Some(clock) = n.lease_clock else { return; };
+    let Some((xid, requested)) = clock.transaction else { return; };
+    let now = ticks();
+    if now >= clock.expires || (!clock.rebinding && now >= clock.t2) { return; }
+    let Some(reply) = parse_dhcp(n, frame, xid) else { return; };
+    if (!clock.rebinding && reply.server != n.dhcp_server) || reg(n.mmio + STATUS) & STATUS_LU == 0 {
+        return;
+    }
+    if reply.kind == 6 {
+        lose_lease(n, b"NET DHCP lease rejected; IPv4 cleared\n");
+    } else if reply.kind == 5 && reply.ip == n.ip && !dhcp_reply_expired(reply, requested) {
+        let old = Lease { mask: n.mask, gateway: n.gateway, dns: n.dns, ..reply };
+        install_lease(n, old, reply, requested);
+        serial::write(if clock.rebinding { b"NET DHCP lease rebound\n" } else { b"NET DHCP lease renewed\n" });
+    }
+}
+
+fn lease_poll(n: &mut Net) {
+    let Some(mut clock) = n.lease_clock else { return; };
+    let now = ticks();
+    if !n.carrier || now >= clock.expires { return; }
+    if !clock.rebinding && now >= clock.t2 {
+        clock.rebinding = true;
+        clock.retry_at = now;
+        clock.transaction = None;
+    }
+    if now < clock.retry_at { return; }
+    let target = if clock.rebinding {
+        Some((BROADCAST_MAC, BROADCAST_IP))
+    } else if let Ok(hop) = next_hop(n, n.dhcp_server) {
+        if let Some(mac) = cached(n, hop) {
+            Some((mac, n.dhcp_server))
+        } else {
+            arp_packet(n, 1, BROADCAST_MAC, hop);
+            None
+        }
+    } else {
+        None
+    };
+    let boundary = if clock.rebinding { clock.expires } else { clock.t2 };
+    if let Some(target) = target {
+        let (xid, requested) = clock.transaction.unwrap_or_else(|| (next_dhcp_xid(n), now));
+        if dhcp_send(n, xid, 3, None, Some(target)) {
+            clock.transaction = Some((xid, requested));
+            clock.retry_at = (now + ((boundary - now) / 2).max(6000)).min(boundary);
+        } else {
+            clock.retry_at = (now + 100).min(boundary);
+        }
+    } else {
+        // ARP will be handled by normal RX; never wait on it here.
+        clock.retry_at = (now + 100).min(boundary);
+    }
+    n.lease_clock = Some(clock);
 }
 
 fn recovery_receive(n: &mut Net, frame: &[u8]) {
@@ -1318,20 +1444,21 @@ fn recovery_receive(n: &mut Net, frame: &[u8]) {
             let Some(offer) = parse_dhcp(n, frame, xid).filter(|lease| lease.kind == 2) else {
                 return;
             };
-            n.recovery = if dhcp_send(n, xid, 3, Some(&offer)) {
-                DhcpRecovery::Ack { xid, offer, until: ticks() + DHCP_REPLY_WAIT }
+            let requested = ticks();
+            n.recovery = if dhcp_send(n, xid, 3, Some(&offer), None) {
+                DhcpRecovery::Ack { xid, offer, requested, until: requested + DHCP_REPLY_WAIT }
             } else {
                 delay_recovery(n, ticks())
             };
         }
-        DhcpRecovery::Ack { xid, offer, until } if ticks() < until => {
+        DhcpRecovery::Ack { xid, offer, requested, until } if ticks() < until => {
             let Some(reply) = parse_dhcp(n, frame, xid).filter(|lease| lease.server == offer.server) else {
                 return;
             };
-            if reply.kind == 5 && reply.ip == offer.ip {
+            if reply.kind == 5 && reply.ip == offer.ip && !dhcp_reply_expired(reply, requested) {
                 // Carrier may have dropped while DMA was delivering the ACK.
                 if reg(n.mmio + STATUS) & STATUS_LU == 0 { return; }
-                install_lease(n, offer, reply);
+                install_lease(n, offer, reply, requested);
                 serial::write(b"NET DHCP reconnected ");
                 log_ip(n.ip);
                 serial::write(b"\n");
@@ -1349,7 +1476,7 @@ fn recovery_poll(n: &mut Net) {
     match n.recovery {
         DhcpRecovery::RetryAt(at) if now >= at => {
             let xid = next_dhcp_xid(n);
-            n.recovery = if dhcp_send(n, xid, 1, None) {
+            n.recovery = if dhcp_send(n, xid, 1, None, None) {
                 DhcpRecovery::Offer { xid, until: ticks() + DHCP_REPLY_WAIT }
             } else {
                 delay_recovery(n, ticks())
@@ -1399,19 +1526,21 @@ fn dhcp_wait(n: &mut Net, xid: u32, wanted: u8) -> DhcpWait {
 fn dhcp(n: &mut Net) -> bool {
     let xid = next_dhcp_xid(n);
     for _ in 0..3 {
-        if !dhcp_send(n, xid, 1, None) {
+        if !dhcp_send(n, xid, 1, None, None) {
             return false; // the card itself would not transmit
         }
         let DhcpWait::Reply(offer) = dhcp_wait(n, xid, 2) else {
             continue;
         };
         for _ in 0..3 {
-            if !dhcp_send(n, xid, 3, Some(&offer)) {
+            let requested = ticks();
+            if !dhcp_send(n, xid, 3, Some(&offer), None) {
                 return false;
             }
             match dhcp_wait(n, xid, 5) {
-                DhcpWait::Reply(ack) if ack.ip == offer.ip && ack.server == offer.server => {
-                    install_lease(n, offer, ack);
+                DhcpWait::Reply(ack) if ack.ip == offer.ip && ack.server == offer.server
+                    && !dhcp_reply_expired(ack, requested) => {
+                    install_lease(n, offer, ack, requested);
                     return true;
                 }
                 DhcpWait::Reply(_) | DhcpWait::Refused => break,
@@ -1426,7 +1555,7 @@ fn dhcp(n: &mut Net) -> bool {
 /// boot ran, under the same one-ring-user claim.  Only an ack changes
 /// the address, so a silent server leaves the old lease in place and
 /// the error says so.  It blocks the desktop task while it waits,
-/// exactly as ping and HTTP do; there is no background lease timer.
+/// exactly as ping and HTTP do. Normal timed renewals do not wait.
 pub fn dhcp_renew() -> Result<(), &'static str> {
     let Some(_claim) = claim() else {
         return Err("network busy; try again");
@@ -1451,10 +1580,11 @@ pub fn dhcp_renew() -> Result<(), &'static str> {
         serial::num(n.tx);
         serial::write(b"\n");
         Ok(())
-    } else if n.dhcp {
+    } else if n.dhcp && !lease_expired(n, ticks()) {
         serial::write(b"NET DHCP renew got no ack; old address kept\n");
         Err("no DHCP ack; old address kept")
     } else {
+        clear_lease(n);
         n.recovery = delay_recovery(n, ticks());
         serial::write(b"NET DHCP renew got no ack; no address\n");
         Err("no DHCP ack; no address")
@@ -1468,7 +1598,7 @@ fn ready(n: &Net) -> Result<(), &'static str> {
         Err("no network device")
     } else if reg(n.mmio + STATUS) & STATUS_LU == 0 {
         Err("network link is down")
-    } else if !n.carrier || n.ip == [0; 4] {
+    } else if !n.carrier || n.ip == [0; 4] || lease_expired(n, ticks()) {
         Err("no DHCP address yet")
     } else {
         Ok(())

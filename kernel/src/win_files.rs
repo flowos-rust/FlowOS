@@ -1290,6 +1290,15 @@ fn sh_get_file_info(process: usize, state: &mut State, a: &[u64; 12], wide: bool
     }
 }
 
+const NT_USE_FILE_POINTER: i64 = -2;
+const NT_WRITE_TO_END: i64 = -1;
+
+fn nt_io_offset(process: usize, pointer: u64) -> Option<i64> {
+    if pointer == 0 { return Some(NT_USE_FILE_POINTER); }
+    let mut bytes = [0u8; 8];
+    copy_from_user(process, pointer, &mut bytes).then_some(i64::from_le_bytes(bytes))
+}
+
 /// Synchronous buffered reads on ordinary FLOWDATA files. Native event,
 /// APC, and asynchronous modes are not routed through a synchronous read.
 fn nt_read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
@@ -1301,7 +1310,6 @@ fn nt_read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     const STATUS_FILE_LOCK_CONFLICT: u64 = 0xc000_0054;
     const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
     const STATUS_IO_DEVICE_ERROR: u64 = 0xc000_0185;
-    const USE_FILE_POINTER: i64 = -2;
     let Some(slot) = find_file(state, a[0]) else {
         if find_volume_handle(state, a[0]).is_some() { return STATUS_ACCESS_DENIED; }
         if find_named_pipe(process, a[0]).is_some() { return STATUS_NOT_SUPPORTED; }
@@ -1322,16 +1330,11 @@ fn nt_read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
         return STATUS_ACCESS_VIOLATION;
     }
     if io_ranges_overlap(iosb, 16, buffer, wanted as u64) { return STATUS_INVALID_PARAMETER; }
-    let start = if a[7] == 0 {
-        file.position
-    } else {
-        let mut offset = [0; 8];
-        if !copy_from_user(process, a[7], &mut offset) { return STATUS_ACCESS_VIOLATION; }
-        match i64::from_le_bytes(offset) {
-            USE_FILE_POINTER => file.position,
-            explicit if explicit >= 0 => explicit as usize,
-            _ => return STATUS_INVALID_PARAMETER,
-        }
+    let start = match nt_io_offset(process, a[7]) {
+        None => return STATUS_ACCESS_VIOLATION,
+        Some(NT_USE_FILE_POINTER) => file.position,
+        Some(explicit) if explicit >= 0 => explicit as usize,
+        _ => return STATUS_INVALID_PARAMETER,
     };
     if !refresh_file(state, slot) { return STATUS_ACCESS_DENIED; }
     let n = wanted.min(state.files[slot].size.saturating_sub(start));
@@ -1360,4 +1363,73 @@ fn nt_read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     result[8..].copy_from_slice(&(n as u64).to_le_bytes());
     let _ = copy_to_user(process, iosb, &result);
     status
+}
+
+/// A single guarded on-disk write on an already-open synchronous file.
+/// Native arguments cannot create a new handle or widen its write rights.
+fn nt_write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_ACCESS_DENIED: u64 = 0xc000_0022;
+    const STATUS_OBJECT_NAME_NOT_FOUND: u64 = 0xc000_0034;
+    const STATUS_FILE_LOCK_CONFLICT: u64 = 0xc000_0054;
+    const STATUS_DISK_FULL: u64 = 0xc000_007f;
+    const STATUS_MEDIA_WRITE_PROTECTED: u64 = 0xc000_00a2;
+    const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
+    const STATUS_IO_DEVICE_ERROR: u64 = 0xc000_0185;
+    let Some(slot) = find_file(state, a[0]) else {
+        if find_volume_handle(state, a[0]).is_some() { return STATUS_ACCESS_DENIED; }
+        if find_named_pipe(process, a[0]).is_some() { return STATUS_NOT_SUPPORTED; }
+        return STATUS_INVALID_HANDLE;
+    };
+    let file = state.files[slot];
+    if !file.writable { return STATUS_ACCESS_DENIED; }
+    if file.overlapped || file.drive != DRIVE_C || a[1] != 0 || a[2] != 0 || a[3] != 0 || a[8] != 0 {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if !storage::writable() { return STATUS_MEDIA_WRITE_PROTECTED; }
+    let (iosb, buffer, wanted) = (a[4], a[5], a[6] as u32 as usize);
+    if wanted > FILE_CHUNK { return STATUS_NOT_SUPPORTED; }
+    if !user_write_range(process, iosb, 16) || (wanted != 0 && !user_range(process, buffer, wanted as u64)) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(iosb, 16, buffer, wanted as u64) { return STATUS_INVALID_PARAMETER; }
+    let offset = if file.append { Some(NT_WRITE_TO_END) } else { nt_io_offset(process, a[7]) };
+    if !refresh_file(state, slot) { return STATUS_OBJECT_NAME_NOT_FOUND; }
+    let size = state.files[slot].size;
+    let start = match offset {
+        None => return STATUS_ACCESS_VIOLATION,
+        Some(NT_USE_FILE_POINTER) => file.position,
+        Some(NT_WRITE_TO_END) => size,
+        Some(explicit) if explicit >= 0 => explicit as usize,
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    if wanted != 0 {
+        // The FAT writer validates the entire old chain. Limit file size
+        // as well as transfer length, and don't stretch a gap at all.
+        let Some(end) = start.checked_add(wanted).filter(|&end| end as u64 <= OVERLAPPED_READ_WINDOW) else {
+            return STATUS_NOT_SUPPORTED;
+        };
+        if start > size || size as u64 > OVERLAPPED_READ_WINDOW { return STATUS_NOT_SUPPORTED; }
+        let path = &file.path[..file.path_len];
+        if file_range_conflict(process, a[0], path, start as u64, wanted as u64, true) {
+            return STATUS_FILE_LOCK_CONFLICT;
+        }
+        let scratch = unsafe { &mut *ptr::addr_of_mut!(SCRATCH) };
+        if !copy_from_user(process, buffer, &mut scratch[..wanted]) { return STATUS_ACCESS_VIOLATION; }
+        match storage::write_at(path, start, &scratch[..wanted]) {
+            Ok(n) if n == wanted => {},
+            Err(why) if why.starts_with("protected:") => return STATUS_ACCESS_DENIED,
+            Err("that file does not exist") => return STATUS_OBJECT_NAME_NOT_FOUND,
+            Err("the disk is full") => return STATUS_DISK_FULL,
+            _ => return STATUS_IO_DEVICE_ERROR,
+        }
+        state.files[slot].position = end;
+        state.files[slot].size = size.max(end);
+    }
+    let mut result = [0u8; 16];
+    result[8..].copy_from_slice(&(wanted as u64).to_le_bytes());
+    let _ = copy_to_user(process, iosb, &result);
+    0
 }

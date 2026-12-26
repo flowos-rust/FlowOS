@@ -19962,6 +19962,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 901 { return nt_query_object(process, state, &a); }
     if operation == 902 { return nt_query_system_information(process, &a); }
     if operation == 903 { return wait_named_pipe_w(process, state, a[0], a[1] as u32); }
+    if operation == 904 { return nt_create_named_pipe_file(process, &wide); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

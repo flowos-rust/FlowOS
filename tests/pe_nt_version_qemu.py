@@ -145,7 +145,7 @@ def fixture(folder):
          b'GetProcAddress', b'SetLastError', b'GetLastError'), ntdll=(b'RtlGetVersion',))
 
 
-def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None, ram_mib=768):
+def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None, ram_mib=768, prepare_disk=None):
     cli = argparse.ArgumentParser(description=description)
     cli.add_argument('--kernel', type=Path, default=DEFAULT_KERNEL)
     cli.add_argument('--firmware', type=Path)
@@ -162,6 +162,8 @@ def run_fixture(make_fixture, exe, receipt, description, *, rtc_base=None, ram_m
         if isinstance(fixtures, Path):
             fixtures = (fixtures,)
         disk = build_disk(tmp, kernel, *fixtures)
+        if prepare_disk is not None:
+            prepare_disk(tmp, disk)
         vars_copy = tmp / 'vars.fd'
         shutil.copyfile(fw_vars, vars_copy)
         command = ['qemu-system-x86_64']

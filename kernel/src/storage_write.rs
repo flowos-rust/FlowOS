@@ -2817,6 +2817,15 @@ pub fn flowdata_space_geometry() -> Result<(u32, u32, u32), &'static str> {
     Ok((free, state.fat.clusters, state.fat.sectors_per_cluster as u32))
 }
 
+/// The native disk-space syscall cannot hold the interrupt gate
+/// through an arbitrarily large FAT scan. No FSInfo hint is passed
+/// off as an exact count when the mounted FAT exceeds the work budget.
+pub fn bounded_flowdata_space_geometry(max_clusters: u32) -> Result<Option<(u32, u32, u32)>, &'static str> {
+    let state = state()?;
+    if !state.fat.flowdata || state.fat.clusters > max_clusters { return Ok(None); }
+    flowdata_space_geometry().map(Some)
+}
+
 /// Copy a folder and everything inside it through the same guarded
 /// writer as every single file, after the whole tree and the room
 /// for it were checked.  A disk failure inside the writes can leave

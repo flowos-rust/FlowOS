@@ -280,22 +280,25 @@ enum WaitTarget {
     Change(usize),
 }
 
-fn wait_target(state: &State, handle: u64) -> Option<WaitTarget> {
+fn wait_target(state: &State, handle: u64) -> Result<WaitTarget, u32> {
     if let Some(slot) = find_thread(state, handle) {
-        return Some(WaitTarget::Thread(slot));
+        return Ok(WaitTarget::Thread(slot));
     }
     for thread in [false, true] {
         if let Some(record) = find_child(state, handle, thread) {
-            return Some(WaitTarget::Child(record, thread));
+            if !thread && state.children[record].process_access & PROCESS_SYNCHRONIZE == 0 {
+                return Err(ERROR_ACCESS_DENIED);
+            }
+            return Ok(WaitTarget::Child(record, thread));
         }
     }
     if let Some(slot) = find_watch(state, handle) {
-        return Some(WaitTarget::Change(slot));
+        return Ok(WaitTarget::Change(slot));
     }
     if let Some(slot) = find_file(state, handle).filter(|&slot| state.files[slot].overlapped) {
-        return Some(WaitTarget::File(slot));
+        return Ok(WaitTarget::File(slot));
     }
-    sync_object_of(state, handle).map(WaitTarget::Sync)
+    sync_object_of(state, handle).map(WaitTarget::Sync).ok_or(ERROR_INVALID_HANDLE)
 }
 
 /// Would acquiring this target succeed right now, given the
@@ -441,10 +444,10 @@ fn wait_for_objects(
     let mut targets = [WaitTarget::Thread(0); 16];
     for (i, &handle) in handles.iter().enumerate() {
         match wait_target(state, handle) {
-            Some(target) => targets[i] = target,
-            None => {
+            Ok(target) => targets[i] = target,
+            Err(error) => {
                 state.waits[me] = NO_WAIT;
-                return fail(state, ERROR_INVALID_HANDLE, WAIT_FAILED);
+                return fail(state, error, WAIT_FAILED);
             }
         }
     }

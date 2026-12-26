@@ -19773,6 +19773,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     }
     if operation == 884 { return create_named_pipe(process, state, &a); }
     if operation == 885 { return connect_named_pipe(process, state, &a); }
+    if operation == 886 { return open_process(state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

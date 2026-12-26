@@ -539,6 +539,38 @@ fn get_file_information_by_handle_ex(process: usize, state: &mut State, a: &[u64
     1
 }
 
+/// The Win32 BY_HANDLE_FILE_INFORMATION layout is 52 bytes. Its file
+/// index is an opaque ID within the volume, not the data's position.
+fn get_file_information_by_handle(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let file = &state.files[slot];
+    if file.drive != DRIVE_C || !storage::flowdata_mounted() {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut result = [0u8; 52];
+    if !user_write_range(process, a[1], result.len()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let Some((info, serial, id)) = storage::flowdata_regular_file_identity(&file.path[..file.path_len]) else {
+        return fail(state, ERROR_ACCESS_DENIED, 0);
+    };
+    result[..4].copy_from_slice(&windows_fat_attributes(info.attributes).to_le_bytes());
+    for (chunk, time) in result[4..28].chunks_exact_mut(8).zip(fat_entry_filetimes(&info)) {
+        chunk.copy_from_slice(&time.to_le_bytes());
+    }
+    result[28..32].copy_from_slice(&serial.to_le_bytes());
+    // The upper DWORD of the logical size is zero on FAT32.
+    result[36..40].copy_from_slice(&info.size.to_le_bytes());
+    result[40..44].copy_from_slice(&1u32.to_le_bytes()); // FAT has no hard links
+    result[44..48].copy_from_slice(&((id >> 32) as u32).to_le_bytes());
+    result[48..52].copy_from_slice(&(id as u32).to_le_bytes());
+    if !copy_to_user(process, a[1], &result) { return fail(state, ERROR_NOACCESS, 0); }
+    state.last_error = 0;
+    1
+}
+
 /// GetFileExInfoStandard: a 36-byte WIN32_FILE_ATTRIBUTE_DATA.
 /// Read the timestamps stored in the same FAT entry as the size, not
 /// clock guesses or a copy of the last write time in every field.
@@ -1509,10 +1541,18 @@ fn volume_information(process: usize, state: &mut State, a: &[u64; 12], wide: bo
                 && copy_to_user(process, at + take as u64, &[0])
         }
     };
+    let serial = if drive == b'C' && a[3] != 0 {
+        let Some(serial) = storage::flowdata_volume_serial() else {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        };
+        serial
+    } else {
+        0x464c_4f57 // Existing D: behavior; this FAT change does not implement NTFS serials.
+    };
     if !put_text(a[1], a[2], label) || !put_text(a[6], a[7], fs_name) {
         return fail(state, ERROR_NOACCESS, 0);
     }
-    if !put_dword(process, a[3], 0x464c_4f57)
+    if !put_dword(process, a[3], serial)
         || !put_dword(process, a[4], max_component)
         || !put_dword(process, a[5], flags)
     {

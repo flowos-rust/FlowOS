@@ -623,6 +623,7 @@ struct Fat {
     fat_start: u64,
     data_start: u64,
     root_cluster: u32,
+    volume_serial: u32,
     clusters: u32,
     /// Write bounds and bookkeeping (storage_write.rs).
     partition_start: u64,
@@ -912,6 +913,7 @@ fn probe_fat(disk: &Disk, partition: Partition) -> Option<Fat> {
         fat_start,
         data_start,
         root_cluster,
+        volume_serial: le32(b, 67),
         clusters,
         partition_start: partition.start,
         total_sectors: total,
@@ -1341,6 +1343,26 @@ pub fn path_entry_info(path: &[u8]) -> Option<FileInfo> {
         return None;
     }
     Some(unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?.info)
+}
+
+/// The FAT32 BPB volume ID, not the disk controller's device serial.
+pub(crate) fn flowdata_volume_serial() -> Option<u32> {
+    let state = unsafe { (*ptr::addr_of!(STATE)).as_ref()? };
+    state.fat.flowdata.then_some(state.fat.volume_serial)
+}
+
+/// A live file's opaque ID follows its short entry slot, not its name
+/// or its data cluster (which can be zero, or change as the file grows).
+/// Open handles pin the entry. An ID can be reused after deletion.
+pub(crate) fn flowdata_regular_file_identity(path: &[u8]) -> Option<(FileInfo, u32, u64)> {
+    if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
+        return None;
+    }
+    let state = unsafe { (*ptr::addr_of!(STATE)).as_ref()? };
+    if !state.fat.flowdata { return None; }
+    let entry = state.lookup(path).filter(|entry| !entry.info.directory)?;
+    let (cluster, offset) = entry.location;
+    Some((entry.info, state.fat.volume_serial, u64::from(cluster) << 32 | u64::from(offset)))
 }
 
 /// The actual FAT allocation, not the logical EOF rounded to a cluster.

@@ -244,6 +244,32 @@ fn named_pipe_io(process: usize, state: &mut State, a: &[u64; 12], which: (usize
     1
 }
 
+// Byte-mode peek snapshots the real receive buffer without consuming it.
+fn peek_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const ERROR_BAD_PIPE: u32 = 230;
+    let Some((i, side)) = find_named_pipe(process, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let pipe = &pipes()[i];
+    if pipe.ends[side].unwrap().access & 1 == 0 { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    if !pipe.joined { return fail(state, ERROR_BAD_PIPE, 0); }
+    let buf = &pipe.read_buf[side];
+    if buf.len == 0 && pipe.ends[1 - side].is_none() { return fail(state, PIPE_BROKEN, 0); }
+    let n = if a[1] == 0 { 0 } else { (a[2] as u32 as usize).min(buf.len) };
+    if !a[3..6].iter().all(|&out| dword_ok(process, out))
+        || (n != 0 && !user_write_range(process, a[1], n))
+    {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if n != 0 && !copy_to_user(process, a[1], &buf.bytes[..n]) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let _ = put_dword(process, a[3], n as u32);
+    let _ = put_dword(process, a[4], buf.len as u32);
+    let _ = put_dword(process, a[5], 0); // there are no message boundaries in byte mode
+    1
+}
+
 // Native creation for one synchronous local byte-stream server instance.
 // Parse the actual x64 counted-name ABI and keep it out of the FAT namespace.
 fn nt_create_named_pipe_file(process: usize, a: &[u64; 16]) -> u64 {

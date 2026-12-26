@@ -42,6 +42,7 @@ pub use write::{
     copy_file, copy_folder, create_dir, delete_account, delete_file, delete_folder, file_size,
     flush_writes, folder_copy_check, folder_delete_check, folder_move_check, free_space, rename,
     bounded_flowdata_space_geometry, flowdata_space_geometry, set_file_attributes,
+    set_file_times, FatTimestamp,
     archive_destination, archive_folder_entries, archive_target_free, ArchiveSource,
     NO_ARCHIVE_SOURCE, read_archive_source, write_new_file, write_recording,
     store_install, store_remove, validate_new_name, trash_check, trash_delete, trash_empty, trash_file, trash_list,
@@ -824,9 +825,10 @@ fn flow_open() -> &'static mut [Option<FlowOpen>; FLOW_OPEN_SLOTS] {
 pub(crate) fn release_flow_open(slot: usize) { flow_open()[slot] = None; }
 
 pub(crate) fn flow_sharing_conflict(path: &[u8], requested: u8, shared: u8) -> bool {
-    if flow_open().iter().all(Option::is_none) { return false; }
+    // Attribute-only opens pin the entry but do not participate in data sharing.
+    if requested == 0 || flow_open().iter().all(Option::is_none) { return false; }
     let Some(file) = file_range_id(path) else { return false; };
-    flow_open().iter().flatten().any(|other| other.file == file && (
+    flow_open().iter().flatten().any(|other| other.file == file && other.access != 0 && (
         requested & !other.share != 0 || other.access & !shared != 0
     ))
 }

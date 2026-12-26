@@ -1,7 +1,117 @@
-//! Bounded LZNT1 expansion (MS-XCA sections 2.5 and 3.3).
+//! Bounded LZNT1 encoding and expansion (MS-XCA sections 2.5 and 3.3).
 //! The caller supplies scratch output and decides when to publish it.
 
 pub(crate) const CHUNK: usize = 4096;
+// Match the Windows standard-engine allocation; the last bytes are reserved.
+pub(crate) const STANDARD_WORKSPACE: usize = 0x8010;
+const HASH_BUCKETS: usize = 8192;
+const PREV_OFFSET: usize = HASH_BUCKETS * 2;
+const MAX_CHAIN: usize = 32;
+
+fn length_bits(at: usize) -> usize {
+    let mut bits = 12;
+    let mut previous = at.saturating_sub(1);
+    while previous >= 16 {
+        bits -= 1;
+        previous >>= 1;
+    }
+    bits
+}
+
+fn slot(work: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([work[offset], work[offset + 1]])
+}
+fn set_slot(work: &mut [u8], offset: usize, value: u16) {
+    work[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+fn hash(src: &[u8], at: usize) -> usize {
+    let key = u32::from_le_bytes([src[at], src[at + 1], src[at + 2], 0]);
+    (key.wrapping_mul(0x9e37_79b1) >> 19) as usize
+}
+fn remember(src: &[u8], at: usize, work: &mut [u8]) {
+    if at + 3 > src.len() { return; }
+    let head = hash(src, at) * 2;
+    let previous = slot(work, head);
+    set_slot(work, PREV_OFFSET + at * 2, previous);
+    set_slot(work, head, at as u16 + 1); // 0 is an empty bucket
+}
+
+fn token(src: &[u8], at: usize, work: &[u8]) -> Option<(u16, usize)> {
+    if at == 0 || at + 3 > src.len() { return None; }
+    let bits = length_bits(at);
+    let max_distance = 1 << (16 - bits);
+    let max_length = (src.len() - at).min((1 << bits) + 2);
+    let mut next = slot(work, hash(src, at) * 2);
+    let mut best_length = 2;
+    let mut best_distance = 0;
+    for _ in 0..MAX_CHAIN {
+        if next == 0 { break; }
+        let prior = usize::from(next - 1);
+        let distance = at - prior;
+        if distance > max_distance { break; } // every older entry is farther away
+        if src[prior..prior + 3] == src[at..at + 3] {
+            let mut count = 3;
+            while count < max_length && src[prior + count] == src[at + count] { count += 1; }
+            if count > best_length {
+                best_length = count;
+                best_distance = distance;
+                if count == max_length { break; }
+            }
+        }
+        next = slot(work, PREV_OFFSET + prior * 2);
+    }
+    (best_length >= 3).then(|| (((best_distance - 1) << bits | (best_length - 3)) as u16, best_length))
+}
+
+fn compress_chunk(src: &[u8], packed: &mut [u8], work: &mut [u8]) -> Option<usize> {
+    work[..PREV_OFFSET].fill(0);
+    let (mut read, mut write) = (0, 0);
+    while read < src.len() {
+        let flags_at = write;
+        let mut flags = 0u8;
+        write += 1;
+        for bit in 0..8 {
+            if read == src.len() { break; }
+            let count = if let Some((code, count)) = token(src, read, work) {
+                packed.get_mut(write..write + 2)?.copy_from_slice(&code.to_le_bytes());
+                write += 2;
+                flags |= 1 << bit;
+                count
+            } else {
+                *packed.get_mut(write)? = src[read];
+                write += 1;
+                1
+            };
+            for position in read..read + count { remember(src, position, work); }
+            read += count;
+        }
+        *packed.get_mut(flags_at)? = flags;
+    }
+    Some(write)
+}
+
+pub(crate) fn compress(input: &[u8], output: &mut [u8], work: &mut [u8], temporary: &mut [u8; CHUNK]) -> Option<usize> {
+    if work.len() < STANDARD_WORKSPACE { return None; }
+    if input.is_empty() {
+        output.get_mut(..2)?.fill(0);
+        return Some(2);
+    }
+    let mut end = 0;
+    for chunk in input.chunks(CHUNK) {
+        let matched = compress_chunk(chunk, &mut temporary[..chunk.len()], work);
+        let (flags, body): (u16, &[u8]) = match matched {
+            Some(n) if n < chunk.len() => (0xb000, &temporary[..n]),
+            _ => (0x3000, chunk),
+        };
+        let header = flags | (body.len() - 1) as u16;
+        output.get_mut(end..end + 2)?.copy_from_slice(&header.to_le_bytes());
+        end += 2;
+        output.get_mut(end..end + body.len())?.copy_from_slice(body);
+        end += body.len();
+    }
+    Some(end)
+}
+
 
 fn word(bytes: &[u8], at: usize) -> Option<u16> {
     let p = bytes.get(at..at.checked_add(2)?)?;
@@ -23,12 +133,7 @@ fn expand_chunk(input: &[u8], output: &mut [u8]) -> Option<usize> {
             } else {
                 let code = word(input, src)? as usize;
                 src += 2;
-                let mut length_bits = 12;
-                let mut position = dst.checked_sub(1)?;
-                while position >= 16 {
-                    length_bits -= 1;
-                    position >>= 1;
-                }
+                let length_bits = length_bits(dst);
                 let distance = (code >> length_bits) + 1;
                 let count = (code & ((1 << length_bits) - 1)) + 3;
                 if distance > dst || count > output.len().saturating_sub(dst) { return None; }
@@ -83,6 +188,41 @@ pub(crate) fn expand(input: &[u8], output: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_known_match_and_literal_streams() {
+        let mut work = [0xa5; STANDARD_WORKSPACE];
+        let mut scratch = [0x55; CHUNK];
+        let mut encoded = [0x55; 32];
+        assert_eq!(compress(b"ABCDABCDABCD", &mut encoded, &mut work, &mut scratch), Some(9));
+        assert_eq!(&encoded[..9], &[6, 0xb0, 0x10, b'A', b'B', b'C', b'D', 5, 0x30]);
+        assert_eq!(encoded[9], 0x55);
+        assert_eq!(compress(b"abcd", &mut encoded, &mut work, &mut scratch), Some(6));
+        assert_eq!(&encoded[..6], &[3, 0x30, b'a', b'b', b'c', b'd']);
+        assert_eq!(compress(b"ABCDABCDABCD", &mut encoded[..8], &mut work, &mut scratch), None);
+        assert_eq!(compress(b"", &mut encoded, &mut work, &mut scratch), Some(2));
+        assert_eq!(&encoded[..2], &[0, 0]);
+    }
+
+    #[test]
+    fn encode_chunk_boundaries_and_adversarial_patterns() {
+        let mut work = [0xa5; STANDARD_WORKSPACE];
+        let mut scratch = [0x55; CHUNK];
+        let mut input = [0u8; CHUNK * 16];
+        let mut encoded = [0u8; (CHUNK + 2) * 16];
+        let mut decoded = [0u8; CHUNK * 16];
+        let mut random = 0x1234_5678u32;
+        for (i, byte) in input.iter_mut().enumerate() {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = if i / CHUNK % 2 != 0 { ((i * 7) % 127) as u8 } else { (random >> 22) as u8 };
+        }
+        for n in [1, 16, 17, 32, 33, 254, 511, 4095, 4096, 4097, 8192, input.len()] {
+            let got = compress(&input[..n], &mut encoded, &mut work, &mut scratch).unwrap();
+            assert!(got <= n + n.div_ceil(CHUNK) * 2);
+            assert_eq!(expand(&encoded[..got], &mut decoded), Some(n));
+            assert_eq!(&decoded[..n], &input[..n]);
+        }
+    }
 
     #[test]
     fn literal_match_terminator_and_short_output() {

@@ -19970,6 +19970,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 905 { return peek_named_pipe(process, state, &a); }
     if operation == 906 { return named_pipe_server_process_id(process, state, a[0], a[1]); }
     if operation == 907 { return disconnect_named_pipe(process, state, a[0]); }
+    if operation == 908 { return rtl_compression_workspace_size(process, &a); }
+    if operation == 909 { return rtl_compress_buffer(process, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

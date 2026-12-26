@@ -3575,8 +3575,10 @@ impl Desktop {
                 push_mac(&mut b, n.mac);
                 b.s(if n.link { "  link up" } else { "  link down" });
                 self.push_line(b.as_str().as_bytes());
-                if n.ip == [0; 4] {
-                    self.push_line(b"no IPv4 address (DHCP did not complete)");
+                if !n.link {
+                    self.push_line(b"no IPv4 address (Ethernet disconnected)");
+                } else if n.ip == [0; 4] {
+                    self.push_line(b"no IPv4 address yet (waiting for DHCP)");
                 } else {
                     let mut b = Buf::new();
                     b.s("ip ");
@@ -8182,8 +8184,7 @@ impl Desktop {
             self.cursor_only = false;
             return self.update_locked();
         }
-        net::poll();
-        let mut dirty = false;
+        let mut dirty = net::poll();
         if self.br_pending {
             // Enter/Go set this after the previous update began, so
             // the loading state has been drawn before this blocks.
@@ -14323,8 +14324,8 @@ impl Desktop {
             c,
             x,
             w.y + 528,
-            "IPv4 by DHCP only: no static address, IPv6, or background lease timer yet.",
-            "IPv4 عبر DHCP بس: ما في عنوان ثابت ولا IPv6 ولا مؤقت عقد بالخلفية بعد.",
+            "DHCP restarts when Ethernet reconnects. No IPv6 or timed lease renewal yet.",
+            "DHCP بيشتغل من جديد وقت يرجع الإيثرنت. ما في IPv6 ولا تجديد عقد تلقائي بعد.",
         );
     }
 

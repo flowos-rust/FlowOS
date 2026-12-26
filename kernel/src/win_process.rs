@@ -5,11 +5,17 @@ const CHILD_RECORDS: usize = 8;
 const ERROR_TOO_MANY_OPEN_FILES: u32 = 4;
 const STARTUPINFO_W_SIZE: usize = 104;
 const PROCESS_INFO_SIZE: usize = 24;
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const PROCESS_QUERY_RIGHTS: u32 = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+const PROCESS_SUPPORTED_RIGHTS: u32 = PROCESS_QUERY_RIGHTS | PROCESS_SYNCHRONIZE;
 
 #[derive(Clone, Copy)]
 struct Child {
     generation: u32,
     process_handle: bool,
+    process_access: u32,
     thread_handle: bool,
     published: bool,
     slot: usize,
@@ -17,7 +23,7 @@ struct Child {
     thread_exit: Option<u32>,
 }
 const NO_CHILD: Child = Child {
-    generation: 0, process_handle: false, thread_handle: false, published: false,
+    generation: 0, process_handle: false, process_access: 0, thread_handle: false, published: false,
     slot: PE_SLOTS, process_exit: None, thread_exit: None,
 };
 
@@ -228,6 +234,7 @@ pub fn service_spawn() -> Option<(usize, usize)> {
             let child = &mut owner.children[request.record];
             child.slot = slot;
             child.process_handle = true;
+            child.process_access = PROCESS_SUPPORTED_RIGHTS;
             child.thread_handle = true;
             owner.spawns[thread].phase = SpawnPhase::Finished(0);
             Some((parent, slot))
@@ -253,9 +260,36 @@ pub fn report_child_exit(process: usize, code: u32, whole_process: bool) {
     }
 }
 
+// Open only live guest incarnations, never a kernel task or a dead slot.
+// Store rights on the returned handle, not on the slot or caller.
+fn open_process(state: &mut State, a: &[u64; 12]) -> u64 {
+    let access = a[0] as u32;
+    let pid = a[2] as u32;
+    let Some(slot) = (0..PE_SLOTS).find(|&slot| {
+        pe_pid(slot) == pid && super::STATES[pe_process(slot)].load(Ordering::SeqCst) == 1
+    }) else { return fail(state, ERROR_INVALID_PARAMETER, 0); };
+    if a[1] as u32 != 0 { return fail(state, ERROR_NOT_SUPPORTED, 0); }
+    if access & !PROCESS_SUPPORTED_RIGHTS != 0 { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    let Some(record) = state.children.iter().position(|child| child.generation == 0) else {
+        return fail(state, ERROR_TOO_MANY_OPEN_FILES, 0);
+    };
+    let generation = state.next_generation;
+    state.next_generation = generation.wrapping_add(1).max(1);
+    state.children[record] = Child {
+        generation, process_handle: true, process_access: access,
+        published: true, slot, ..NO_CHILD
+    };
+    child_handle(record, generation, false)
+}
+
+fn can_query_process(state: &State, record: usize) -> bool {
+    state.children[record].process_access & PROCESS_QUERY_RIGHTS != 0
+}
+
 fn query_process_id(state: &mut State, handle: u64) -> u64 {
     if handle == CURRENT_PROCESS_HANDLE { return pe_pid(active_slot()) as u64; }
     let Some(record) = find_child(state, handle, false) else { return fail(state, ERROR_INVALID_HANDLE, 0); };
+    if !can_query_process(state, record) { return fail(state, ERROR_ACCESS_DENIED, 0); }
     pe_pid(state.children[record].slot) as u64
 }
 
@@ -264,6 +298,7 @@ fn query_process_exit(process: usize, state: &mut State, handle: u64, output: u6
         STILL_ACTIVE
     } else {
         let Some(record) = find_child(state, handle, false) else { return fail(state, ERROR_INVALID_HANDLE, 0); };
+        if !can_query_process(state, record) { return fail(state, ERROR_ACCESS_DENIED, 0); }
         state.children[record].process_exit.unwrap_or(STILL_ACTIVE)
     };
     if !copy_to_user(process, output, &code.to_le_bytes()) { return fail(state, ERROR_NOACCESS, 0); }

@@ -52,9 +52,11 @@ fn wait_for_single_object_ex(process: usize, state: &mut State, args_at: u64, a:
     }
     let me = caller();
     let draining = a[3] != 0; // set only by this API's trampoline after a callback
-    if !draining && wait_target(state, a[0]).is_none() {
-        state.waits[me] = NO_WAIT;
-        return fail(state, ERROR_INVALID_HANDLE, WAIT_FAILED);
+    if !draining {
+        if let Err(error) = wait_target(state, a[0]) {
+            state.waits[me] = NO_WAIT;
+            return fail(state, error, WAIT_FAILED);
+        }
     }
     let queue = &mut state.apcs[me];
     if queue.len != 0 {

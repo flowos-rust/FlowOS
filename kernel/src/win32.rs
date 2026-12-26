@@ -1077,9 +1077,8 @@ fn zero_user(process: usize, at: u64, len: usize) -> bool {
 // WideCharToMultiByte.  UTF-16 in the program is real -- Arabic
 // letters and surrogate pairs convert to and from UTF-8 exactly --
 // but nothing here pretends to be full Windows Unicode.  The code
-// pages are CP_UTF8 and CP_ACP, where Flow's ANSI is ASCII and only
-// ASCII (its paths and console already were), so there is no 1252 or
-// 1256 table to get subtly wrong.  Malformed input -- overlong or
+// pages are UTF-8 and ASCII (Flow's ANSI and OEM profile). No legacy
+// 1252, 1256 or OEM translation tables are installed.  Malformed input -- overlong or
 // truncated UTF-8, a UTF-8 surrogate, anything past U+10FFFF, an
 // unpaired UTF-16 surrogate, a non-ASCII ACP byte -- is always
 // refused with 1113, with or without the ERR_INVALID_CHARS flag:
@@ -1102,8 +1101,36 @@ fn zero_user(process: usize, at: u64, len: usize) -> bool {
 // path.  No Unicode window, no locale, no normalisation, no case
 // folding beyond the ASCII the disk already did.
 
-const CP_ACP: u32 = 0; // Flow's ANSI: ASCII, stated above and in the README
+const CP_ACP: u32 = 0;
+const CP_OEMCP: u32 = 1;
+const CP_ASCII: u32 = 20127;
 const CP_UTF8: u32 = 65001;
+
+/// Flow's default ANSI and OEM encodings are ASCII. Numeric page
+/// identifiers work the same as selectors in conversion and CPINFO.
+fn installed_code_page(page: u32) -> Option<u32> {
+    match page {
+        CP_ACP | CP_OEMCP | CP_ASCII => Some(CP_ASCII),
+        CP_UTF8 => Some(CP_UTF8),
+        _ => None,
+    }
+}
+
+fn get_cp_info(process: usize, state: &mut State, page: u32, output: u64) -> u64 {
+    let Some(page) = installed_code_page(page) else {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    };
+    let width: u32 = if page == CP_UTF8 { 4 } else { 1 };
+    // x64 CPINFO: UINT, BYTE[2], BYTE[12], and two alignment bytes.
+    // Neither of these encodings supplies a DBCS lead-byte table.
+    let mut info = [0; 20];
+    info[..4].copy_from_slice(&width.to_le_bytes());
+    info[4] = b'?';
+    if !copy_to_user(process, output, &info) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
 const MAX_CONVERT: usize = 4096; // bytes or UTF-16 units, one call
 
 fn decode_utf8(bytes: &[u8], at: &mut usize) -> Option<u32> {
@@ -1336,10 +1363,10 @@ fn write_console_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
 
 fn multi_byte_to_wide_char(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     // MultiByteToWideChar(code page, flags, source, bytes, dest, units)
-    let (page, flags) = (a[0] as u32, a[1] as u32);
-    if page != CP_ACP && page != CP_UTF8 {
+    let flags = a[1] as u32;
+    let Some(page) = installed_code_page(a[0] as u32) else {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
-    }
+    };
     if flags & !8 != 0 {
         // MB_ERR_INVALID_CHARS is the only flag, and this subset is
         // strict with or without it; composition flags are refused
@@ -1388,10 +1415,10 @@ fn multi_byte_to_wide_char(process: usize, state: &mut State, a: &[u64; 12]) -> 
 fn wide_char_to_multi_byte(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     // WideCharToMultiByte(page, flags, source, units, dest, bytes,
     //                     default char, used default)
-    let (page, flags) = (a[0] as u32, a[1] as u32);
-    if page != CP_ACP && page != CP_UTF8 {
+    let flags = a[1] as u32;
+    let Some(page) = installed_code_page(a[0] as u32) else {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
-    }
+    };
     if flags & !0x80 != 0 {
         // WC_ERR_INVALID_CHARS only, strict either way; there is no
         // best-fit here to switch off, ASCII is exact or the default.
@@ -1422,7 +1449,7 @@ fn wide_char_to_multi_byte(process: usize, state: &mut State, a: &[u64; 12]) -> 
         let Some(scalar) = decode_utf16(input, count, &mut i) else {
             return fail(state, ERROR_NO_UNICODE_TRANSLATION, 0);
         };
-        if page == CP_ACP {
+        if page == CP_ASCII {
             output[n] = if scalar < 0x80 {
                 scalar as u8
             } else {
@@ -20099,6 +20126,9 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         481 => hit_test_theme_background(process, state, &a),
         482 => open_theme_data(process, state, a[0], a[1], 96),
         483 => set_file_pointer_ex(process, state, &a),
+        484 | 485 => CP_ASCII as u64, // GetACP / GetOEMCP
+        486 => u64::from(matches!(a[0] as u32, CP_ASCII | CP_UTF8)), // IsValidCodePage
+        487 => get_cp_info(process, state, a[0] as u32, a[1]),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

@@ -1119,6 +1119,41 @@ fn free_units(bitmap: &mut [u64], at: usize, units: usize) {
     }
 }
 
+/// MEMORYSTATUSEX reports physical frame accounting and the caller's
+/// fixed, RAM-backed commit budget. Flow has no paging file or general
+/// reservable x64 address space; VirtualAlloc uses its own arena.
+fn global_memory_status_ex(process: usize, state: &mut State, at: u64) -> u64 {
+    let mut length = [0; 4];
+    if !copy_from_user(process, at, &mut length) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if u32::from_le_bytes(length) != 64 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let physical = PHYSICAL_USABLE_BYTES.load(Ordering::Relaxed);
+    let available = PHYSICAL_AVAILABLE_BYTES.load(Ordering::Relaxed);
+    let memory_load = ((physical - available) * 100).checked_div(physical).unwrap_or(0);
+    let used_units = |bitmap: &[u64]| -> u64 {
+        bitmap.iter().map(|word| word.count_ones() as u64).sum()
+    };
+    let virtual_total = state.arena_pages as u64 * PAGE;
+    let virtual_free = virtual_total - used_units(&state.virtual_bitmap) * PAGE;
+    let heap_free = virtual_total - used_units(&state.heap_bitmap) * 256;
+    let mut result = [0; 64];
+    result[..4].copy_from_slice(&length);
+    result[4..8].copy_from_slice(&(memory_load as u32).to_le_bytes());
+    for (field, value) in [physical, available, virtual_total * 2,
+         virtual_free + heap_free, virtual_total, virtual_free, 0].into_iter().enumerate()
+    {
+        let start = 8 + field * 8;
+        result[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    if !copy_to_user(process, at, &result) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
+
 fn zero_user(process: usize, at: u64, len: usize) -> bool {
     let zeros = [0u8; 256];
     let mut done = 0;
@@ -20194,6 +20229,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         492 => queue_user_apc(process, state, &a),
         493 => cancel_file_io(process, state, a[0], 0, Some(caller())),
         494 => cancel_file_io(process, state, a[0], a[1], None),
+        495 => global_memory_status_ex(process, state, a[0]),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

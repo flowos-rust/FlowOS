@@ -4475,6 +4475,30 @@ mod procs {
         true
     }
 
+    /// Desktop-only deferred PE I/O. The caller holds IRQs off while
+    /// selecting a live slot and keeps them off until its CR3 is restored.
+    /// The desktop stack and kernel have the same mappings in every PE.
+    fn with_pe_address_space(slot: usize, work: impl FnOnce(usize)) {
+        let Some(cr3) = (unsafe { &*ptr::addr_of!(PE_SLOTS_STATE) })[slot]
+            .as_ref().map(|s| s.cr3).filter(|&cr3| cr3 != 0) else { return; };
+        let previous: u64;
+        unsafe {
+            asm!("mov {}, cr3", out(reg) previous, options(nostack));
+            asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+        }
+        work(pe_process(slot));
+        unsafe { asm!("mov cr3, {}", in(reg) previous, options(nostack)) };
+    }
+
+    pub fn poll_pe_io(turn: &mut usize) {
+        // This entry point is called only from the desktop loop, whose
+        // IRQs are enabled. Polling disk I/O shares the storage DMA state
+        // with the synchronous paths, so do not preempt it with a syscall.
+        unsafe { asm!("cli", options(nostack)) };
+        if let Some(serviced) = win32::poll_overlapped_reads(*turn) { *turn = serviced; }
+        unsafe { asm!("sti", options(nostack)) };
+    }
+
     /// A whole declared range inside one of the caller's own
     /// regions, checked before any of it is touched.  The GPU
     /// upload asks this first, so a rectangle can never be half
@@ -5185,8 +5209,15 @@ fn kernel_main(info: BootInfo) -> ! {
         (0u64, 0u64, 0u64, 0u64);
     let (mut gui_n, mut gui_cycles) = (0u64, 0u64);
     let mut record_repaint = false;
+    let mut last_io_tick = u64::MAX;
+    let mut io_turn = 0;
     loop {
-        let tick = TICKS.load(Ordering::SeqCst) / 50; // live values 2x/s
+        let now = TICKS.load(Ordering::SeqCst);
+        if now != last_io_tick {
+            last_io_tick = now;
+            procs::poll_pe_io(&mut io_turn);
+        }
+        let tick = now / 50; // live values 2x/s
         audio::preview_poll();
         let mut input = desktop.update();
         let recorder_due = desktop.screen_record_due() | core::mem::take(&mut record_repaint);

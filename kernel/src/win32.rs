@@ -69,6 +69,7 @@ struct File {
     readable: bool,
     writable: bool,
     append: bool,
+    overlapped: bool,
     position: usize,
     size: usize,
     /// 0 = C: (FLOWDATA), 1 = D: (read-only NTFS).  win_files.rs.
@@ -83,6 +84,7 @@ const NO_FILE: File = File {
     readable: false,
     writable: false,
     append: false,
+    overlapped: false,
     position: 0,
     size: 0,
     drive: 0,
@@ -241,6 +243,8 @@ struct State {
     themes: [ThemeSlot; 8],
     theme_generation: u64,
     files: [File; HANDLES],
+    overlapped_reads: [OverlappedRead; IO_SLOTS],
+    next_io_order: u64,
     /// This program's arena size in pages (main.rs arena_pages):
     /// a quarter of its pool, 16384 pages = 64 MiB at most.  The
     /// bitmaps are sized for that ceiling; allocations never
@@ -333,6 +337,8 @@ const EMPTY: State = State {
     themes: [NO_THEME; 8],
     theme_generation: 1,
     files: [NO_FILE; HANDLES],
+    overlapped_reads: [NO_OVERLAPPED_READ; IO_SLOTS],
+    next_io_order: 0,
     arena_pages: 0,
     virtual_bitmap: [0; 256],
     virtual_allocations: [NO_ALLOCATION; 128],
@@ -411,6 +417,11 @@ pub fn reset(slot: usize) {
     // before this reset, whatever ended the program.  The other
     // program's DirectX device, if it holds one, stays.
     dx_reset(active_process());
+    for r in &mut state().overlapped_reads {
+        release_io_event(r.event.take(), false);
+        *r = NO_OVERLAPPED_READ;
+    }
+    state().next_io_order = 0;
     sync_reset_process(slot);
     drag_reset_process(slot);
     // In place, never by copying EMPTY: the control text alone
@@ -653,20 +664,22 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     let append = access & 4 != 0;
     let writable = access & 0x4000_0002 != 0 || append;
     let disposition = a[4] as u32;
+    let overlapped = a[5] as u32 & FILE_FLAG_OVERLAPPED != 0;
     if (!readable && !writable) || !(1..=5).contains(&disposition) || a[6] != 0 {
         return fail(state, ERROR_INVALID_PARAMETER, INVALID);
     }
     // Security attributes, directories/reparse points, POSIX names,
-    // delete-on-close, no-buffering and overlapped I/O are outside
-    // this subset.  Ordinary attributes and cache hints are accepted.
+    // delete-on-close and no-buffering are outside this subset.
+    // Only read-only OPEN_EXISTING on FLOWDATA supports overlapped reads.
     const UNSUPPORTED: u32 = 0x0000_0010
         | 0x0020_0000
         | 0x0100_0000
         | 0x0200_0000
         | 0x0400_0000
-        | 0x2000_0000
-        | 0x4000_0000;
-    if a[3] != 0 || a[5] as u32 & UNSUPPORTED != 0 {
+        | 0x2000_0000;
+    if a[3] != 0 || a[5] as u32 & UNSUPPORTED != 0
+        || (overlapped && (drive == DRIVE_D || !readable || writable || disposition != 3))
+    {
         return fail(state, ERROR_NOT_SUPPORTED, INVALID);
     }
     // Share mode is accepted and ignored: handles stream the same
@@ -734,6 +747,7 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     file.readable = readable;
     file.writable = writable;
     file.append = append;
+    file.overlapped = overlapped;
     file.drive = drive;
     file.path = path;
     file.path_len = path_len;
@@ -888,11 +902,14 @@ fn set_file_pointer_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 
 
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if a[4] != 0 {
-        return fail(state, ERROR_NOT_SUPPORTED, 0);
+        return submit_overlapped_read(process, state, a);
     }
     let Some(slot) = find_file(state, a[0]) else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
     };
+    if state.files[slot].overlapped {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
     if !state.files[slot].readable {
         return fail(state, ERROR_ACCESS_DENIED, 0);
     }
@@ -1667,6 +1684,7 @@ pub fn thread_exited(process: usize, code: u32) -> Option<u32> {
     if let Some(slot) = pe_slot(process) { set_active(slot) };
     let state = state();
     sync_thread_exited(caller());
+    cancel_overlapped_on_thread_exit(process, state, caller());
     match tasks::current_thread() {
         Some(slot) => {
             let id = state.threads[slot].id;
@@ -19781,6 +19799,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                             return fail(state, storage_error(why), 0);
                         }
                     }
+                    close_overlapped_file(process, state, a[0]);
                     state.files[slot].used = false;
                     state.files[slot].size = 0;
                     state.last_error = 0;
@@ -20129,6 +20148,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         484 | 485 => CP_ASCII as u64, // GetACP / GetOEMCP
         486 => u64::from(matches!(a[0] as u32, CP_ASCII | CP_UTF8)), // IsValidCodePage
         487 => get_cp_info(process, state, a[0] as u32, a[1]),
+        488 => get_overlapped_result(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);
@@ -20173,6 +20193,7 @@ include!("win_storage.rs");
 include!("win_geometry.rs");
 include!("win_loader.rs");
 include!("win_sync.rs");
+include!("win_overlapped.rs");
 include!("win_drag.rs");
 include!("win_files.rs");
 

@@ -4,12 +4,25 @@ from pe_disk_space_qemu import build_kernel32_fixture
 from pe_nt_version_qemu import run_fixture
 
 RECEIPT = 'Win32 I/O cancellation: scope and data checks passed'
+NT_RECEIPT = 'Native I/O cancellation: sibling scope and separate status verified'
 SRC = r'''
 .text
 .global _start
 .macro api idx
     .byte 0xff,0x15
     .long 0x2180+8*\idx-(0x1000+(. - _start)+4)
+.endm
+.macro native expected, out=144, selector=32
+    mov %r13,%rcx
+.if \selector < 0
+    xor %edx,%edx
+.else
+    lea \selector(%r12),%rdx
+.endif
+    lea \out(%r12),%r8
+    api 13                         # NtCancelIoFileEx (second DLL, RVA 0x21e8)
+    cmp $\expected,%eax
+    jne fail
 .endm
 .macro expect_error number
     test %eax,%eax
@@ -103,11 +116,39 @@ await_requests:
     jne fail
     cmpq $0x103,64(%r12)
     jne fail
+.if NATIVE
+    mov $0x4567,%ecx
+    api 10                         # SetLastError
+    native 0xc0000005,508          # 16-byte output crosses the writable .data range
+    native 0xc000000d,32           # must not overwrite the request IOSB
+    native 0xc000000d,64           # or a different pending request
+    mov %r13,%rcx
+    lea 32(%r12),%rdx
+    mov 128(%r12),%r8              # overlaps a pending data buffer
+    api 13
+    cmp $0xc000000d,%eax
+    jne fail
+    cmpq $0x103,32(%r12)
+    jne fail
+    cmpq $0x103,64(%r12)
+    jne fail
+    movq $-1,144(%r12)
+    movq $-1,152(%r12)
+    native 0
+    cmpq $0,144(%r12)
+    jne fail
+    cmpq $0,152(%r12)
+    jne fail
+    api 7                          # native path does not change Win32 last error
+    cmp $0x4567,%eax
+    jne fail
+.else
     mov %r13,%rcx
     lea 32(%r12),%rdx
     api 6                         # CancelIoEx: only this sibling request
     test %eax,%eax
     jz fail
+.endif
     result 32,0
     expect_error 995
     result 64,1                   # second sibling request still completes
@@ -121,6 +162,19 @@ await_requests:
     cmpb $0xce,65535(%rax)
     jne fail
     mov $14,%ebp
+.if NATIVE
+    movq $-1,152(%r12)
+    native 0xc0000225,144,-1       # no pending requests
+    mov $0xc0000225,%eax
+    cmp %rax,144(%r12)
+    jne fail
+    cmpq $0,152(%r12)
+    jne fail
+    submit 0,120
+    native 0,144,-1                # NULL matches every pending request
+    cmpq $0,144(%r12)
+    jne fail
+.else
     mov %r13,%rcx
     xor %edx,%edx
     api 6                         # no request left to cancel
@@ -131,19 +185,24 @@ await_requests:
     api 6                         # NULL matches all outstanding requests
     test %eax,%eax
     jz fail
+.endif
     result 0,0
     expect_error 995
     movl $2,96(%r12)
-    mov $-11,%ecx
-    api 10                        # GetStdHandle
-    mov %rax,%rcx
-    lea receipt(%rip),%rdx
-    mov $(receipt_end-receipt),%r8d
-    xor %r9d,%r9d
-    movq $0,32(%rsp)
-    api 11                        # WriteConsoleA
+.if NATIVE
+    mov %r13,%rcx
+    api 3
     test %eax,%eax
     jz fail
+    native 0xc0000008,144,-1       # stale handle
+    lea nt_receipt(%rip),%rdi
+    mov $(nt_receipt_end-nt_receipt),%esi
+.else
+    lea receipt(%rip),%rdi
+    mov $(receipt_end-receipt),%esi
+.endif
+    mov $1,%eax
+    int $0x80
     mov $37,%ebp
 fail:
     mov %ebp,%ecx
@@ -191,15 +250,22 @@ request_result:
 name: .asciz "IOCANCEL.BIN"
 receipt: .ascii "Win32 I/O cancellation: scope and data checks passed"
 receipt_end:
+nt_receipt: .ascii "Native I/O cancellation: sibling scope and separate status verified"
+nt_receipt_end:
 '''
 
 
-def fixture(folder):
-    return build_kernel32_fixture(folder, 'CANCELIO', SRC,
+def fixture(folder, native=False):
+    return build_kernel32_fixture(folder, 'NTCANCEL' if native else 'CANCELIO', SRC,
         (b'ExitProcess', b'CreateFileA', b'WriteFile', b'CloseHandle', b'ReadFile',
          b'CancelIo', b'CancelIoEx', b'GetLastError', b'GetOverlappedResult',
-         b'CreateThread', b'GetStdHandle', b'WriteConsoleA'))
+         b'CreateThread', b'SetLastError'), (f'NATIVE={int(native)}',),
+        ntdll=(b'NtCancelIoFileEx',) if native else (), text_size=1536)
 
 
 if __name__ == '__main__':
-    run_fixture(fixture, 'cancelio.exe', RECEIPT, __doc__)
+    import os
+    if os.environ.get('FLOW_TEST_NT_CANCEL') == '1':
+        run_fixture(lambda folder: fixture(folder, native=True), 'ntcancel.exe', NT_RECEIPT, __doc__)
+    else:
+        run_fixture(fixture, 'cancelio.exe', RECEIPT, __doc__)

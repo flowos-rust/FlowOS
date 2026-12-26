@@ -289,6 +289,45 @@ fn get_file_attributes(process: usize, state: &mut State, at: u64, wide: bool) -
     }
 }
 
+/// Three independent FAT timestamps in Win32 order. FAT has no
+/// independent change time; callers must not substitute last write.
+fn fat_entry_filetimes(info: &storage::FileInfo) -> [u64; 3] {
+    let base = fat_filetime(info.created_date, info.created_time);
+    let created = if base != 0 && info.created_fraction < 200 {
+        base + u64::from(info.created_fraction) * 100_000
+    } else { 0 };
+    [created, fat_filetime(info.accessed_date, 0), fat_filetime(info.modified_date, info.modified_time)]
+}
+
+/// FileBasicInfo for a live FLOWDATA regular file. FAT has no metadata
+/// change timestamp, so ChangeTime is zero. No other class is provided.
+fn get_file_information_by_handle_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    if a[1] as u32 != 0 || state.files[slot].drive != DRIVE_C || !storage::flowdata_mounted() {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut result = [0u8; 40]; // FILE_BASIC_INFO, including x64 padding
+    if (a[3] as u32) < result.len() as u32 {
+        return fail(state, ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    if !user_write_range(process, a[2], result.len()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let file = &state.files[slot];
+    let Some(info) = storage::path_entry_info(&file.path[..file.path_len]).filter(|e| !e.directory) else {
+        return fail(state, ERROR_ACCESS_DENIED, 0);
+    };
+    for (chunk, time) in result[..24].chunks_exact_mut(8).zip(fat_entry_filetimes(&info)) {
+        chunk.copy_from_slice(&time.to_le_bytes());
+    }
+    result[32..36].copy_from_slice(&windows_fat_attributes(info.attributes).to_le_bytes());
+    if !copy_to_user(process, a[2], &result) { return fail(state, ERROR_NOACCESS, 0); }
+    state.last_error = 0;
+    1
+}
+
 /// GetFileExInfoStandard: a 36-byte WIN32_FILE_ATTRIBUTE_DATA.
 /// Read the timestamps stored in the same FAT entry as the size, not
 /// clock guesses or a copy of the last write time in every field.
@@ -332,16 +371,10 @@ fn get_file_attributes_ex(process: usize, state: &mut State, a: &[u64; 12], wide
             }
             return fail(state, ERROR_FILE_NOT_FOUND, 0);
         };
-        let created_base = fat_filetime(info.created_date, info.created_time);
-        let created = if created_base != 0 && info.created_fraction < 200 {
-            created_base + u64::from(info.created_fraction) * 100_000
-        } else { 0 };
-        let accessed = fat_filetime(info.accessed_date, 0);
-        let modified = fat_filetime(info.modified_date, info.modified_time);
         result[..4].copy_from_slice(&windows_fat_attributes(info.attributes).to_le_bytes());
-        result[4..12].copy_from_slice(&created.to_le_bytes());
-        result[12..20].copy_from_slice(&accessed.to_le_bytes());
-        result[20..28].copy_from_slice(&modified.to_le_bytes());
+        for (chunk, time) in result[4..28].chunks_exact_mut(8).zip(fat_entry_filetimes(&info)) {
+            chunk.copy_from_slice(&time.to_le_bytes());
+        }
         if !info.directory { result[32..].copy_from_slice(&info.size.to_le_bytes()); }
     }
     if !copy_to_user(process, a[2], &result) { return fail(state, ERROR_NOACCESS, 0); }

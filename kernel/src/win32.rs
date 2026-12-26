@@ -20004,6 +20004,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 909 { return rtl_compress_buffer(process, &a); }
     if (910..=911).contains(&operation) { return nt_regular_file(process, state, &a, operation == 911); }
     if (912..=913).contains(&operation) { return get_file_attributes_ex(process, state, &a, operation == 913); }
+    if operation == 914 { return get_file_information_by_handle_ex(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

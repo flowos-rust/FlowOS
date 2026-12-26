@@ -8,6 +8,7 @@ const PIPE_BROKEN: u32 = 109;
 const PIPE_CONNECTED: u32 = 535;
 const PIPE_SEM_TIMEOUT: u32 = 121;
 const PIPE_DEFAULT_TIMEOUT_MS: u32 = 50;
+const PIPE_CLIENT_HANDLES: usize = 16;
 
 #[derive(Clone, Copy)]
 struct PipeEnd { process: usize, handle: u64, access: u32 }
@@ -19,14 +20,18 @@ struct NamedPipe {
     ends: [Option<PipeEnd>; 2],
     read_buf: [PipeBuffer; 2],
     joined: bool,
+    epoch: u64,
     waiter: Option<usize>,
 }
 const NO_PIPE: NamedPipe = NamedPipe {
     name: [0; 64], len: 0, default_timeout_ms: PIPE_DEFAULT_TIMEOUT_MS, ends: [None; 2],
     read_buf: [const { PipeBuffer { bytes: [0; PIPE_BYTES], len: 0 } }; 2],
-    joined: false, waiter: None,
+    joined: false, epoch: 0, waiter: None,
 };
 static mut PIPES: [NamedPipe; 8] = [const { NO_PIPE }; 8];
+// Detached client handles stay owned and closeable, but never point into a
+// future connection. The admission ceiling reserves their slots up front.
+static mut DETACHED_CLIENTS: [Option<PipeEnd>; PIPE_CLIENT_HANDLES] = [None; PIPE_CLIENT_HANDLES];
 static mut NEXT_PIPE: u64 = 0x5049_5045_0000_0000;
 
 fn pipes() -> &'static mut [NamedPipe; 8] {
@@ -52,12 +57,30 @@ fn close_pipe_end(pipe: &mut NamedPipe, side: usize) {
         pipe.waiter = None;
     }
 }
+fn detached_clients() -> &'static mut [Option<PipeEnd>; PIPE_CLIENT_HANDLES] {
+    unsafe { &mut *ptr::addr_of_mut!(DETACHED_CLIENTS) }
+}
+fn find_detached_client(process: usize, handle: u64) -> Option<usize> {
+    detached_clients().iter().position(|end| end.is_some_and(|e| e.process == process && e.handle == handle))
+}
+fn is_named_pipe_handle(process: usize, handle: u64) -> bool {
+    find_named_pipe(process, handle).is_some() || find_detached_client(process, handle).is_some()
+}
 fn close_named_pipe(process: usize, handle: u64) -> bool {
-    let Some((i, side)) = find_named_pipe(process, handle) else { return false; };
-    close_pipe_end(&mut pipes()[i], side);
-    true
+    if let Some((i, side)) = find_named_pipe(process, handle) {
+        close_pipe_end(&mut pipes()[i], side);
+        true
+    } else if let Some(i) = find_detached_client(process, handle) {
+        detached_clients()[i] = None;
+        true
+    } else {
+        false
+    }
 }
 fn reset_named_pipes(process: usize) {
+    for end in detached_clients() {
+        if end.is_some_and(|e| e.process == process) { *end = None; }
+    }
     for pipe in pipes() {
         for side in 0..2 {
             if pipe.ends[side].is_some_and(|e| e.process == process) { close_pipe_end(pipe, side); }
@@ -87,6 +110,7 @@ fn install_named_pipe(process: usize, name: [u8; 64], len: usize, access: u32, d
     pipe.len = len;
     pipe.default_timeout_ms = if default_ms == 0 { PIPE_DEFAULT_TIMEOUT_MS } else { default_ms };
     pipe.ends = [Some(end), None];
+    pipe.epoch = 0;
     Ok(end.handle)
 }
 
@@ -124,6 +148,8 @@ fn open_named_pipe(process: usize, state: &mut State, a: &[u64; 12], name: &[u8]
     {
         return fail(state, ERROR_NOT_SUPPORTED, INVALID);
     }
+    let active = pipes().iter().filter(|p| p.ends[1].is_some()).count();
+    let detached = detached_clients().iter().filter(|p| p.is_some()).count();
     let Some(pipe) = pipes().iter_mut().find(|p| p.ends[0].is_some() && p.name[..p.len].eq_ignore_ascii_case(name)) else {
         return fail(state, ERROR_FILE_NOT_FOUND, INVALID);
     };
@@ -132,6 +158,7 @@ fn open_named_pipe(process: usize, state: &mut State, a: &[u64; 12], name: &[u8]
         return fail(state, ERROR_ACCESS_DENIED, INVALID);
     }
     if pipe.joined { return fail(state, PIPE_BUSY, INVALID); }
+    if active + detached >= PIPE_CLIENT_HANDLES { return fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID); }
     let end = pipe_end(process, access);
     pipe.ends[1] = Some(end);
     pipe.joined = true;
@@ -192,63 +219,120 @@ fn wait_named_pipe_w(process: usize, state: &mut State, input: u64, timeout: u32
     RING3_WAIT
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipeOperation { Connect, Read, Write }
+#[derive(Clone, Copy)]
+struct PipeRequest { handle: u64, epoch: u64, operation: PipeOperation }
+
+fn pipe_request_is_stale(req: Option<PipeRequest>, handle: u64, operation: PipeOperation, epoch: u64) -> bool {
+    req.is_some_and(|req| req.handle == handle && req.operation == operation && req.epoch != epoch)
+}
+
+fn disconnect_named_pipe(process: usize, state: &mut State, handle: u64) -> u64 {
+    const ERROR_INVALID_FUNCTION: u32 = 1;
+    let Some((i, side)) = find_named_pipe(process, handle) else {
+        let error = if find_detached_client(process, handle).is_some() { PIPE_NOT_CONNECTED } else { ERROR_INVALID_HANDLE };
+        return fail(state, error, 0);
+    };
+    if side != 0 { return fail(state, ERROR_INVALID_FUNCTION, 0); }
+    let pipe = &mut pipes()[i];
+    if !pipe.joined && pipe.waiter.is_none() { return fail(state, PIPE_NOT_CONNECTED, 0); }
+    if let Some(client) = pipe.ends[1] {
+        // Admission reserved capacity for this live handle before it joined.
+        let Some(slot) = detached_clients().iter_mut().find(|end| end.is_none()) else {
+            return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+        };
+        *slot = Some(client);
+        pipe.ends[1] = None;
+    }
+    pipe.joined = false;
+    pipe.waiter = None;
+    pipe.epoch = pipe.epoch.wrapping_add(1);
+    for buf in &mut pipe.read_buf { buf.len = 0; }
+    1
+}
+
 fn connect_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
-    let Some((i, 0)) = find_named_pipe(process, a[0]) else { return fail(state, ERROR_INVALID_HANDLE, 0); };
+    let me = caller();
+    let old = state.pipe_requests[me].take();
+    let handle = a[0];
+    let operation = PipeOperation::Connect;
+    let Some((i, 0)) = find_named_pipe(process, handle) else { return fail(state, ERROR_INVALID_HANDLE, 0); };
     if a[1] != 0 { return fail(state, ERROR_NOT_SUPPORTED, 0); }
     let pipe = &mut pipes()[i];
+    if pipe_request_is_stale(old, handle, operation, pipe.epoch) { return fail(state, PIPE_NOT_CONNECTED, 0); }
     if pipe.ends[1].is_some() {
-        if pipe.waiter == Some(caller()) {
+        if pipe.waiter == Some(me) {
             pipe.waiter = None;
             state.last_error = 0;
             return 1;
         }
         return fail(state, PIPE_CONNECTED, 0);
     }
-    if pipe.joined { return fail(state, PIPE_NO_DATA, 0); }
-    if pipe.waiter.is_some_and(|waiter| waiter != caller()) { return fail(state, PIPE_BUSY, 0); }
-    pipe.waiter = Some(caller());
+    if pipe.joined {
+        if pipe.waiter == Some(me) { pipe.waiter = None; }
+        return fail(state, PIPE_NO_DATA, 0);
+    }
+    if pipe.waiter.is_some_and(|waiter| waiter != me) { return fail(state, PIPE_BUSY, 0); }
+    pipe.waiter = Some(me);
+    state.pipe_requests[me] = Some(PipeRequest { handle, epoch: pipe.epoch, operation });
     RING3_WAIT
 }
-fn named_pipe_io(process: usize, state: &mut State, a: &[u64; 12], which: (usize, usize), write: bool) -> u64 {
-    let (i, side) = which;
+
+fn named_pipe_io(process: usize, state: &mut State, a: &[u64; 12], write: bool) -> Option<u64> {
+    let me = caller();
+    let old = state.pipe_requests[me].take();
+    let handle = a[0];
+    let operation = if write { PipeOperation::Write } else { PipeOperation::Read };
+    let Some((i, side)) = find_named_pipe(process, handle) else {
+        return find_detached_client(process, handle).map(|_| fail(state, PIPE_NOT_CONNECTED, 0));
+    };
     let pipe = &mut pipes()[i];
+    // The ring-3 thunk can retry after Disconnect and a new CreateFile.
+    // Never complete an old server request against a different connection.
+    if pipe_request_is_stale(old, handle, operation, pipe.epoch) { return Some(fail(state, PIPE_NOT_CONNECTED, 0)); }
     let end = pipe.ends[side].unwrap();
-    if end.access & (if write { 2 } else { 1 }) == 0 { return fail(state, ERROR_ACCESS_DENIED, 0); }
-    if a[4] != 0 { return fail(state, ERROR_NOT_SUPPORTED, 0); }
-    if !dword_ok(process, a[3]) { return fail(state, ERROR_NOACCESS, 0); }
-    if !pipe.joined { return fail(state, PIPE_NOT_CONNECTED, 0); }
+    if end.access & (if write { 2 } else { 1 }) == 0 { return Some(fail(state, ERROR_ACCESS_DENIED, 0)); }
+    if a[4] != 0 { return Some(fail(state, ERROR_NOT_SUPPORTED, 0)); }
+    if !dword_ok(process, a[3]) { return Some(fail(state, ERROR_NOACCESS, 0)); }
+    if !pipe.joined { return Some(fail(state, PIPE_NOT_CONNECTED, 0)); }
     let wanted = a[2] as u32 as usize;
     let peer = pipe.ends[1 - side].is_some();
     let buf = &mut pipe.read_buf[if write { 1 - side } else { side }];
-    if !peer && (write || buf.len == 0) { return fail(state, PIPE_BROKEN, 0); }
+    if !peer && (write || buf.len == 0) { return Some(fail(state, PIPE_BROKEN, 0)); }
+    let mut wait = || {
+        state.pipe_requests[me] = Some(PipeRequest { handle, epoch: pipe.epoch, operation });
+        Some(RING3_WAIT)
+    };
     let done = if wanted == 0 {
         0
     } else if write {
-        if wanted > PIPE_BYTES { return fail(state, ERROR_NOT_SUPPORTED, 0); }
-        if buf.len + wanted > PIPE_BYTES { return RING3_WAIT; }
+        if wanted > PIPE_BYTES { return Some(fail(state, ERROR_NOT_SUPPORTED, 0)); }
+        if buf.len + wanted > PIPE_BYTES { return wait(); }
         if !copy_from_user(process, a[1], &mut buf.bytes[buf.len..buf.len + wanted]) {
-            return fail(state, ERROR_NOACCESS, 0);
+            return Some(fail(state, ERROR_NOACCESS, 0));
         }
         buf.len += wanted;
         wanted
     } else {
-        if buf.len == 0 { return RING3_WAIT; }
+        if buf.len == 0 { return wait(); }
         let n = wanted.min(buf.len);
-        if !copy_to_user(process, a[1], &buf.bytes[..n]) { return fail(state, ERROR_NOACCESS, 0); }
+        if !copy_to_user(process, a[1], &buf.bytes[..n]) { return Some(fail(state, ERROR_NOACCESS, 0)); }
         buf.bytes.copy_within(n..buf.len, 0);
         buf.len -= n;
         n
     };
     let _ = put_dword(process, a[3], done as u32);
     state.last_error = 0;
-    1
+    Some(1)
 }
 
 // The live server end is the source of the guest PID, even from the client.
 // Do not infer identity from the caller, pipe name, or a recycled process slot.
 fn named_pipe_server_process_id(process: usize, state: &mut State, handle: u64, out: u64) -> u64 {
     let Some((i, _)) = find_named_pipe(process, handle) else {
-        return fail(state, ERROR_INVALID_HANDLE, 0);
+        let error = if find_detached_client(process, handle).is_some() { PIPE_NOT_CONNECTED } else { ERROR_INVALID_HANDLE };
+        return fail(state, error, 0);
     };
     let Some(server) = pipes()[i].ends[0] else { return fail(state, PIPE_BROKEN, 0); };
     let Some(slot) = pe_slot(server.process) else { return fail(state, ERROR_NOT_SUPPORTED, 0); };
@@ -262,7 +346,8 @@ fn named_pipe_server_process_id(process: usize, state: &mut State, handle: u64, 
 fn peek_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     const ERROR_BAD_PIPE: u32 = 230;
     let Some((i, side)) = find_named_pipe(process, a[0]) else {
-        return fail(state, ERROR_INVALID_HANDLE, 0);
+        let error = if find_detached_client(process, a[0]).is_some() { PIPE_NOT_CONNECTED } else { ERROR_INVALID_HANDLE };
+        return fail(state, error, 0);
     };
     let pipe = &pipes()[i];
     if pipe.ends[side].unwrap().access & 1 == 0 { return fail(state, ERROR_ACCESS_DENIED, 0); }

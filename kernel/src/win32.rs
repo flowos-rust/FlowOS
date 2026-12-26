@@ -272,6 +272,7 @@ struct State {
     last_errors: [u32; PE_THREADS + 1],
     waits: [WaitState; PE_THREADS + 1],
     pipe_waits: [PipeNameWait; PE_THREADS + 1],
+    pipe_requests: [Option<PipeRequest>; PE_THREADS + 1],
     apcs: [ApcQueue; PE_THREADS + 1],
     next_address_wait_order: u64,
     /// The loaded images, for module handles and GetProcAddress:
@@ -367,6 +368,7 @@ const EMPTY: State = State {
     last_errors: [0; PE_THREADS + 1],
     waits: [NO_WAIT; PE_THREADS + 1],
     pipe_waits: [NO_PIPE_NAME_WAIT; PE_THREADS + 1],
+    pipe_requests: [None; PE_THREADS + 1],
     apcs: [NO_APCS; PE_THREADS + 1],
     next_address_wait_order: 0,
     exe_path: [0; 64],
@@ -471,6 +473,7 @@ pub fn reset(slot: usize) {
     s.last_errors = [0; PE_THREADS + 1];
     s.waits = [NO_WAIT; PE_THREADS + 1];
     s.pipe_waits = [NO_PIPE_NAME_WAIT; PE_THREADS + 1];
+    s.pipe_requests = [None; PE_THREADS + 1];
     s.apcs = [NO_APCS; PE_THREADS + 1];
     s.next_address_wait_order = 0;
     s.exe_path_len = 0;
@@ -987,8 +990,8 @@ fn set_file_pointer_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 
 
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if find_volume_handle(state, a[0]).is_some() { return fail(state, ERROR_ACCESS_DENIED, 0); }
-    if let Some(which) = find_named_pipe(process, a[0]) {
-        return named_pipe_io(process, state, a, which, false);
+    if let Some(result) = named_pipe_io(process, state, a, false) {
+        return result;
     }
     if a[4] != 0 {
         return submit_overlapped_read(process, state, a, 0);
@@ -1056,8 +1059,8 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
 
 fn write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if find_volume_handle(state, a[0]).is_some() { return fail(state, ERROR_ACCESS_DENIED, 0); }
-    if let Some(which) = find_named_pipe(process, a[0]) {
-        return named_pipe_io(process, state, a, which, true);
+    if let Some(result) = named_pipe_io(process, state, a, true) {
+        return result;
     }
     if a[4] != 0 {
         return fail(state, ERROR_NOT_SUPPORTED, 0);
@@ -1759,6 +1762,7 @@ fn create_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     state.last_errors[slot + 1] = 0;
     state.waits[slot + 1] = NO_WAIT;
     state.pipe_waits[slot + 1] = NO_PIPE_NAME_WAIT;
+    state.pipe_requests[slot + 1] = None;
     state.apcs[slot + 1] = NO_APCS;
     state.threads[slot] = Thread {
         used: true,
@@ -18580,7 +18584,7 @@ fn nt_query_object(process: usize, state: &State, a: &[u64; 12]) -> u64 {
             _ => return STATUS_INVALID_HANDLE,
         }
     } else if find_file(state, handle).is_some() || find_volume_handle(state, handle).is_some()
-        || find_named_pipe(process, handle).is_some()
+        || is_named_pipe_handle(process, handle)
     {
         b"File"
     } else if find_thread(state, handle).is_some() || find_child(state, handle, true).is_some() {
@@ -19965,6 +19969,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 904 { return nt_create_named_pipe_file(process, &wide); }
     if operation == 905 { return peek_named_pipe(process, state, &a); }
     if operation == 906 { return named_pipe_server_process_id(process, state, a[0], a[1]); }
+    if operation == 907 { return disconnect_named_pipe(process, state, a[0]); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }
@@ -20468,7 +20473,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         468 => { // GetFileType(handle)
             if a[0] == STD_HANDLE {
                 2 // FILE_TYPE_CHAR: Flow's stdout/stderr console
-            } else if find_named_pipe(process, a[0]).is_some() {
+            } else if is_named_pipe_handle(process, a[0]) {
                 3 // FILE_TYPE_PIPE: local byte stream
             } else if find_file(state, a[0]).is_some() || find_volume_handle(state, a[0]).is_some() {
                 1 // FILE_TYPE_DISK: a live file or volume owned by this process

@@ -251,6 +251,7 @@ struct State {
     themes: [ThemeSlot; 8],
     theme_generation: u64,
     files: [File; HANDLES],
+    volume_handles: [u64; 4],
     overlapped_reads: [OverlappedRead; IO_SLOTS],
     next_io_order: u64,
     /// This program's arena size in pages (main.rs arena_pages),
@@ -347,6 +348,7 @@ const EMPTY: State = State {
     themes: [NO_THEME; 8],
     theme_generation: 1,
     files: [NO_FILE; HANDLES],
+    volume_handles: [0; 4],
     overlapped_reads: [NO_OVERLAPPED_READ; IO_SLOTS],
     next_io_order: 0,
     arena_pages: 0,
@@ -448,6 +450,7 @@ pub fn reset(slot: usize) {
     s.next_generation = 1;
     s.themes = [NO_THEME; 8];
     for f in &mut s.files { f.used = false; f.size = 0; f.position = 0; f.path_len = 0; }
+    s.volume_handles = [0; 4];
     s.arena_pages = 0;
     s.virtual_bitmap = [0; VIRTUAL_BITMAP_WORDS];
     s.virtual_allocations = [NO_ALLOCATION; 128];
@@ -718,6 +721,9 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
         Ok(n) => n,
         Err(e) => return fail(state, e, INVALID),
     };
+    if raw[..n].eq_ignore_ascii_case(br"\\.\C:") {
+        return open_query_volume(state, a);
+    }
     if local_pipe_path(&raw[..n]) {
         return open_named_pipe(process, state, a, &raw[..n]);
     }
@@ -975,6 +981,7 @@ fn set_file_pointer_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 
 }
 
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if find_volume_handle(state, a[0]).is_some() { return fail(state, ERROR_ACCESS_DENIED, 0); }
     if let Some(which) = find_named_pipe(process, a[0]) {
         return named_pipe_io(process, state, a, which, false);
     }
@@ -1043,6 +1050,7 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
 }
 
 fn write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if find_volume_handle(state, a[0]).is_some() { return fail(state, ERROR_ACCESS_DENIED, 0); }
     if let Some(which) = find_named_pipe(process, a[0]) {
         return named_pipe_io(process, state, a, which, true);
     }
@@ -19814,6 +19822,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 886 { return open_process(state, &a); }
     if operation == 887 { return local_alloc(process, state, a[0] as u32, a[1] as usize); }
     if operation == 888 { return local_free(state, a[0]); }
+    if operation == 889 { return device_io_control(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }
@@ -19979,6 +19988,10 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             if let Some(slot) = find_watch(state, a[0]) {
                 state.watches[slot].used = false;
                 state.last_error = 0;
+                return 1;
+            }
+            if let Some(slot) = find_volume_handle(state, a[0]) {
+                state.volume_handles[slot] = 0;
                 return 1;
             }
             match find_file(state, a[0]) {
@@ -20315,8 +20328,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 2 // FILE_TYPE_CHAR: Flow's stdout/stderr console
             } else if find_named_pipe(process, a[0]).is_some() {
                 3 // FILE_TYPE_PIPE: local byte stream
-            } else if find_file(state, a[0]).is_some() {
-                1 // FILE_TYPE_DISK: a live file slot owned by this process
+            } else if find_file(state, a[0]).is_some() || find_volume_handle(state, a[0]).is_some() {
+                1 // FILE_TYPE_DISK: a live file or volume owned by this process
             } else {
                 fail(state, ERROR_INVALID_HANDLE, 0) // FILE_TYPE_UNKNOWN
             }
@@ -20394,6 +20407,7 @@ include!("win_process.rs");
 include!("win_overlapped.rs");
 include!("win_file_locks.rs");
 include!("win_named_pipe.rs");
+include!("win_volume_query.rs");
 include!("win_apc.rs");
 include!("win_drag.rs");
 include!("win_files.rs");

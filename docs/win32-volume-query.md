@@ -7,3 +7,7 @@ The handle cannot read or write raw sectors, grant write access, lock/dismount a
 The source-built offline `tests/pe_volume_query_qemu.py` fixture checks the exact GPT volume size, result length, invalid buffers, unsupported controls, raw-access refusal, and file and stale-handle errors. Set `FLOW_TEST_ALTERNATE_VOLUME=1` to repeat it with a different GPT partition size.
 
 [Microsoft IOCTL_DISK_GET_LENGTH_INFO reference](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_get_length_info)
+
+`NtDeviceIoControlFile` also supports `IOCTL_DISK_GET_LENGTH_INFO` on this same metadata-only handle. The call completes synchronously, writes the eight-byte length, and sets the native status block's `Information` to eight. Short output buffers return `STATUS_BUFFER_TOO_SMALL`; unsupported requests, completion modes, and invalid or overlapping output ranges do not modify either output. Win32 last error is unchanged. No native or Win32 raw access is added.
+
+`tests/pe_nt_device_io_qemu.py` verifies the native result and guards with the normal or alternate partition size.

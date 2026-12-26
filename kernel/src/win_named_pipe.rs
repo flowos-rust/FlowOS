@@ -6,6 +6,8 @@ const PIPE_NO_DATA: u32 = 232;
 const PIPE_NOT_CONNECTED: u32 = 233;
 const PIPE_BROKEN: u32 = 109;
 const PIPE_CONNECTED: u32 = 535;
+const PIPE_SEM_TIMEOUT: u32 = 121;
+const PIPE_DEFAULT_TIMEOUT_MS: u32 = 50;
 
 #[derive(Clone, Copy)]
 struct PipeEnd { process: usize, handle: u64, access: u32 }
@@ -13,13 +15,14 @@ struct PipeBuffer { bytes: [u8; PIPE_BYTES], len: usize }
 struct NamedPipe {
     name: [u8; 64],
     len: usize,
+    default_timeout_ms: u32,
     ends: [Option<PipeEnd>; 2],
     read_buf: [PipeBuffer; 2],
     joined: bool,
     waiter: Option<usize>,
 }
 const NO_PIPE: NamedPipe = NamedPipe {
-    name: [0; 64], len: 0, ends: [None; 2],
+    name: [0; 64], len: 0, default_timeout_ms: PIPE_DEFAULT_TIMEOUT_MS, ends: [None; 2],
     read_buf: [const { PipeBuffer { bytes: [0; PIPE_BYTES], len: 0 } }; 2],
     joined: false, waiter: None,
 };
@@ -95,6 +98,7 @@ fn create_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let end = pipe_end(process, access);
     pipe.name = name;
     pipe.len = len;
+    pipe.default_timeout_ms = match a[6] as u32 { 0 => PIPE_DEFAULT_TIMEOUT_MS, ms => ms };
     pipe.ends = [Some(end), None];
     state.last_error = 0;
     end.handle
@@ -122,6 +126,60 @@ fn open_named_pipe(process: usize, state: &mut State, a: &[u64; 12], name: &[u8]
     state.last_error = 0;
     end.handle
 }
+#[derive(Clone, Copy)]
+struct PipeNameWait {
+    input: u64,
+    timeout: u32,
+    name: [u8; 64],
+    len: usize,
+    deadline: Option<u64>,
+}
+const NO_PIPE_NAME_WAIT: PipeNameWait = PipeNameWait {
+    input: 0, timeout: 0, name: [0; 64], len: 0, deadline: None,
+};
+
+// Wait for admission, not data. This never claims or reserves an end:
+// a later CreateFile still races any other opener for the same instance.
+fn wait_named_pipe_w(process: usize, state: &mut State, input: u64, timeout: u32) -> u64 {
+    let me = caller();
+    let previous = state.pipe_waits[me];
+    let mut wait = if previous.len != 0 && previous.input == input && previous.timeout == timeout {
+        previous
+    } else {
+        state.pipe_waits[me] = NO_PIPE_NAME_WAIT;
+        let mut name = [0; 64];
+        let len = match wide_path(process, input, &mut name) {
+            Ok(len) if valid_pipe_path(&name[..len]) => len,
+            Ok(_) => return fail(state, ERROR_INVALID_NAME, 0),
+            Err(e) => return fail(state, e, 0),
+        };
+        PipeNameWait { input, timeout, name, len, deadline: None }
+    };
+    let Some(pipe) = pipes().iter().find(|p| p.ends[0].is_some()
+        && p.name[..p.len].eq_ignore_ascii_case(&wait.name[..wait.len]))
+    else {
+        state.pipe_waits[me] = NO_PIPE_NAME_WAIT;
+        return fail(state, ERROR_FILE_NOT_FOUND, 0);
+    };
+    if !pipe.joined {
+        state.pipe_waits[me] = NO_PIPE_NAME_WAIT;
+        state.last_error = 0;
+        return 1;
+    }
+    let now = TICKS.load(Ordering::SeqCst);
+    if wait.deadline.is_some_and(|deadline| now >= deadline) {
+        state.pipe_waits[me] = NO_PIPE_NAME_WAIT;
+        return fail(state, PIPE_SEM_TIMEOUT, 0);
+    }
+    if wait.deadline.is_none() && timeout != INFINITE {
+        let ms = if timeout == 0 { pipe.default_timeout_ms } else { timeout };
+        // Round up and include the partial tick on arrival.
+        wait.deadline = Some(now.saturating_add(ticks_for(ms) + 1));
+    }
+    state.pipe_waits[me] = wait;
+    RING3_WAIT
+}
+
 fn connect_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let Some((i, 0)) = find_named_pipe(process, a[0]) else { return fail(state, ERROR_INVALID_HANDLE, 0); };
     if a[1] != 0 { return fail(state, ERROR_NOT_SUPPORTED, 0); }

@@ -271,6 +271,7 @@ struct State {
     /// Index 0 is the main thread, 1.. the extra-thread slots.
     last_errors: [u32; PE_THREADS + 1],
     waits: [WaitState; PE_THREADS + 1],
+    pipe_waits: [PipeNameWait; PE_THREADS + 1],
     apcs: [ApcQueue; PE_THREADS + 1],
     next_address_wait_order: u64,
     /// The loaded images, for module handles and GetProcAddress:
@@ -365,6 +366,7 @@ const EMPTY: State = State {
     spawns: [NO_SPAWN; PE_THREADS + 1],
     last_errors: [0; PE_THREADS + 1],
     waits: [NO_WAIT; PE_THREADS + 1],
+    pipe_waits: [NO_PIPE_NAME_WAIT; PE_THREADS + 1],
     apcs: [NO_APCS; PE_THREADS + 1],
     next_address_wait_order: 0,
     exe_path: [0; 64],
@@ -468,6 +470,7 @@ pub fn reset(slot: usize) {
     s.spawns = [NO_SPAWN; PE_THREADS + 1];
     s.last_errors = [0; PE_THREADS + 1];
     s.waits = [NO_WAIT; PE_THREADS + 1];
+    s.pipe_waits = [NO_PIPE_NAME_WAIT; PE_THREADS + 1];
     s.apcs = [NO_APCS; PE_THREADS + 1];
     s.next_address_wait_order = 0;
     s.exe_path_len = 0;
@@ -1755,6 +1758,7 @@ fn create_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     reset_teb(process, slot, id);
     state.last_errors[slot + 1] = 0;
     state.waits[slot + 1] = NO_WAIT;
+    state.pipe_waits[slot + 1] = NO_PIPE_NAME_WAIT;
     state.apcs[slot + 1] = NO_APCS;
     state.threads[slot] = Thread {
         used: true,
@@ -19957,6 +19961,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 900 { return nt_write_file(process, state, &a); }
     if operation == 901 { return nt_query_object(process, state, &a); }
     if operation == 902 { return nt_query_system_information(process, &a); }
+    if operation == 903 { return wait_named_pipe_w(process, state, a[0], a[1] as u32); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

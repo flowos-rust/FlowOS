@@ -36,6 +36,7 @@ fn native_decoder_roundtrip_and_refusals() {{
     assert!(info.playable, "{{}}", info.refusal);
     assert_eq!(info.codec, *b"DIB ");
     assert_eq!((info.width,info.height,info.fps_num,info.fps_den,info.frame_count,info.duration_ms,info.audio_kind),(320,200,2,1,2,1000,0));
+    assert!(screen_record::QUICK_FRAMES == 10 && screen_record::MAX_FRAMES == 40);
     let first = index.frames[0];
     let raw = &out[first.offset as usize..(first.offset+first.len) as usize];
     let mut pixels = vec![0;320*200*3];
@@ -55,6 +56,17 @@ fn native_decoder_roundtrip_and_refusals() {{
         assert!(!video::parse(&bad,&mut index).playable,"accepted corrupt header at {{offset}}");
     }}
     assert!(!video::parse(&out[..out.len()-1],&mut index).playable);
+    let mut full = vec![0;screen_record::CAPACITY];
+    for f in 0..screen_record::MAX_FRAMES {{
+        assert!(screen_record::capture(&mut full, f, 2, 2, &canvas));
+    }}
+    let full_len = screen_record::finish(&mut full, screen_record::MAX_FRAMES).unwrap();
+    assert!(full_len > 2*1024*1024 && full_len < 8*1024*1024);
+    let fi = video::parse(&full[..full_len], &mut index);
+    assert!(fi.playable && fi.frame_count == 40 && fi.duration_ms == 20_000);
+    let quick_len = screen_record::finish(&mut full, screen_record::QUICK_FRAMES).unwrap();
+    let qi = video::parse(&full[..quick_len], &mut index);
+    assert!(qi.playable && qi.frame_count == 10 && qi.duration_ms == 5_000 && quick_len < 2*1024*1024);
     // Deterministic damaged-input exercises: every parse must be bounded
     // and any accepted DIB frame must decode into the exact bounded buffer.
     let mut seed=0x7265636fu32;
@@ -78,9 +90,9 @@ fn native_decoder_roundtrip_and_refusals() {{
         subprocess.run([str(bin)],env={**os.environ,'FLOW_RECORD_FIXTURE':str(avi)},check=True)
         meta=json.loads(subprocess.check_output([a.ffprobe,'-v','error','-show_streams','-of','json',str(avi)]))
         st,=meta['streams']
-        assert (st['codec_name'],st['width'],st['height'],st['nb_frames'],st['r_frame_rate'],float(st['duration']))==('rawvideo',320,200,'10','2/1',5.0)
+        assert (st['codec_name'],st['width'],st['height'],st['nb_frames'],st['r_frame_rate'],float(st['duration']))==('rawvideo',320,200,'40','2/1',20.0)
         md5=subprocess.check_output([a.ffmpeg,'-v','error','-i',str(avi),'-f','framemd5','-'],text=True)
         frames=[l for l in md5.splitlines() if l and not l.startswith('#')]
-        assert len(frames)==10 and len({l.rsplit(',',1)[-1].strip() for l in frames})>=2
-        print('PASS 10-frame AVI independently decoded; 320x200, 2 fps, 5s, silent, distinct frames')
+        assert len(frames)==40 and len({l.rsplit(',',1)[-1].strip() for l in frames})>=2
+        print('PASS 40-frame AVI independently decoded; 320x200, 2 fps, 20s, silent, distinct frames')
 if __name__=='__main__':main()

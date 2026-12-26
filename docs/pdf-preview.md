@@ -33,26 +33,42 @@ The parser host suite includes PNG-independent Pillow JPEG fixtures, exact byte-
 A separate native path renders a whole supported vector-only page into a
 768-pixel bounding box. It honors PDF page origin/size, affine `cm` matrices,
 `q`/`Q` save/restore, DeviceGray/RGB fill colors, `m l h re` straight-edge
-subpaths, `f/F` nonzero and `f*` even-odd winding, implicit closure, and
+subpaths, `c` cubic Bézier curves and their PDF `v`/`y` control-point
+shorthands, `f/F` nonzero and `f*` even-odd winding, implicit closure, and
 `n` path reset. The real PDF operator program is parsed and scan-converted
 at pixel centers, clipped at the page boundaries. Fit page/width, scrolling
 and the existing multi-page navigation apply. All drawing is read-only.
 
-This is not a general renderer: unsupported strokes, curves, text drawing,
+This is not a general renderer: unsupported strokes, text drawing,
 images, clipping operators, custom color spaces, annotation, transparency,
 rotation/crop (except no-ops), and unknown operators reject the entire vector
 result. The existing explicitly labelled text preview remains the fallback.
 The empty initial text object emitted by ReportLab (font/leading setup only)
 is supported; no text is rasterized. No preview is labelled a vector page
 unless every content operation was handled successfully. Limits: 16 saved
-graphics states, 128 path edges, 128 fills, 16,384 tokens and eight million
-pixel writes per page, to bound CPU and memory use.
+graphics states, 512 path edges (including curve subdivisions), 128 fills,
+16,384 tokens, 16,384 curve subdivision visits, four million edge/scanline
+checks and eight million pixel writes per page. For cubic curves, adaptive
+integer de Casteljau subdivision in transformed fitted coordinates bounds the
+error of the control polygon relative to a linear interpolation, including
+loops and collinear backtracking. The 1/8-pixel flatness plus bounded integer
+midpoint rounding stays below 1/4 fitted pixel per coordinate axis. Recursion depth is limited to
+12; exceeding any work/depth/edge budget refuses the entire vector result,
+rather than silently drawing an incomplete path. This remains a non-antialiased
+filled-path raster preview; stroke, text, clipping and other unsupported
+operators still use the explicitly labelled fallback.
 
 Tests: `python3 tests/pdf_vector_host.py` constructs two actual compressed
 ReportLab pages, compares raster pixels against independent Poppler
 (orientation, winding hole, affine-transformed polygon, rectangle and gray
-fill), exercises malformed and over-budget content, and mutates 250 documents.
+fill), and two genuine ReportLab cubic curve pages (circles, curved even-odd
+hole, and a transformed curved shape). It also compares shorthand `v`/`y`
+and a coincident-endpoint loop to Poppler, exercises malformed and over-budget
+content, and mutates 250 curve documents.
 The existing `tests/pdf_preview_qemu.py` additionally accepts `--vector` for
 native Files navigation over the same independent fixture; it checks rendered
 colored areas, the white hole and visible page counter, both navigation
-boundaries, and unchanged disk hashes.
+boundaries, and unchanged disk hashes. The new `--curves` mode uses the
+independent cubic fixture with extra screenshot assertions for a genuinely
+curved outer boundary (white rectangle corner, colored circle center and
+ring rim, white hole).

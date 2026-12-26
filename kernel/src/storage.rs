@@ -43,7 +43,7 @@ pub use write::{
     flush_writes, folder_copy_check, folder_delete_check, folder_move_check, free_space, rename,
     flowdata_space_geometry,
     archive_destination, archive_folder_entries, archive_target_free, ArchiveSource,
-    NO_ARCHIVE_SOURCE, read_archive_source, write_new_file,
+    NO_ARCHIVE_SOURCE, read_archive_source, write_new_file, write_recording,
     store_install, store_remove, validate_new_name, trash_check, trash_delete, trash_empty, trash_file, trash_list,
     trash_restore, writable, write_account, write_at, write_file, write_screenshot, TrashItem,
     MAX_STREAM_FILE, MAX_TRASH, NO_TRASH_ITEM,

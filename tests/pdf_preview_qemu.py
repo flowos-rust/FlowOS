@@ -121,7 +121,7 @@ def screenshot(q, out, label, page, tesseract, words=WORDS):
     print(f"{label}: visible caption {words[page]}, counter {page}/{len(words)}", flush=True)
 
 
-def vector_screenshot(q,out,label,page,tesseract):
+def vector_screenshot(q,out,label,page,tesseract,curves=False):
     from PIL import Image
     from pdf_vector_fixture import COLORS
     target=out/(label+".ppm");q.shot(target)
@@ -149,6 +149,12 @@ def vector_screenshot(q,out,label,page,tesseract):
         return im.getpixel((round(ox+x*scale),round(oy+y*scale)))
     assert max(abs(a-b) for a,b in zip(sample(50,50),first))<=1
     assert sample(180,50)==(255,255,255),sample(180,50)
+    if curves:
+        # The circle and ring must have curved outer boundaries. The
+        # upper corner would be filled by a straight rectangle approximation.
+        assert sample(12,12)==(255,255,255),sample(12,12)
+        assert max(abs(a-b) for a,b in zip(sample(60,55),first))<=1
+        assert max(abs(a-b) for a,b in zip(sample(180,15),first))<=1
     assert max(abs(a-b) for a,b in zip(sample(180,180),second))<=1
     scaled=out/(label+"-ocr.png")
     im.resize((im.width*2,im.height*2),Image.Resampling.NEAREST).save(scaled)
@@ -168,8 +174,9 @@ def main():
     kind.add_argument("--reportlab",action="store_true",help="Use a genuine two-page ReportLab ASCII85+Flate PDF")
     kind.add_argument("--scanned",action="store_true",help="Use two full-page 1654x2339 baseline JPEG XObjects")
     kind.add_argument("--vector",action="store_true",help="Use independent ReportLab filled vector paths")
+    kind.add_argument("--curves",action="store_true",help="Use independent ReportLab filled cubic Bézier paths")
     a = ap.parse_args()
-    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if (a.reportlab or a.vector) else WORDS
+    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if (a.reportlab or a.vector or a.curves) else WORDS
     page_count=len(words)
     trial = regular(a.trial)
     a.out.mkdir(parents=True,exist_ok=False)
@@ -184,9 +191,9 @@ def main():
     if b[71:82] != b"FLOWDATA   " or b[510:512] != b"\x55\xaa":
         raise ValueError("Expected fixed FLOWDATA FAT32 layout; no fixture inserted")
     pdf = out/NAME
-    if a.vector:
-        from pdf_vector_fixture import make_vector_pdf
-        make_vector_pdf(pdf)
+    if a.vector or a.curves:
+        from pdf_vector_fixture import make_vector_pdf,make_curves_pdf
+        (make_curves_pdf if a.curves else make_vector_pdf)(pdf)
     elif a.scanned:
         scanned_fixture(pdf)
     elif a.reportlab:
@@ -232,10 +239,10 @@ def main():
             q.key("spc")
             visits=Counter()
             def event_for(page):
-                if a.vector:return f"files: PDF vector page {page}/{page_count} fitted=768x768"
+                if a.vector or a.curves:return f"files: PDF vector page {page}/{page_count} fitted=768x768"
                 return (f"files: PDF JPEG page {page}/{page_count} source=1654x2339 fitted=" if a.scanned else f"files: PDF page {page}/{page_count} shown=")
             def show(label,page):
-                if a.vector:vector_screenshot(q,out,label,page,a.tesseract)
+                if a.vector or a.curves:vector_screenshot(q,out,label,page,a.tesseract,a.curves)
                 else:screenshot(q,out,label,page,a.tesseract,words)
             def verify(page,label):
                 event=event_for(page)

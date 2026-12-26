@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess,tempfile,random,sys
 from PIL import Image,ImageChops,ImageStat
-from pdf_vector_fixture import make_vector_pdf
+from pdf_vector_fixture import make_vector_pdf,make_curves_pdf
 from pdf_preview_qemu import pack_pdf,stream
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -58,6 +58,35 @@ with tempfile.TemporaryDirectory(prefix="flow-vector-host-") as temp:
         for pos in [(100,100),(470,100),(570,150),(600,600),(120,670)]:
             assert max(abs(a-b) for a,b in zip(ours.getpixel(pos),reference.getpixel(pos)))<=1,pos
         print(f"ReportLab page {page+1}: independent Poppler mean abs RGB error {mean:.4f}")
+    curves=d/"curves.pdf";make_curves_pdf(curves)
+    assert subprocess.check_output([str(exe),f"0|{curves}",f"1|{curves}"],text=True).splitlines()==["OK 2","OK 2"]
+    subprocess.run(["pdftoppm","-scale-to","768","-aa","no","-aaVector","no","-png",str(curves),str(d/"curve-pop")],check=True,stdout=subprocess.DEVNULL)
+    for page in range(2):
+        ours=Image.open(f"{curves}.{page}.ppm").convert("RGB")
+        reference=Image.open(d/f"curve-pop-{page+1}.png").convert("RGB")
+        assert ours.size==reference.size==(768,768)
+        mean=sum(ImageStat.Stat(ImageChops.difference(ours,reference)).mean)/3
+        assert mean<1.5,mean
+        # White corners/hole and exact colored interiors, not straight chords.
+        for pos in [(40,40),(192,192),(576,192),(576,48),(600,600),(120,670)]:
+            assert max(abs(a-b) for a,b in zip(ours.getpixel(pos),reference.getpixel(pos)))<=1,pos
+        assert ours.getpixel((40,40))==(255,255,255)
+        assert ours.getpixel((192,192))!=(255,255,255)
+        assert ours.getpixel((576,192))==(255,255,255)
+        print(f"ReportLab curve page {page+1}: independent Poppler mean abs RGB error {mean:.4f}")
+    # c, v, y equivalents: compare against independent Poppler with both
+    # shorthand operators, a cusp/backtracking control polygon and a closed
+    # loop (coincident endpoints).
+    shorthand_content=(b"0 .5 1 rg 10 10 m 10 85 50 85 v 90 85 90 10 y h f "
+                       b"1 .1 .1 rg 20 20 m 90 100 -70 100 20 20 c f")
+    shorthand=d/"shorthand.pdf";shorthand.write_bytes(fixture(shorthand_content))
+    assert subprocess.check_output([str(exe),f"0|{shorthand}"],text=True).strip()=="OK 1"
+    subprocess.run(["pdftoppm","-scale-to","768","-aa","no","-aaVector","no","-png",str(shorthand),str(d/"short-pop")],check=True,stdout=subprocess.DEVNULL)
+    ours=Image.open(f"{shorthand}.0.ppm").convert("RGB")
+    reference=Image.open(d/"short-pop-1.png").convert("RGB")
+    mean=sum(ImageStat.Stat(ImageChops.difference(ours,reference)).mean)/3
+    assert mean<1.5,mean
+    print(f"PDF c/v/y and endpoint loop: Poppler mean abs RGB error {mean:.4f}")
     cases={
         "simple":(b".1 .2 .3 rg 0 0 100 100 re f",b"",True),
         "hole":(b"0 g 0 0 100 100 re 25 25 50 50 re f*",b"",True),
@@ -66,7 +95,19 @@ with tempfile.TemporaryDirectory(prefix="flow-vector-host-") as temp:
         "offscreen":(b"0 g -100 -100 1 1 re f",b"",True),
         "transform":(b"q 0 1 -1 0 100 0 cm 1 0 0 rg 0 0 50 50 re f Q",b"",True),
         "stroke":(b"0 0 100 100 re S",b"",False),
-        "curve":(b"0 0 m 10 10 20 30 40 50 c f",b"",False),
+        "curve":(b"0 0 m 10 10 20 30 40 50 c f",b"",True),
+        "curve-no-move":(b"10 10 20 30 40 50 c f",b"",False),
+        "curve-short-args":(b"0 0 m 10 10 20 30 40 c f",b"",False),
+        "curve-v-no-move":(b"10 10 20 20 v f",b"",False),
+        "curve-y-short-args":(b"0 0 m 10 10 20 y f",b"",False),
+        "curve-v-extra-args":(b"0 0 m 10 10 20 20 30 v f",b"",False),
+        "curve-excessive-control":(b"0 0 m 100000 100000 -100000 -100000 0 0 c f",b"",False),
+        "curve-edge-budget":(b"0 0 m "+b"0 100 100 100 100 0 c 100 -100 0 -100 0 0 c "*30+b"f",b"",False),
+        "curve-degenerate-loop":(b"10 10 m 10 10 10 10 10 10 c f",b"",True),
+        "curve-thin-single":(b"0 0 m 0 1000 0 -1000 0 100 c f",b"",True),
+        "curve-thin-scan-budget":(b"0 0 m 0 1000 0 -1000 0 100 c f "*128,b"",False),
+        "curve-offscreen-single":(b"-10000 -10000 m -9000 -10000 -11000 -10000 -10000 -10000 c f",b"",True),
+        "curve-offscreen-subdivision-budget":(b"-10000 -10000 m -9000 -10000 -11000 -10000 -10000 -10000 c f "*128,b"",False),
         "text":(b"0 0 50 50 re f BT /F1 12 Tf (hidden) Tj ET",b"",False),
         "clip":(b"0 0 50 50 re W n 0 0 100 100 re f",b"",False),
         "image":(b"0 0 50 50 re f /Im0 Do",b"",False),
@@ -74,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="flow-vector-host-") as temp:
         "unbalanced":(b"q 0 0 50 50 re f",b"",False),
         "bad-stack":(b"Q 0 0 50 50 re f",b"",False),
         "bad-color":(b"2 g 0 0 50 50 re f",b"",False),
-        "too-many-edges":(b"0 0 m "+b"1 1 l 2 2 l "*130+b"f",b"",False),
+        "too-many-edges":(b"0 0 m "+b"1 1 l 2 2 l "*260+b"f",b"",False),
         "too-many-paints":(b"0 0 1 1 re f "*129,b"",False),
         "work-budget":(b"0 0 100 100 re f "*16,b"",False),
         "huge-transform":(b"100000 0 0 100000 0 0 cm 100000 0 0 100000 0 0 cm 0 0 1 1 re f",b"",False),
@@ -97,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix="flow-vector-host-") as temp:
     assert Image.open(d/"offscreen.pdf.0.ppm").getpixel((384,384))==(255,255,255)
     print(f"{len(cases)} vector drawing/refusal and work-budget checks passed")
     rng=random.Random(491)
-    original=p.read_bytes()
+    original=curves.read_bytes()
     args=[]
     for i in range(250):
         b=bytearray(original)

@@ -3820,6 +3820,7 @@ mod procs {
         add(&mut modules, &mut count, pe::WINDOWSCODECS_BASE, 0, 0, None, b"WINDOWSCODECS.DLL");
         add(&mut modules, &mut count, pe::SHLWAPI_BASE, 0, 0, None, b"SHLWAPI.DLL");
         add(&mut modules, &mut count, pe::NTDLL_BASE, 0, 0, None, b"NTDLL.DLL");
+        add(&mut modules, &mut count, pe::BCRYPTPRIMITIVES_BASE, 0, 0, None, b"BCRYPTPRIMITIVES.DLL");
         // PEB_LDR_DATA: length, initialized, three list heads.
         peb_put32(frame, LDR, 0x58);
         unsafe { ((frame + LDR + 4) as *mut u8).write(1) }; // Initialized

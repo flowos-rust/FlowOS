@@ -39,6 +39,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_WRITE_PROTECT: u32 = 19;
+const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_FILE_EXISTS: u32 = 80;
@@ -18090,6 +18091,7 @@ fn module_by_name(state: &State, name: &[u8]) -> Option<u64> {
         (b"windowscodecs.dll", pe::WINDOWSCODECS_BASE),
         (b"shlwapi.dll", pe::SHLWAPI_BASE),
         (b"ntdll.dll", pe::NTDLL_BASE),
+        (b"bcryptprimitives.dll", pe::BCRYPTPRIMITIVES_BASE),
     ] {
         if matches(dll) {
             return Some(base);
@@ -18103,7 +18105,7 @@ fn known_module(state: &State, module: u64) -> bool {
         || state.dlls[..state.dll_count]
             .iter()
             .any(|d| d.base == module && d.flags & pe::DLL_LOADED != 0)
-        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE].contains(&module)
+        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE, pe::BCRYPTPRIMITIVES_BASE].contains(&module)
 }
 
 /// The full name the Win32 path queries report: Flow's C: mapping of
@@ -18134,6 +18136,7 @@ fn module_full_name(state: &State, module: u64, out: &mut [u8; 100]) -> Option<u
             pe::WINDOWSCODECS_BASE => b"WINDOWSCODECS.DLL",
             pe::SHLWAPI_BASE => b"SHLWAPI.DLL",
             pe::NTDLL_BASE => b"NTDLL.DLL",
+            pe::BCRYPTPRIMITIVES_BASE => b"BCRYPTPRIMITIVES.DLL",
             _ => return None,
         };
         out[..plain.len()].copy_from_slice(plain);
@@ -18271,6 +18274,45 @@ fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
     0 // STATUS_SUCCESS; Win32 last error untouched
 }
 
+/// BCryptPrimitives!ProcessPrng(PBYTE, SIZE_T) -> BOOL.
+/// Microsoft documents success for a valid request. Flow has no
+/// Windows per-processor generator: it supports requests up to 4096
+/// bytes using only the existing CPUID-gated RDRAND source. If that
+/// source fails, explicitly fail closed rather than return predictable
+/// bytes or false success. Validate the whole destination before
+/// requesting entropy, and commit a completed scratch buffer only.
+#[inline(never)]
+fn process_prng(process: usize, state: &mut State, at: u64, count: u64) -> u64 {
+    const MAX_REQUEST: u64 = 4096;
+    if count == 0 {
+        return 1; // No bytes requested, no pointer access.
+    }
+    if count > MAX_REQUEST {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !writable_ok(process, at, count) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    // Fail closed if this CPU cannot supply hardware randomness.
+    // No account-salt fallback, time, disk, or process identity input.
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut scratch = [0u8; MAX_REQUEST as usize];
+    let out = &mut scratch[..count as usize];
+    if !account::rdrand_bytes(out) {
+        // rdrand_bytes wipes its output on failure as well.
+        account::wipe(out);
+        return fail(state, ERROR_GEN_FAILURE, 0);
+    }
+    let ok = copy_to_user(process, at, out);
+    account::wipe(out);
+    if !ok {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1 // Keep the caller's LastError unchanged on success.
+}
+
 fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if !known_module(state, a[0]) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
@@ -18301,6 +18343,7 @@ fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
         pe::WINDOWSCODECS_BASE => Some(b"windowscodecs.dll"),
         pe::SHLWAPI_BASE => Some(b"shlwapi.dll"),
         pe::NTDLL_BASE => Some(b"ntdll.dll"),
+        pe::BCRYPTPRIMITIVES_BASE => Some(b"bcryptprimitives.dll"),
         _ => None,
     };
     let found = match system {
@@ -19864,6 +19907,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         471 => get_module_file_name_w(process, state, &a),
         472 => query_full_process_image_name_w(process, state, &a),
         477 => get_final_path_name_by_handle_w(process, state, &a),
+        478 => process_prng(process, state, a[0], a[1]),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

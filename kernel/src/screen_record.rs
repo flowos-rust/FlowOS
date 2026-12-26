@@ -7,16 +7,17 @@
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 200;
 pub const FPS: u32 = 2;
-pub const MAX_FRAMES: usize = 10;
+pub const QUICK_FRAMES: usize = 10;
+pub const MAX_FRAMES: usize = 40;
 pub const SAMPLE_TICKS: u64 = 50; // 100 Hz PIT
-pub const CAPTURE_TICKS: u64 = SAMPLE_TICKS * MAX_FRAMES as u64;
 const ROW: usize = (WIDTH * 3 + 3) & !3;
 const PIXEL_BYTES: usize = ROW * HEIGHT;
 const FRAME_CHUNK: usize = PIXEL_BYTES + 8;
 const MOVI_TYPE: usize = 220;
 const FRAME_START: usize = MOVI_TYPE + 4;
 pub const CAPACITY: usize = FRAME_START + MAX_FRAMES * FRAME_CHUNK + 8 + MAX_FRAMES * 16;
-const _: () = assert!(CAPACITY <= 2 * 1024 * 1024);
+const _: () = assert!(CAPACITY <= 8 * 1024 * 1024);
+const _: () = assert!(FRAME_START + QUICK_FRAMES * FRAME_CHUNK + 8 + QUICK_FRAMES * 16 <= 2 * 1024 * 1024);
 
 fn fourcc(out: &mut [u8], at: usize, tag: &[u8; 4]) {
     out[at..at + 4].copy_from_slice(tag);

@@ -309,6 +309,7 @@ fn rebuild_peb(process: usize, state: &State) {
         (pe::WINDOWSCODECS_BASE, b"WINDOWSCODECS.DLL"),
         (pe::SHLWAPI_BASE, b"SHLWAPI.DLL"),
         (pe::NTDLL_BASE, b"NTDLL.DLL"),
+        (pe::BCRYPTPRIMITIVES_BASE, b"BCRYPTPRIMITIVES.DLL"),
     ] {
         add(&mut modules, &mut count, base, 0, 0, None, name);
     }
@@ -633,6 +634,7 @@ fn is_system_base(base: u64) -> bool {
         pe::WINDOWSCODECS_BASE,
         pe::SHLWAPI_BASE,
         pe::NTDLL_BASE,
+        pe::BCRYPTPRIMITIVES_BASE,
     ]
     .contains(&base)
 }

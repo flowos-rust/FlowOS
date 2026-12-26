@@ -1,17 +1,29 @@
-//! Filled straight-edge PDF paths (DeviceGray/RGB), an intentionally strict
-//! vector-only subset. Unsupported text, strokes, curves, clipping, images,
+//! Filled straight-edge and cubic Bézier PDF paths (DeviceGray/RGB), an
+//! intentionally strict vector-only subset. Unsupported text, strokes, clipping, images,
 //! transparency or annotation cause refusal, not a misleading partial page.
 use super::{coord, box_dims, dict_get, field, read_page_contents, reference,
     name_valid, Lex, Pdf, R, MAX_CONTENT, LIMIT, TREE_LIMIT};
 
 const BAD_VECTOR:&str="PDF vector preview: unsupported drawing or page transform.";
 const MAX_DIM:usize=768;
-const MAX_EDGES:usize=128;
+const MAX_EDGES:usize=512;
+// Bound both subdivision and scan work independently of painted area.
+// The write budget alone does not bound thin/off-page path scanning.
+const MAX_CURVE_DEPTH:u8=12;
+const CURVE_BUDGET:usize=16_384;
+const SCAN_BUDGET:usize=4*1024*1024;
 const MAX_PAINTS:usize=128;
 const WRITE_BUDGET:usize=8*1024*1024;
 const ONE:i64=1_000_000;
 const LIMIT_COORD:i64=100_000*ONE;
 const SUB:i64=256;
+// Flatness in fitted pixel coordinates. The control polygon of the
+// difference B(t)-line(t) has inner points 3*P1-2*P0-P3 and
+// 3*P2-P0-2*P3, divided by 3. Bounding both coordinate errors bounds
+// its entire convex hull, including loops and collinear backtracking.
+// Midpoint integer truncation adds at most 1.5 subpixels per recursion
+// level, so the fitted approximation is comfortably below 1/4 pixel.
+const CURVE_EPS:i64=SUB/8;
 
 pub struct VectorPage {
     pub count:usize,
@@ -61,6 +73,7 @@ fn render(pdf:&Pdf<'_>,page:&[u8],scratch:&mut[u8],pixels:&mut[u8])->R<(usize,us
         pixels,width,height,media:[media[2],media[3]],state:INITIAL,
         stack:[INITIAL;16],depth:0,edges:[EMPTY_EDGE;MAX_EDGES],n_edges:0,
         first:None,last:None,move_budget:0,painted:0,budget:WRITE_BUDGET,
+        curve_budget:CURVE_BUDGET,scan_budget:SCAN_BUDGET,
     };
     painter.program(&scratch[..total])?;
     Ok((width,height))
@@ -87,6 +100,7 @@ struct Painter<'a>{
     state:State,stack:[State;16],depth:usize,
     edges:[Edge;MAX_EDGES],n_edges:usize,first:Option<Point>,last:Option<Point>,
     move_budget:usize,painted:usize,budget:usize,
+    curve_budget:usize,scan_budget:usize,
 }
 impl Painter<'_>{
     fn transformed(&self,x:i64,y:i64)->R<Point>{
@@ -125,6 +139,37 @@ impl Painter<'_>{
         let a=self.last.ok_or(BAD_VECTOR)?;
         self.edge(a,p)?;self.last=Some(p);Ok(())
     }
+    fn midpoint(a:Point,b:Point)->Point{
+        Point{x:(a.x+b.x)/2,y:(a.y+b.y)/2}
+    }
+    fn flat(a:Point,b:Point,c:Point,d:Point)->bool{
+        let close=|a:i64,b:i64,c:i64,d:i64|
+            (3*b-2*a-d).abs()<=3*CURVE_EPS &&
+            (3*c-a-2*d).abs()<=3*CURVE_EPS;
+        close(a.x,b.x,c.x,d.x)&&close(a.y,b.y,c.y,d.y)
+    }
+    // Split in transformed fitted coordinates so the flatness tolerance is
+    // expressed in output pixels, including affine-scaled or rotated curves.
+    // All Point coordinates are already limited to ±1e9; midpoint and
+    // flatness arithmetic therefore fit i64, even for malformed input.
+    fn flatten(&mut self,a:Point,b:Point,c:Point,d:Point,depth:u8)->R<()>{
+        self.curve_budget=self.curve_budget.checked_sub(1).ok_or(LIMIT)?;
+        if Self::flat(a,b,c,d){return self.edge(a,d)}
+        if depth==MAX_CURVE_DEPTH{return Err(LIMIT)}
+        let ab=Self::midpoint(a,b);
+        let bc=Self::midpoint(b,c);
+        let cd=Self::midpoint(c,d);
+        let abc=Self::midpoint(ab,bc);
+        let bcd=Self::midpoint(bc,cd);
+        let mid=Self::midpoint(abc,bcd);
+        self.flatten(a,ab,abc,mid,depth+1)?;
+        self.flatten(mid,bcd,cd,d,depth+1)
+    }
+    fn cubic(&mut self,b:Point,c:Point,d:Point)->R<()>{
+        let a=self.last.ok_or(BAD_VECTOR)?;
+        self.flatten(a,b,c,d,0)?;
+        self.last=Some(d);Ok(())
+    }
     fn clear(&mut self){
         self.first=None;self.last=None;self.n_edges=0;self.move_budget=0;
     }
@@ -149,6 +194,8 @@ impl Painter<'_>{
         if min_y<max_y {
             let lo=center_ceil(min_y,self.height);
             let hi=center_ceil(max_y,self.height);
+            self.scan_budget=self.scan_budget.checked_sub(
+                (hi-lo).checked_mul(self.n_edges).ok_or(LIMIT)?).ok_or(LIMIT)?;
             for row in lo..hi {
                 let y=row as i64*SUB+SUB/2;
                 // Half-open edge crossing at each pixel-center scanline;
@@ -234,6 +281,15 @@ impl Painter<'_>{
                     self.state.rgb=[Self::color(r)?,Self::color(g)?,Self::color(b)?];}
                 b"m"=>{let [x,y]=Self::numbers(a)?;self.start(self.transformed(x,y)?)?;}
                 b"l"=>{let [x,y]=Self::numbers(a)?;self.line(self.transformed(x,y)?)?;}
+                b"c"=>{let [x1,y1,x2,y2,x3,y3]=Self::numbers(a)?;
+                    self.cubic(self.transformed(x1,y1)?,self.transformed(x2,y2)?,
+                        self.transformed(x3,y3)?)?;}
+                b"v"=>{let [x2,y2,x3,y3]=Self::numbers(a)?;
+                    let first=self.last.ok_or(BAD_VECTOR)?;
+                    self.cubic(first,self.transformed(x2,y2)?,self.transformed(x3,y3)?)?;}
+                b"y"=>{let [x1,y1,x3,y3]=Self::numbers(a)?;
+                    let last=self.transformed(x3,y3)?;
+                    self.cubic(self.transformed(x1,y1)?,last,last)?;}
                 b"h" if n==0=>self.close()?,
                 b"re"=>{let [x,y,w,h]=Self::numbers(a)?;self.rectangle(x,y,w,h)?;}
                 b"f"|b"F" if n==0=>self.paint(false)?,

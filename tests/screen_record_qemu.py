@@ -37,6 +37,8 @@ def run():
         p.add_argument('--'+name,required=True,type=Path)
     for name in ('mcopy','ffprobe','ffmpeg'):
         p.add_argument('--'+name,default=name)
+    p.add_argument('--quick', action='store_true', help='Test the old 5-second quick mode instead of the 20-second long mode')
+    p.add_argument('--boot-timeout', type=int, default=180)
     a=p.parse_args()
     trial=regular(a.trial); before=digest(trial)
     a.out.mkdir(parents=True,exist_ok=False); out=a.out.resolve()
@@ -66,18 +68,18 @@ def run():
         proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,bufsize=0)
         try:
             q=Qmp(proc);q.message();q.call('qmp_capabilities')
-            wait_text(serial,'desktop: System + Files open',150)
+            wait_text(serial,'desktop: System + Files open',a.boot_timeout)
             time.sleep(2)
             q.key('meta_l','r')
             wait_text(serial,"shortcut: Win+R typed 'run ' in the Terminal",15)
-            time.sleep(.7); q.key('esc'); q.text('record')
+            time.sleep(.7); q.key('esc'); q.text('record' if a.quick else 'record long')
             wait_text(serial,'record: captured presented frame 1',30)
             q.shot(out/'active.ppm')
             # A visible change to the native compositor, not host pixels.
             q.key('meta_l','d')
             wait_text(serial,'shortcut: Win+D',10)
             time.sleep(1); q.key('meta_l','d')
-            wait_text(serial,'record: saved REC00002.AVI',60)
+            wait_text(serial,'record: saved REC00002.AVI',180)
             time.sleep(1);q.shot(out/'saved.ppm')
             # Reopen the exact guest-saved file in its own Video player.
             q.key('meta_l','r');time.sleep(.7);q.key('esc');q.text('video rec00002.avi')
@@ -87,14 +89,14 @@ def run():
             opened=re.search(r'video: opened rec00002\.avi.*',text).group(0)
             assert '320x200 fps=2/1' in opened and 'playable=1' in opened and 'audio_kind=0' in opened
             n=int(re.search(r'frames=(\d+)',opened).group(1))
-            assert 2<=n<=10
+            assert (2<=n<=10 if a.quick else 21<=n<=40), f'unexpected frame count: {n}'
             time.sleep(1);q.shot(out/'playback-open.ppm')
             q.key('spc')
             wait_text(serial,'video: playing pos_ms=0 frame=0',15)
-            wait_text(serial,f'video: ended frames={n}',25)
+            wait_text(serial,f'video: ended frames={n}',90)
             time.sleep(1);q.shot(out/'playback-ended.ppm')
             # Start again, then cancel rather than creating another file.
-            q.key('meta_l','r');time.sleep(.7);q.key('esc');q.text('record')
+            q.key('meta_l','r');time.sleep(.7);q.key('esc');q.text('record long')
             deadline=time.monotonic()+20
             while serial.read_text(errors='replace').count('record: started desktop-only video')<2:
                 assert time.monotonic()<deadline,'second recording did not start'
@@ -117,6 +119,9 @@ def run():
     st,=meta['streams']
     assert (st['codec_name'],st['width'],st['height'],st['r_frame_rate'])==('rawvideo',320,200,'2/1')
     assert int(st['nb_frames'])==n and float(st['duration'])==n/2
+    assert a.quick or clip.stat().st_size>2*1024*1024,'long-mode file did not exceed generic writer bound'
+    assert clip.stat().st_size<8*1024*1024
+    assert 'record: started desktop-only video, nominal 2 fps, frame limit=' + ('10' if a.quick else '40') in serial.read_text(errors='replace')
     md5=subprocess.check_output([a.ffmpeg,'-v','error','-i',str(clip),'-f','framemd5','-'],text=True)
     lines=[x for x in md5.splitlines() if x and not x.startswith('#')]
     assert len(lines)==n and len({x.rsplit(',',1)[-1].strip() for x in lines})>=2,'captured frames never changed'
@@ -126,7 +131,7 @@ def run():
     for ppm in out.glob('*.ppm'):
         Image.open(ppm).save(ppm.with_suffix('.png'))
     # Contact sheet of the exact exported pixels; not reconstructed art.
-    subprocess.run([a.ffmpeg,'-v','error','-i',str(clip),'-vf','tile=2x5','-frames:v','1',str(out/'recorded-frames.png')],check=True)
+    subprocess.run([a.ffmpeg,'-v','error','-i',str(clip),'-vf',('tile=2x5' if a.quick else 'tile=4x10'),'-frames:v','1',str(out/'recorded-frames.png')],check=True)
     print('PASS native recording, native playback/end, external decode, distinct frames, collision marker unchanged, cancel no output')
     print('Guest AVI:',n,'frames,',n/2,'seconds,',clip.stat().st_size,'bytes, SHA256',digest(clip),'Original trial SHA256',before)
 if __name__=='__main__':run()

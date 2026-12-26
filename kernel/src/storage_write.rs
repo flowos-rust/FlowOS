@@ -80,6 +80,10 @@ use super::*;
 use crate::rtc;
 
 const MAX_FILE: usize = 2 * 1024 * 1024;
+// Only the native recorder's fixed-name, create-only door may use this
+// larger whole-file cap. It buffers the capture in RAM until save so a
+// cancellation never creates a recording or partially written file.
+const MAX_RECORD_FILE: usize = crate::screen_record::CAPACITY;
 /// The streamed door's bound: one Win32 file handle may grow a
 /// file to 32 MiB, written and read in bounded chunks at an
 /// offset, never as one whole-file snapshot.  The generic
@@ -105,6 +109,8 @@ enum Door {
     Normal,
     // Same narrow permissions as Normal, but creates a new name only.
     NewFile,
+    // The recorder chooses one of 999 fixed root AVI names, never an external path.
+    Recording,
     Account,
     Store,
     /// The trash doors at the bottom of this file only: fixed
@@ -1076,7 +1082,11 @@ impl State {
         if !self.fat.writable {
             return Err("this disk is read-only (not FLOWDATA)");
         }
-        if data.len() > MAX_FILE {
+        if door == Door::Recording {
+            if data.len() > MAX_RECORD_FILE {
+                return Err("recording exceeds its bounded buffer");
+            }
+        } else if data.len() > MAX_FILE {
             return Err("file is larger than 2 MiB");
         }
         let (parts, count) = split_path(path)?;
@@ -1087,7 +1097,7 @@ impl State {
         let scan = self.scan_dir(parent, name)?;
         let existing = scan.found;
         if let Some(entry) = existing {
-            if door == Door::NewFile {
+            if matches!(door, Door::NewFile | Door::Recording) {
                 return Err("conflict: that name already exists; nothing replaced");
             }
             if entry.attributes & 0x10 != 0 {
@@ -1128,10 +1138,12 @@ impl State {
 
         let bytes = self.cluster_bytes();
         let needed = data.len().div_ceil(bytes);
-        // Static: 2 MiB at 512-byte clusters is an 8 KiB table, and a
-        // Win32 syscall kernel stack is not the place for it.  Disk
-        // work is one interrupts-off task at a time.
-        static mut CLUSTERS: [u32; MAX_FILE / 512] = [0; MAX_FILE / 512];
+        // Static: the largest bounded save is the recorder (under
+        // 8 MiB at 512-byte clusters), not the generic writer's 2 MiB.
+        // No such table on the kernel stack. Disk work is one
+        // interrupts-off task at a time.
+        const TABLE: usize = (MAX_RECORD_FILE + 511) / 512;
+        static mut CLUSTERS: [u32; TABLE] = [0; TABLE];
         let clusters = unsafe { &mut *ptr::addr_of_mut!(CLUSTERS) };
         if needed > 0 {
             self.allocate(needed, clusters)?;
@@ -1948,6 +1960,33 @@ pub fn write_new_file(path: &[u8], data: &[u8]) -> Done {
         super::note_change(path);
     }
     result
+}
+
+/// Native desktop recorder only. The caller supplies its finalized
+/// AVI bytes, not a destination. Use the normal guarded writer and
+/// strict create-only door, with the recorder-only larger bound.
+/// Existing names are independently refused even if a lookup fails.
+pub fn write_recording(data: &[u8]) -> Result<[u8; 12], &'static str> {
+    if data.len() < 224 || data.len() > MAX_RECORD_FILE
+        || &data[..4] != b"RIFF" || &data[8..12] != b"AVI "
+        || le32(data, 4) as usize != data.len() - 8
+    {
+        return Err("record: invalid final AVI length or header");
+    }
+    let state = state()?;
+    for n in 1..=999u32 {
+        let mut name = *b"REC00000.AVI";
+        name[5] = b'0' + (n / 100) as u8;
+        name[6] = b'0' + (n / 10 % 10) as u8;
+        name[7] = b'0' + (n % 10) as u8;
+        if state.lookup(&name).is_some() {
+            continue;
+        }
+        state.write_file_inner(&name, data, Door::Recording)?;
+        super::note_change(&name);
+        return Ok(name);
+    }
+    Err("record: no free REC00001 to REC00999 name")
 }
 
 /// Archive input is narrower than the ordinary read_file door: no

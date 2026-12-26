@@ -83,6 +83,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('kernel',type=Path)
     p.add_argument('output',type=Path)
+    p.add_argument('--native-samples',action='store_true',help='include original generated BMP, WAV, ZIP and PDF samples')
     a=p.parse_args();helper=runpy.run_path(str(Path(__file__).with_name('rebuild-trial.py')))
     helper['regular'](a.kernel);digest=helper['digest']
     if a.output.exists() or a.output.is_symlink():p.error('Output already exists; no overwrite.')
@@ -97,12 +98,22 @@ def main():
         command('mmd','-i',esp,'::/EFI','::/EFI/BOOT');command('mcopy','-i',esp,a.kernel,'::/EFI/BOOT/BOOTX64.EFI')
         hello=td/'HELLO.TXT';hello.write_text('Flow OS minimal source-built image.\nNative applications are in the kernel.\nLegacy demo executables and TLS root store are not bundled.\n',encoding='utf-8')
         command('mcopy','-i',data,hello,'::/HELLO.TXT');command('mmd','-i',data,'::/DOCUMENTS')
+        samples=[]
+        if a.native_samples:
+            samples=runpy.run_path(str(Path(__file__).with_name('native-samples.py')))['generate'](td)
+            for item in samples:command('mcopy','-i',data,item,'::/'+item.name)
         write_gpt(disk,esp,data);helper['esp_bounds'](disk);verify_backup(disk)
         for source,offset,count in [(esp,ESP_START,ESP_SECTORS),(data,DATA_START,DATA_SECTORS)]:
             if digest(source)!=digest(disk,offset*SECTOR,(offset+count)*SECTOR):raise ValueError('Partition byte readback mismatch')
         readback=td/'readback.efi';command('mcopy','-i',f'{disk}@@{ESP_START*SECTOR}','::/EFI/BOOT/BOOTX64.EFI',readback)
         if digest(readback)!=source_hash or digest(a.kernel)!=source_hash:raise ValueError('Kernel readback mismatch')
+        for item in samples:
+            sample_readback=td/('readback-'+item.name)
+            command('mcopy','-i',f'{disk}@@{DATA_START*SECTOR}','::/'+item.name,sample_readback)
+            if digest(sample_readback)!=digest(item):raise ValueError('Sample readback mismatch: '+item.name)
+            print('Sample verified:',item.name,digest(item))
         os.link(disk,a.output)
-    print('Minimal image SHA-256:',digest(a.output));print('Profile: native kernel and text fixture only; legacy demo and TLS assets excluded.')
+    print('Minimal image SHA-256:',digest(a.output))
+    print('Profile: native kernel and '+('original generated media/archive/PDF fixtures' if a.native_samples else 'text fixture only')+'; legacy demo and TLS assets excluded.')
 
 if __name__=='__main__': main()

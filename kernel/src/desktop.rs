@@ -1488,6 +1488,7 @@ pub struct Desktop {
     record_started_tick: u64,
     record_next_tick: u64,
     record_frames: usize,
+    record_limit: usize,
     /// The open delete confirmation is Shift+Delete's permanent
     /// one, and says so in as many words.
     permanent_delete: bool,
@@ -1933,6 +1934,7 @@ impl Desktop {
             record_started_tick: 0,
             record_next_tick: 0,
             record_frames: 0,
+            record_limit: screen_record::QUICK_FRAMES,
             permanent_delete: false,
             notifications: [NO_NOTIFICATION; 8],
             notification_count: 0,
@@ -3166,7 +3168,7 @@ impl Desktop {
             self.push_line(
                 b"PrintScreen / Win+Shift+S: BMP saved + picture copied, paste it anywhere",
             );
-            self.push_line(b"record [start|stop|cancel|status]: short silent desktop AVI, 320x200");
+            self.push_line(b"record [start|long|stop|cancel|status]: silent 320x200 AVI, 5s or 20s");
             self.push_line(
                 b"shell: $n = 42  Get-ChildItem | Where-Object Size -gt 1000  (help shell)",
             );
@@ -7013,7 +7015,7 @@ impl Desktop {
         if arg.eq_ignore_ascii_case(b"status") {
             let mut b = Buf::new();
             b.s(if self.record_active { "record: active, captured " } else { "record: idle, captured " })
-                .n(self.record_frames as u64).s("/10 frames");
+                .n(self.record_frames as u64).s("/").n(self.record_limit as u64).s(" frames");
             self.push_line(b.as_str().as_bytes());
         } else if arg.eq_ignore_ascii_case(b"cancel") {
             if self.record_active {
@@ -7031,7 +7033,7 @@ impl Desktop {
             } else {
                 self.push_line(b"record: idle");
             }
-        } else if arg.is_empty() || arg.eq_ignore_ascii_case(b"start") {
+        } else if arg.is_empty() || arg.eq_ignore_ascii_case(b"start") || arg.eq_ignore_ascii_case(b"long") {
             if self.record_active {
                 self.push_line(b"record: already active; record stop or record cancel");
             } else if self.screen_record_forbidden() {
@@ -7044,12 +7046,21 @@ impl Desktop {
                 self.record_started_tick = now;
                 self.record_next_tick = now;
                 self.record_frames = 0;
-                self.push_line(b"Recording desktop only, silent AVI; up to 10 frames");
-                self.notify(0, b"Recording: silent 320x200 AVI, up to 5s playback");
-                serial::write(b"record: started desktop-only video, nominal 2 fps\n");
+                let long = arg.eq_ignore_ascii_case(b"long");
+                self.record_limit = if long { screen_record::MAX_FRAMES } else { screen_record::QUICK_FRAMES };
+                if long {
+                    self.push_line(b"Recording desktop only, silent AVI; up to 40 frames (20s)");
+                    self.notify(0, b"Recording: silent 320x200 AVI, up to 20s playback");
+                } else {
+                    self.push_line(b"Recording desktop only, silent AVI; up to 10 frames (5s)");
+                    self.notify(0, b"Recording: silent 320x200 AVI, up to 5s playback");
+                }
+                serial::write(b"record: started desktop-only video, nominal 2 fps, frame limit=");
+                serial::num(self.record_limit as u64);
+                serial::write(b"\n");
             }
         } else {
-            self.push_line(b"usage: record [start|stop|cancel|status]");
+            self.push_line(b"usage: record [start|long|stop|cancel|status]");
         }
     }
 
@@ -7078,22 +7089,7 @@ impl Desktop {
         let buffer = unsafe { &mut *ptr::addr_of_mut!(RECORD_BUFFER) };
         let result = screen_record::finish(buffer, frames).ok_or("record: no valid frames")
             .and_then(|length| {
-                disk(|| {
-                    for n in 1..=999u32 {
-                        let mut name = *b"REC00000.AVI";
-                        name[5] = b'0' + (n / 100) as u8;
-                        name[6] = b'0' + (n / 10 % 10) as u8;
-                        name[7] = b'0' + (n % 10) as u8;
-                        if storage::path_info(&name).is_some() {
-                            continue;
-                        }
-                        // Even a stale or failed lookup cannot replace
-                        // existing data: the writer independently refuses.
-                        storage::write_new_file(&name, &buffer[..length])?;
-                        return Ok((name, length));
-                    }
-                    Err("record: no free REC00001 to REC00999 name")
-                })
+                disk(|| storage::write_recording(&buffer[..length]).map(|name| (name, length)))
             });
         buffer.fill(0);
         match result {
@@ -7128,7 +7124,7 @@ impl Desktop {
 
     /// Requests repaint on the native main loop even if nothing
     /// moved. Slow drawing may miss nominal 2-fps intervals; do not
-    /// fabricate frames, and stop after a bounded 10 seconds of ticks.
+    /// fabricate frames, and stop after twice the requested playback duration.
     pub fn screen_record_due(&mut self) -> bool {
         if !self.record_active {
             return false;
@@ -7138,7 +7134,7 @@ impl Desktop {
             return true;
         }
         let now = TICKS.load(Ordering::SeqCst);
-        if now.wrapping_sub(self.record_started_tick) >= screen_record::CAPTURE_TICKS * 2 {
+        if now.wrapping_sub(self.record_started_tick) >= screen_record::SAMPLE_TICKS * self.record_limit as u64 * 2 {
             self.finish_screen_record();
             return true;
         }
@@ -7176,7 +7172,7 @@ impl Desktop {
         serial::write(b"record: captured presented frame ");
         serial::num(self.record_frames as u64);
         serial::write(b"\n");
-        if self.record_frames == screen_record::MAX_FRAMES {
+        if self.record_frames == self.record_limit {
             self.finish_screen_record();
             return true;
         }
@@ -8612,10 +8608,12 @@ impl Desktop {
         // panel and the cached backdrop; it also works in native Video
         // fullscreen. Foreign exclusive scanout is never recorded.
         if self.record_active {
-            let x = (self.width - 124).max(0);
-            c.rounded_rect(x, 42, 112, 30, 10, Color::hex(0x7e1728), 255);
+            let x = (self.width - 152).max(0);
+            c.rounded_rect(x, 42, 140, 30, 10, Color::hex(0x7e1728), 255);
             c.circle(x + 14, 57, 6, Color::hex(0xff6767), 255);
-            draw_text(c, Style::SmallBold, x + 27, 49, "REC  •  2 fps", WHITE, false);
+            let mut progress = Buf::new();
+            progress.s("REC  ").n(self.record_frames as u64).s("/").n(self.record_limit as u64).s(" frames");
+            draw_text(c, Style::SmallBold, x + 27, 49, progress.as_str(), WHITE, false);
         }
         // A queued region is captured from this very frame, so the
         // pointer does not ride into the picture's corner.

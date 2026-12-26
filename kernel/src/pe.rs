@@ -116,6 +116,7 @@ pub const DWMAPI_BASE: u64 = COMPAT + 0x1_7000;
 pub const WINDOWSCODECS_BASE: u64 = COMPAT + 0x1_8000;
 pub const SHLWAPI_BASE: u64 = COMPAT + 0x1_9000;
 pub const NTDLL_BASE: u64 = COMPAT + 0x1_a000;
+pub const BCRYPTPRIMITIVES_BASE: u64 = COMPAT + 0x1_b000;
 
 // Flow's Win32 compatibility profile, shared by the PEB and RtlGetVersion.
 // It is not a claim to implement Windows 10 or any of its builds.
@@ -1189,6 +1190,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"GetProcessId", 475, 1),
     (b"kernel32.dll", b"GetExitCodeProcess", 476, 2),
     (b"kernel32.dll", b"GetFinalPathNameByHandleW", 477, 4),
+    (b"bcryptprimitives.dll", b"ProcessPrng", 478, 2),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2065,6 +2067,7 @@ global_asm!(
     FLOW_WIN32 475, 1
     FLOW_WIN32 476, 2
     FLOW_WIN32 477, 4
+    FLOW_WIN32 478, 2
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -3832,6 +3835,7 @@ fn system_dll(name: &[u8]) -> bool {
         b"windowscodecs.dll",
         b"shlwapi.dll",
         b"ntdll.dll",
+        b"bcryptprimitives.dll",
     ]
     .iter()
     .any(|d| name.eq_ignore_ascii_case(d))

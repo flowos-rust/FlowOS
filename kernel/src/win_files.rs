@@ -247,6 +247,107 @@ fn drive_path_argument(
     normalize_drive(&raw[..n], &state.cwd[..state.cwd_len], out, allow_root)
 }
 
+/// Lexical DOS paths do not consult the disk or expand 8.3 aliases.
+/// Absolute drive letters are valid syntax even when the drive is absent.
+/// Flow has only a C: working directory, and no UNC/device namespace here.
+fn get_full_path_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let n = match wide_path_utf8(process, a[0], &mut raw) {
+        Ok(n) => n,
+        Err(error) => return fail(state, error, 0),
+    };
+    let raw = &raw[..n];
+    let sep = |b: u8| matches!(b, b'/' | b'\\');
+    if raw.get(..2).is_some_and(|pair| pair.iter().copied().all(sep))
+        || raw.starts_with(br"\??\")
+    {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let (drive, tail) = if raw.get(1) == Some(&b':') {
+        if !raw[0].is_ascii_alphabetic() { return fail(state, ERROR_INVALID_NAME, 0); }
+        (raw[0], &raw[2..])
+    } else { (b'C', raw) };
+    let absolute = tail.first().copied().is_some_and(sep);
+    if !absolute && !drive.eq_ignore_ascii_case(&b'C') {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    // CWD plus the bounded input, DOS prefix and possible trailing separator.
+    let mut name = [0u8; PATH_MAX + PATH_INPUT_MAX + 4];
+    name[..3].copy_from_slice(&[if absolute { drive } else { b'C' }, b':', b'\\']);
+    let mut len = 3;
+    if !absolute {
+        for &byte in &state.cwd[..state.cwd_len] {
+            name[len] = if byte == b'/' { b'\\' } else { byte };
+            len += 1;
+        }
+    }
+    let mut parts = tail.split(|&b| sep(b)).filter(|p| !p.is_empty()).peekable();
+    let mut trailing = tail.last().copied().is_some_and(sep);
+    while let Some(mut component) = parts.next() {
+        if component == b"." { continue; }
+        if component == b".." {
+            if len > 3 {
+                len = name[..len].iter().rposition(|&b| b == b'\\').unwrap().max(3);
+            }
+            continue;
+        }
+        if component.iter().any(|&b| b < 0x20 || b == b':') {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        if parts.peek().is_none() && !trailing {
+            while matches!(component.last(), Some(b'.' | b' ')) {
+                component = &component[..component.len() - 1];
+            }
+            if component.is_empty() {
+                trailing = true;
+                continue;
+            }
+        } else if matches!(component.last(), Some(b'.' | b' ')) {
+            // Do not guess the version-dependent DOS normalization of
+            // intermediate names that end in a dot or a space.
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        let base = component.split(|&b| b == b'.').next().unwrap().trim_ascii_end();
+        if [b"CON".as_slice(), b"AUX", b"PRN", b"NUL", b"CONIN$", b"CONOUT$"]
+            .iter().any(|name| base.eq_ignore_ascii_case(name))
+            || (base.len() == 4 && (base[..3].eq_ignore_ascii_case(b"COM")
+                || base[..3].eq_ignore_ascii_case(b"LPT")) && matches!(base[3], b'1'..=b'9'))
+        {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        if len > 3 { name[len] = b'\\'; len += 1; }
+        name[len..len + component.len()].copy_from_slice(component);
+        len += component.len();
+    }
+    if trailing && len > 3 { name[len] = b'\\'; len += 1; }
+    let Ok(text) = core::str::from_utf8(&name[..len]) else {
+        return fail(state, ERROR_NO_UNICODE_TRANSLATION, 0);
+    };
+    let mut wide = [0u8; (PATH_MAX + PATH_INPUT_MAX + 5) * 2];
+    let (mut units, mut part) = (0usize, 0usize);
+    for unit in text.encode_utf16() {
+        wide[2 * units..2 * units + 2].copy_from_slice(&unit.to_le_bytes());
+        units += 1;
+        if unit == u16::from(b'\\') { part = units; }
+    }
+    if a[1] as u32 as usize <= units { return (units + 1) as u64; }
+    let bytes = 2 * (units + 1);
+    if !user_write_range(process, a[2], bytes)
+        || (a[3] != 0 && !user_write_range(process, a[3], 8))
+    {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if a[3] != 0 && io_ranges_overlap(a[2], bytes as u64, a[3], 8) {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !copy_to_user(process, a[2], &wide[..bytes]) { return fail(state, ERROR_NOACCESS, 0); }
+    if a[3] != 0 {
+        let pointer = if part == units { 0 } else { a[2] + 2 * part as u64 };
+        if !copy_to_user(process, a[3], &pointer.to_le_bytes()) { return fail(state, ERROR_NOACCESS, 0); }
+    }
+    units as u64
+}
+
 /// Expand the real FAT names without changing the input's path form:
 /// relative paths stay relative, and DOS-root and verbatim prefixes stay
 /// as supplied. Components with no long spelling keep their input case.

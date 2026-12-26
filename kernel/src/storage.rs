@@ -789,6 +789,52 @@ pub(super) fn short_display(short: &[u8; 11], out: &mut [u8; 12]) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FileRangeId(u32, u32, [u8; 11]);
 
+// An open Win32 file pins its FLOWDATA directory entry. FAT aliases
+// share an identity, and moves/deletes of its ancestors must not turn
+// an existing path-backed handle into access to a replacement file.
+pub(crate) const FLOW_OPEN_SLOTS: usize = 8;
+pub(crate) const FLOW_SHARE_READ: u8 = 1;
+pub(crate) const FLOW_SHARE_WRITE: u8 = 2;
+pub(crate) const FLOW_SHARE_ALL: u8 = 7;
+pub(crate) const FLOW_SHARING_VIOLATION: &str = "file is in use by a Win32 handle";
+
+#[derive(Clone, Copy)]
+struct FlowOpen {
+    file: FileRangeId,
+    parents: [u32; 8],
+    access: u8,
+    share: u8,
+}
+static mut FLOW_OPEN: [Option<FlowOpen>; FLOW_OPEN_SLOTS] = [None; FLOW_OPEN_SLOTS];
+fn flow_open() -> &'static mut [Option<FlowOpen>; FLOW_OPEN_SLOTS] {
+    // Guest syscalls and desktop storage commands are serialized on one CPU.
+    unsafe { &mut *ptr::addr_of_mut!(FLOW_OPEN) }
+}
+
+pub(crate) fn release_flow_open(slot: usize) { flow_open()[slot] = None; }
+
+pub(crate) fn flow_sharing_conflict(path: &[u8], requested: u8, shared: u8) -> bool {
+    if flow_open().iter().all(Option::is_none) { return false; }
+    let Some(file) = file_range_id(path) else { return false; };
+    flow_open().iter().flatten().any(|other| other.file == file && (
+        requested & !other.share != 0 || other.access & !shared != 0
+    ))
+}
+
+pub(crate) fn track_flow_open(slot: usize, path: &[u8], access: u8, share: u8) -> bool {
+    let Some(file) = file_range_id(path) else { return false; };
+    let Some(state) = (unsafe { (*ptr::addr_of!(STATE)).as_ref() }) else { return false; };
+    let mut parents = [0; 8];
+    for (i, (at, _)) in path.iter().enumerate().filter(|&(_, byte)| *byte == b'/').enumerate() {
+        let Some(parent) = state.lookup(&path[..at]) else { return false; };
+        let Some(saved) = parents.get_mut(i) else { return false; };
+        if !parent.info.directory { return false; }
+        *saved = parent.cluster;
+    }
+    flow_open()[slot] = Some(FlowOpen { file, parents, access, share });
+    true
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     info: FileInfo,
@@ -1117,6 +1163,17 @@ impl State {
             cluster = entry.cluster;
         }
         result
+    }
+
+    fn path_has_flow_open(&self, path: &[u8]) -> bool {
+        if !self.fat.flowdata || flow_open().iter().all(Option::is_none) { return false; }
+        let Some(entry) = self.lookup(path) else { return false; };
+        if entry.info.directory {
+            entry.cluster >= 2 && flow_open().iter().flatten().any(|open| open.parents.contains(&entry.cluster))
+        } else {
+            let key = FileRangeId(entry.location.0, entry.location.1, entry.short);
+            flow_open().iter().flatten().any(|open| open.file == key)
+        }
     }
 
     fn read_at(&self, path: &[u8], offset: usize, out: &mut [u8]) -> Option<usize> {

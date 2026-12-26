@@ -1244,6 +1244,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"ntdll.dll", b"NtCreateFile", 911, 11),
     (b"kernel32.dll", b"GetFileAttributesExA", 912, 3),
     (b"kernel32.dll", b"GetFileAttributesExW", 913, 3),
+    (b"kernel32.dll", b"GetFileInformationByHandleEx", 914, 4),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2177,6 +2178,7 @@ global_asm!(
     FLOW_WIN32 911, 11
     FLOW_WIN32 912, 3
     FLOW_WIN32 913, 3
+    FLOW_WIN32 914, 4
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3

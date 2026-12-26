@@ -434,6 +434,7 @@ pub fn reset(slot: usize) {
         *r = NO_OVERLAPPED_READ;
     }
     state().next_io_order = 0;
+    release_file_locks(pe_process(slot), None);
     sync_reset_process(slot);
     drag_reset_process(slot);
     // In place, never by copying EMPTY: the control text alone
@@ -783,6 +784,11 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     let Some(slot) = state.files.iter().position(|f| !f.used) else {
         return fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID);
     };
+    if truncate && existing.is_some() && drive == DRIVE_C
+        && file_range_conflict(process, 0, &path[..path_len], 0, u64::MAX, true)
+    {
+        return fail(state, ERROR_LOCK_VIOLATION, INVALID);
+    }
     if writable && (existing.is_none() || truncate) {
         // Create/truncate on the disk now, through the same guard as
         // the editor, rather than promising a file that may not exist.
@@ -975,6 +981,11 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let file = &state.files[slot];
     let wanted = a[2] as u32 as usize;
     let n = wanted.min(file.size.saturating_sub(file.position));
+    if file.drive == DRIVE_C && file_range_conflict(process, a[0], &file.path[..file.path_len],
+        file.position as u64, n as u64, false)
+    {
+        return fail(state, ERROR_LOCK_VIOLATION, 0);
+    }
     if n > 0 && !writable_ok(process, a[1], n as u64) {
         return fail(state, ERROR_NOACCESS, 0);
     }
@@ -1044,6 +1055,9 @@ fn write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let Some(end) = at.checked_add(wanted).filter(|e| *e <= MAX_FILE) else {
         return fail(state, ERROR_FILE_TOO_LARGE, 0);
     };
+    if file_range_conflict(process, a[0], &file.path[..file.path_len], at as u64, wanted as u64, true) {
+        return fail(state, ERROR_LOCK_VIOLATION, 0);
+    }
     // The whole source range proved before the first chunk moves,
     // so a bad pointer cannot leave half a write behind.
     if wanted > 0
@@ -19154,6 +19168,9 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
             if storage::path_info(&path[..n]).is_none() {
                 return fail(state, ERROR_FILE_NOT_FOUND, 0);
             }
+            if file_range_conflict(process, 0, &path[..n], 0, u64::MAX, true) {
+                return fail(state, ERROR_LOCK_VIOLATION, 0);
+            }
             match storage::delete_file(&path[..n]) {
                 Ok(()) => {
                     state.last_error = 0;
@@ -19175,6 +19192,9 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
             };
             if storage::path_info(&from[..n]).is_none() {
                 return fail(state, ERROR_FILE_NOT_FOUND, 0);
+            }
+            if file_range_conflict(process, 0, &from[..n], 0, u64::MAX, true) {
+                return fail(state, ERROR_LOCK_VIOLATION, 0);
             }
             match storage::rename(&from[..n], &to[..m]) {
                 Ok(()) => {
@@ -19206,6 +19226,11 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
             }
             if from[..n].eq_ignore_ascii_case(&to[..m]) {
                 return fail(state, ERROR_ACCESS_DENIED, 0);
+            }
+            if file_range_conflict(process, 0, &from[..n], 0, u64::MAX, false)
+                || file_range_conflict(process, 0, &to[..m], 0, u64::MAX, true)
+            {
+                return fail(state, ERROR_LOCK_VIOLATION, 0);
             }
             match storage::copy_file(&from[..n], &to[..m]) {
                 Ok(_) => {
@@ -19728,6 +19753,9 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (217..=249).contains(&operation) || (282..=296).contains(&operation) {
         return gdi_call(process, state, operation, &wide);
     }
+    if (882..=883).contains(&operation) {
+        return file_byte_lock(process, state, &a, operation == 883);
+    }
     if (379..=395).contains(&operation) || (879..=881).contains(&operation) {
         return sync_call(process, state, operation, &a);
     }
@@ -19904,6 +19932,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                         }
                     }
                     close_overlapped_file(process, state, a[0]);
+                    release_file_locks(process, Some(a[0]));
                     state.files[slot].used = false;
                     state.files[slot].size = 0;
                     state.last_error = 0;
@@ -20300,6 +20329,7 @@ include!("win_loader.rs");
 include!("win_sync.rs");
 include!("win_process.rs");
 include!("win_overlapped.rs");
+include!("win_file_locks.rs");
 include!("win_apc.rs");
 include!("win_drag.rs");
 include!("win_files.rs");

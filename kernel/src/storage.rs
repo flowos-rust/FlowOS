@@ -778,10 +778,16 @@ pub(super) fn short_display(short: &[u8; 11], out: &mut [u8; 12]) -> usize {
     stem_len + 1 + ext_len
 }
 
+/// Identity of an open FLOWDATA entry while it remains in its directory.
+/// Long names and 8.3 aliases resolve to the same short directory entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileRangeId(u32, u32, [u8; 11]);
+
 #[derive(Clone, Copy)]
 struct Entry {
     info: FileInfo,
     cluster: u32,
+    location: (u32, u32), // directory cluster and byte offset of the short entry
     /// The short alias under any long name, so the writer's code
     /// guard cannot be talked past with a friendly display name.
     short: [u8; 11],
@@ -1063,6 +1069,7 @@ impl State {
                 if !visit(Entry {
                     info,
                     cluster: ((le16(e, 20) as u32) << 16) | le16(e, 26) as u32,
+                    location: (current, at as u32),
                     short,
                 }) {
                     return true; // visitor requested an early stop
@@ -1254,6 +1261,16 @@ pub fn path_entry_info(path: &[u8]) -> Option<FileInfo> {
         return None;
     }
     Some(unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?.info)
+}
+
+pub fn file_range_id(path: &[u8]) -> Option<FileRangeId> {
+    if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
+        return None;
+    }
+    let state = unsafe { (*ptr::addr_of!(STATE)).as_ref()? };
+    let entry = state.lookup(path)?;
+    (state.fat.flowdata && !entry.info.directory)
+        .then_some(FileRangeId(entry.location.0, entry.location.1, entry.short))
 }
 
 /// List the root (empty path) or one subdirectory, straight off the
@@ -1894,6 +1911,7 @@ fn mount(disk: Disk, mut info: Info, require_flowdata: bool) -> Option<Info> {
         let mut entries = [Entry {
             info: NO_FILE,
             cluster: 0,
+            location: (0, 0),
             short: [b' '; 11],
         }; MAX_LISTED];
         let mut found = 0;

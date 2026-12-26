@@ -187,6 +187,7 @@ fn finish_overlapped_read(process: usize, state: &mut State, index: usize, error
         ERROR_HANDLE_EOF => 0xc000_0011, // STATUS_END_OF_FILE
         ERROR_NOACCESS => 0xc000_0005, // STATUS_ACCESS_VIOLATION
         ERROR_OPERATION_ABORTED => 0xc000_0120, // STATUS_CANCELLED
+        ERROR_LOCK_VIOLATION => 0xc000_0054, // STATUS_FILE_LOCK_CONFLICT
         ERROR_NOT_SUPPORTED => 0xc000_00bb, // STATUS_NOT_SUPPORTED
         _ => 0xc000_0185, // STATUS_IO_DEVICE_ERROR
     };
@@ -285,6 +286,11 @@ fn advance_overlapped_read(process: usize, state: &mut State, index: usize) {
         return;
     }
     let chunk = remaining.min(IO_CHUNK).min((size - start) as usize);
+    let check_len = if r.transferred == 0 { (remaining as u64).min(size - start) } else { chunk as u64 };
+    if file_range_conflict(process, r.handle, &file.path[..file.path_len], start, check_len, false) {
+        finish_overlapped_read(process, state, index, ERROR_LOCK_VIOLATION);
+        return;
+    }
     let scratch = unsafe { &mut *ptr::addr_of_mut!(SCRATCH) };
     if storage::read_file_at(&file.path[..file.path_len], start as usize, &mut scratch[..chunk]) != Some(chunk) {
         finish_overlapped_read(process, state, index, ERROR_GEN_FAILURE);

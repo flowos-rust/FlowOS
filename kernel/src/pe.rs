@@ -87,13 +87,13 @@ pub const MAX_TLS_IMAGES: usize = MAX_DLLS + 1;
 pub const TLS_TEMPLATE_MAX: u64 = 2048;
 pub const EXE_TLS_TEMPLATE_MAX: u64 = 8192;
 pub const MAX_DELAY_ENTRIES: usize = 128;
-pub const COMPAT_PAGES: u64 = 8;
 pub const DLL_BASE: u64 = 0x0000_5200_0000_0000;
 pub const DLL_STRIDE: u64 = 0x0000_0000_4000_0000; // 1 GiB per slot, 20 slots below compat
 pub fn dll_slot_base(index: usize) -> u64 {
     DLL_BASE + index as u64 * DLL_STRIDE
 }
 const COMPAT: u64 = 0x0000_6000_0000_0000;
+const COMPAT_MAX_PAGES: u64 = (USER32_BASE - COMPAT) / PAGE;
 /// Module handles for the built-in DLL subsets.  kernel32's is the
 /// compatibility pages themselves, where its functions really
 /// live; user32 and gdi32 are page-sized tokens after them -- there
@@ -101,10 +101,10 @@ const COMPAT: u64 = 0x0000_6000_0000_0000;
 /// resolves through these handles to the same trampolines imports
 /// bind to, so a dynamically found function is the imported one.
 pub const KERNEL32_BASE: u64 = COMPAT;
-pub const USER32_BASE: u64 = COMPAT + 0x8000;
-pub const GDI32_BASE: u64 = COMPAT + 0x9000;
-pub const D3D11_BASE: u64 = COMPAT + 0xa000;
-pub const COMDLG32_BASE: u64 = COMPAT + 0xb000;
+pub const USER32_BASE: u64 = COMPAT + 0xc000;
+pub const GDI32_BASE: u64 = COMPAT + 0xd000;
+pub const D3D11_BASE: u64 = COMPAT + 0xe000;
+pub const COMDLG32_BASE: u64 = COMPAT + 0xf000;
 pub const COMCTL32_BASE: u64 = COMPAT + 0x1_0000;
 pub const SHELL32_BASE: u64 = COMPAT + 0x1_1000;
 pub const OLE32_BASE: u64 = COMPAT + 0x1_2000;
@@ -1238,6 +1238,8 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"PeekNamedPipe", 905, 6),
     (b"kernel32.dll", b"GetNamedPipeServerProcessId", 906, 2),
     (b"kernel32.dll", b"DisconnectNamedPipe", 907, 1),
+    (b"ntdll.dll", b"RtlGetCompressionWorkSpaceSize", 908, 3),
+    (b"ntdll.dll", b"RtlCompressBuffer", 909, 8),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2165,6 +2167,8 @@ global_asm!(
     FLOW_WIN32 905, 6
     FLOW_WIN32 906, 2
     FLOW_WIN32 907, 1
+    FLOW_WIN32 908, 3
+    FLOW_WIN32 909, 8
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -4584,25 +4588,25 @@ pub fn load(
     check_exception_dir(&exe)?;
     let exe_tls = tls_facts(&exe)?;
 
-    // The compatibility pages, kept by frame so the loader queue
-    // can be patched into this process's own copy.  Eight pages:
-    // every trampoline plus the 192-entry callback queue.
-    let compat = frames
-        .alloc(COMPAT_PAGES)
-        .ok_or("internal: reusable EXE pool is exhausted")?;
-    unsafe { ptr::write_bytes(compat as *mut u8, 0, (COMPAT_PAGES * PAGE) as usize) };
+    // Keep this process's private trampolines and loader queue within
+    // the reserved code interval, separate from the built-in DLL tokens.
     let start = flow_win32_compat as *const () as u64;
     let len = (flow_win32_compat_end as *const () as u64 - start) as usize;
-    if len == 0 || len > (COMPAT_PAGES * PAGE) as usize {
+    let compat_pages = (len as u64).div_ceil(PAGE);
+    if compat_pages == 0 || compat_pages > COMPAT_MAX_PAGES {
         return Err(Error::new("compat layer does not fit its pages"));
     }
+    let compat = frames
+        .alloc(compat_pages)
+        .ok_or("internal: reusable EXE pool is exhausted")?;
+    unsafe { ptr::write_bytes(compat as *mut u8, 0, (compat_pages * PAGE) as usize) };
     unsafe { ptr::copy_nonoverlapping(start as *const u8, compat as *mut u8, len) };
-    for page in 0..COMPAT_PAGES {
+    for page in 0..compat_pages {
         space
             .map_user(frames, COMPAT + page * PAGE, compat + page * PAGE, false, true)
             .ok_or("internal: reusable EXE pool is exhausted")?;
     }
-    places.regions[places.region_count] = (COMPAT, COMPAT + COMPAT_PAGES * PAGE, false);
+    places.regions[places.region_count] = (COMPAT, COMPAT + compat_pages * PAGE, false);
     places.region_count += 1;
 
     let mut wanted = [EMPTY_DESCRIPTOR; MAX_DESCRIPTORS];

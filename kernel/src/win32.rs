@@ -19255,10 +19255,10 @@ fn fat_filetime(date: u16, time: u16) -> u64 {
         (time & 31) as i64 * 2,
     );
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=i64::from(gui_cal_days(year as i32, month as i32))).contains(&day)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 59
     {
         return 0; // the disk said nothing valid; invent nothing
     }
@@ -20003,6 +20003,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 908 { return rtl_compression_workspace_size(process, &a); }
     if operation == 909 { return rtl_compress_buffer(process, &a); }
     if (910..=911).contains(&operation) { return nt_regular_file(process, state, &a, operation == 911); }
+    if (912..=913).contains(&operation) { return get_file_attributes_ex(process, state, &a, operation == 913); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

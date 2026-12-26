@@ -289,6 +289,66 @@ fn get_file_attributes(process: usize, state: &mut State, at: u64, wide: bool) -
     }
 }
 
+/// GetFileExInfoStandard: a 36-byte WIN32_FILE_ATTRIBUTE_DATA.
+/// Read the timestamps stored in the same FAT entry as the size, not
+/// clock guesses or a copy of the last write time in every field.
+fn get_file_attributes_ex(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
+    if a[1] as u32 != 0 { return fail(state, ERROR_INVALID_PARAMETER, 0); }
+    let mut result = [0u8; 36];
+    if !user_write_range(process, a[2], result.len()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let n = match if wide { wide_path_utf8(process, a[0], &mut raw) }
+        else { user_path(process, a[0], &mut raw).ok_or(ERROR_NOACCESS) }
+    {
+        Ok(n) => n,
+        Err(error) => return fail(state, error, 0),
+    };
+    let raw = &raw[..n];
+    if raw.get(..2).is_some_and(|prefix| prefix.iter().all(|b| matches!(b, b'/' | b'\\')))
+        && !raw.starts_with(br"\\?\")
+    {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut path = [0u8; PATH_MAX];
+    let (drive, len) = match normalize_drive(raw, &state.cwd[..state.cwd_len], &mut path, true) {
+        Ok(value) => value,
+        Err(error) => return fail(state, error, 0),
+    };
+    // NTFS doesn't currently expose the metadata needed for this result.
+    if drive != DRIVE_C || !storage::flowdata_mounted() {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    if len == 0 {
+        // The FAT root has no short directory entry of its own.
+        result[..4].copy_from_slice(&0x10u32.to_le_bytes());
+    } else {
+        let Some(info) = storage::path_entry_info(&path[..len]) else {
+            if let Some(split) = path[..len].iter().rposition(|&b| b == b'/') {
+                if !storage::path_info(&path[..split]).is_some_and(|(dir, _)| dir) {
+                    return fail(state, ERROR_PATH_NOT_FOUND, 0);
+                }
+            }
+            return fail(state, ERROR_FILE_NOT_FOUND, 0);
+        };
+        let created_base = fat_filetime(info.created_date, info.created_time);
+        let created = if created_base != 0 && info.created_fraction < 200 {
+            created_base + u64::from(info.created_fraction) * 100_000
+        } else { 0 };
+        let accessed = fat_filetime(info.accessed_date, 0);
+        let modified = fat_filetime(info.modified_date, info.modified_time);
+        result[..4].copy_from_slice(&windows_fat_attributes(info.attributes).to_le_bytes());
+        result[4..12].copy_from_slice(&created.to_le_bytes());
+        result[12..20].copy_from_slice(&accessed.to_le_bytes());
+        result[20..28].copy_from_slice(&modified.to_le_bytes());
+        if !info.directory { result[32..].copy_from_slice(&info.size.to_le_bytes()); }
+    }
+    if !copy_to_user(process, a[2], &result) { return fail(state, ERROR_NOACCESS, 0); }
+    state.last_error = 0;
+    1
+}
+
 fn set_file_attributes(process: usize, state: &mut State, at: u64, attributes: u32, wide: bool) -> u64 {
     let mut raw = [0; PATH_INPUT_MAX];
     let n = match if wide {

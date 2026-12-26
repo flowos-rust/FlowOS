@@ -674,6 +674,12 @@ pub struct FileInfo {
     /// pair to a FILETIME and invents no date for an invalid one.
     pub modified_date: u16,
     pub modified_time: u16,
+    /// Creation and last-access metadata are separate on FAT. Access
+    /// has a date but no time, and creation's byte adds 10 ms steps.
+    pub created_date: u16,
+    pub created_time: u16,
+    pub created_fraction: u8,
+    pub accessed_date: u16,
 }
 
 pub const NO_FILE: FileInfo = FileInfo {
@@ -686,6 +692,10 @@ pub const NO_FILE: FileInfo = FileInfo {
     attributes: 0,
     modified_date: 0,
     modified_time: 0,
+    created_date: 0,
+    created_time: 0,
+    created_fraction: 0,
+    accessed_date: 0,
 };
 
 /// Name equality the FAT way: ASCII letters fold case, every
@@ -1119,6 +1129,10 @@ impl State {
                 info.attributes = attributes;
                 info.modified_time = le16(e, 22);
                 info.modified_date = le16(e, 24);
+                info.created_fraction = e[13];
+                info.created_time = le16(e, 14);
+                info.created_date = le16(e, 16);
+                info.accessed_date = le16(e, 18);
                 if !visit(Entry {
                     info,
                     cluster: ((le16(e, 20) as u32) << 16) | le16(e, 26) as u32,

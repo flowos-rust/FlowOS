@@ -262,6 +262,69 @@ fn drive_path_info(drive: u8, path: &[u8]) -> Option<(bool, u64)> {
     }
 }
 
+/// FAT32 bits shared with Win32. VOLUME_ID is never a file entry and
+/// reserved FAT bits are not Win32 flags. NORMAL means no other flag.
+fn windows_fat_attributes(bits: u8) -> u32 {
+    let flags = u32::from(bits & 0x37);
+    if flags == 0 { 0x80 } else { flags }
+}
+
+fn get_file_attributes(process: usize, state: &mut State, at: u64, wide: bool) -> u64 {
+    let mut path = [0; PATH_MAX];
+    let (drive, n) = match drive_path_argument(process, state, at, wide, true, &mut path) {
+        Ok(v) => v,
+        Err(e) => return fail(state, e, 0xffff_ffff),
+    };
+    let attributes = if n == 0 {
+        Some(0x10)
+    } else if drive == DRIVE_D {
+        // Unchanged: NTFS currently exposes type, not raw attributes.
+        drive_path_info(drive, &path[..n]).map(|(directory, _)| if directory { 0x10 } else { 0x80 })
+    } else {
+        storage::path_entry_info(&path[..n]).map(|entry| windows_fat_attributes(entry.attributes))
+    };
+    match attributes {
+        Some(attributes) => { state.last_error = 0; u64::from(attributes) }
+        None => fail(state, ERROR_FILE_NOT_FOUND, 0xffff_ffff),
+    }
+}
+
+fn set_file_attributes(process: usize, state: &mut State, at: u64, attributes: u32, wide: bool) -> u64 {
+    let mut raw = [0; PATH_INPUT_MAX];
+    let n = match if wide {
+        wide_path_utf8(process, at, &mut raw)
+    } else {
+        user_path(process, at, &mut raw).ok_or(ERROR_NOACCESS)
+    } {
+        Ok(n) => n,
+        Err(e) => return fail(state, e, 0),
+    };
+    let raw = &raw[..n];
+    if raw.get(..2).is_some_and(|prefix| prefix.iter().all(|b| matches!(b, b'/' | b'\\')))
+        && !raw.starts_with(br"\\?\")
+    {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut path = [0; PATH_MAX];
+    let (drive, n) = match normalize_drive(raw, &state.cwd[..state.cwd_len], &mut path, true) {
+        Ok(v) => v,
+        Err(e) => return fail(state, e, 0),
+    };
+    if drive == DRIVE_D { return fail(state, ERROR_WRITE_PROTECT, 0); }
+    if n == 0 { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    let mask = u32::from(storage::SETTABLE_FILE_ATTRIBUTES);
+    let bits = match attributes {
+        0 => return fail(state, ERROR_INVALID_PARAMETER, 0),
+        0x80 => 0,
+        n if n & !mask == 0 => n as u8,
+        _ => return fail(state, ERROR_NOT_SUPPORTED, 0),
+    };
+    match storage::set_file_attributes(&path[..n], bits) {
+        Ok(()) => { state.last_error = 0; 1 }
+        Err(why) => fail(state, storage_error(why), 0),
+    }
+}
+
 // ---- streaming FindFirstFile / FindNextFile -----------------------------------
 
 #[derive(Clone, Copy)]
@@ -271,7 +334,7 @@ struct FindEntry {
     short: [u8; 12],
     short_len: usize,
     size: u64,
-    directory: bool,
+    attributes: u32,
     modified: u64, // FILETIME, 0 when unknown
 }
 
@@ -281,7 +344,7 @@ const NO_FIND_ENTRY: FindEntry = FindEntry {
     short: [0; 12],
     short_len: 0,
     size: 0,
-    directory: false,
+    attributes: 0,
     modified: 0,
 };
 
@@ -310,7 +373,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                             short: [0; 12],
                             short_len: 0,
                             size: entry.size,
-                            directory: entry.directory,
+                            attributes: if entry.directory { 0x10 } else { 0x80 },
                             modified: entry.modified,
                         },
                         at + i + 1,
@@ -342,7 +405,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                             short: entry.short_name,
                             short_len: entry.short_len,
                             size: entry.size as u64,
-                            directory: entry.directory,
+                            attributes: windows_fat_attributes(entry.attributes),
                             modified: fat_filetime(
                                 entry.modified_date,
                                 entry.modified_time,
@@ -363,7 +426,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
 /// WIN32_FIND_DATAA (320 bytes) or WIN32_FIND_DATAW (592 bytes:
 /// the same head, then 260 UTF-16 name units and 14 alternate).
 fn put_find_data(process: usize, at: u64, entry: &FindEntry, wide: bool) -> bool {
-    let attributes: u32 = if entry.directory { 0x10 } else { 0x80 };
+    let attributes = entry.attributes;
     if !wide {
         let mut out = [0u8; 320];
         out[..4].copy_from_slice(&attributes.to_le_bytes());

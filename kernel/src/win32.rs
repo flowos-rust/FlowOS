@@ -20192,6 +20192,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         490 => set_file_completion_modes(state, a[0], a[1] as u8),
         491 => wait_for_single_object_ex(process, state, args_at, &a),
         492 => queue_user_apc(process, state, &a),
+        493 => cancel_file_io(process, state, a[0], 0, Some(caller())),
+        494 => cancel_file_io(process, state, a[0], a[1], None),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

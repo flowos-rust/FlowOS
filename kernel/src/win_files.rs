@@ -1289,3 +1289,75 @@ fn sh_get_file_info(process: usize, state: &mut State, a: &[u64; 12], wide: bool
         1
     }
 }
+
+/// Synchronous buffered reads on ordinary FLOWDATA files. Native event,
+/// APC, and asynchronous modes are not routed through a synchronous read.
+fn nt_read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_END_OF_FILE: u64 = 0xc000_0011;
+    const STATUS_ACCESS_DENIED: u64 = 0xc000_0022;
+    const STATUS_FILE_LOCK_CONFLICT: u64 = 0xc000_0054;
+    const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
+    const STATUS_IO_DEVICE_ERROR: u64 = 0xc000_0185;
+    const USE_FILE_POINTER: i64 = -2;
+    let Some(slot) = find_file(state, a[0]) else {
+        if find_volume_handle(state, a[0]).is_some() { return STATUS_ACCESS_DENIED; }
+        if find_named_pipe(process, a[0]).is_some() { return STATUS_NOT_SUPPORTED; }
+        return STATUS_INVALID_HANDLE;
+    };
+    let file = state.files[slot];
+    if !file.readable { return STATUS_ACCESS_DENIED; }
+    if file.overlapped || file.drive != DRIVE_C || !storage::mounted().is_some_and(|d| d.flowdata)
+        || a[1] != 0 || a[2] != 0 || a[3] != 0 || a[8] != 0
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    let (iosb, buffer, wanted) = (a[4], a[5], a[6] as u32 as usize);
+    if wanted > FILE_CHUNK { return STATUS_NOT_SUPPORTED; }
+    if !user_write_range(process, iosb, 16)
+        || (wanted != 0 && !user_write_range(process, buffer, wanted))
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(iosb, 16, buffer, wanted as u64) { return STATUS_INVALID_PARAMETER; }
+    let start = if a[7] == 0 {
+        file.position
+    } else {
+        let mut offset = [0; 8];
+        if !copy_from_user(process, a[7], &mut offset) { return STATUS_ACCESS_VIOLATION; }
+        match i64::from_le_bytes(offset) {
+            USE_FILE_POINTER => file.position,
+            explicit if explicit >= 0 => explicit as usize,
+            _ => return STATUS_INVALID_PARAMETER,
+        }
+    };
+    if !refresh_file(state, slot) { return STATUS_ACCESS_DENIED; }
+    let n = wanted.min(state.files[slot].size.saturating_sub(start));
+    let path = &file.path[..file.path_len];
+    let status = if wanted != 0 && n == 0 {
+        STATUS_END_OF_FILE
+    } else {
+        if n != 0 {
+            // Bound the FAT chain traversal as well as the transfer, as
+            // with the deferred read path. Nothing is copied on I/O error.
+            if (start + n) as u64 > OVERLAPPED_READ_WINDOW { return STATUS_NOT_SUPPORTED; }
+            if file_range_conflict(process, a[0], path, start as u64, n as u64, false) {
+                return STATUS_FILE_LOCK_CONFLICT;
+            }
+            let scratch = unsafe { &mut *ptr::addr_of_mut!(SCRATCH) };
+            if storage::read_file_at(path, start, &mut scratch[..n]) != Some(n) {
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            let _ = copy_to_user(process, buffer, &scratch[..n]);
+            state.files[slot].position = start + n;
+        }
+        0
+    };
+    let mut result = [0u8; 16];
+    result[..8].copy_from_slice(&status.to_le_bytes());
+    result[8..].copy_from_slice(&(n as u64).to_le_bytes());
+    let _ = copy_to_user(process, iosb, &result);
+    status
+}

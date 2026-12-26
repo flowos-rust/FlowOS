@@ -1221,6 +1221,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"DeviceIoControl", 889, 8),
     (b"kernel32.dll", b"SetFileAttributesW", 890, 2),
     (b"kernel32.dll", b"SetFileAttributesA", 891, 2),
+    (b"kernel32.dll", b"ReadFileEx", 892, 5),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2129,6 +2130,7 @@ global_asm!(
     FLOW_WIN32 889, 8
     FLOW_WIN32 890, 2
     FLOW_WIN32 891, 2
+    FLOW_WIN32 892, 5
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -2841,7 +2843,7 @@ global_asm!(
     flow_win32_alertable_wait:
         # Win64: align the callback stack and leave its 32-byte home
         # space. The next 128 bytes are our syscall argument block.
-        # Offsets +56 and +64/+72 are internal state/results only.
+        # Offsets +56 (draining) and +64..+96 (target and args) are internal.
         sub rsp, 184
         mov [rsp + 160], rdi
         mov [rsp + 168], rsi
@@ -2862,6 +2864,8 @@ global_asm!(
         add rsp, 184
         ret
     73: mov rcx, [rsp + 72]
+        mov rdx, [rsp + 80]
+        mov r8, [rsp + 88]
         call qword ptr [rsp + 64]
         mov qword ptr [rsp + 56], 1
         jmp 72b

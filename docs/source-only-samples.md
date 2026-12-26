@@ -44,3 +44,48 @@ The Stage 9 baseline (48e6fe84) guest successfully displayed the generated
 BMP scene and PDF colors, verified all three ZIP records and CRCs, captured
 0.999 s at 997.22 Hz from the generated 997 Hz WAV, and preserved the source-only
 disk SHA-256. No external or legacy content was used.
+
+## Optional source-built native video worker
+
+To include the native Video app's existing optional AVC worker without any
+legacy image seed, build it from the checked-in Rust source and stage the
+exact binary after creating the minimal image:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld \
+  cargo build --locked --release --target x86_64-pc-windows-msvc \
+  --manifest-path apps/flow-avc-preview/Cargo.toml
+PLAYER=apps/flow-avc-preview/target/x86_64-pc-windows-msvc/release/flowavc.exe
+TRIAL=/path/to/new-native-image.img
+STAGED=/path/to/new-native-video-image.img
+python3 scripts/stage-flowavc.py "$TRIAL" "$PLAYER" "$STAGED" \
+  --trial-sha256 "$(sha256sum "$TRIAL" | cut -d' ' -f1)" \
+  --player-sha256 "$(sha256sum "$PLAYER" | cut -d' ' -f1)"
+```
+
+This creates a new image and reads back the worker bytes; the original
+source-built image remains unchanged. The staged profile still has no
+legacy demo binaries, TLS root store or downloaded third-party programs.
+The source-only sample test continues to verify the four native fixtures.
+To exercise the staged worker through native Video itself on a disposable
+copy of this exact profile, use:
+
+```sh
+python3 tests/avc_preview_qemu.py --native \
+  --code /path/to/OVMF_CODE_4M.fd --vars /path/to/OVMF_VARS_4M.fd \
+  --profile-trial "$STAGED" \
+  --profile-sha256 "$(sha256sum "$STAGED" | cut -d' ' -f1)" \
+  --out /path/to/new-evidence-directory
+```
+
+This optional test verifies the original kernel/worker readback hashes,
+adds only synthetic H.264/AAC test clips to a new copy and checks that the
+original profile hash is unchanged. It is not a general media or hardware
+compatibility test.
+
+The source profile with staged worker passed the real native Video test:
+invalid AVC configuration refused, actual held-frame pause and resumed
+playback, playback ended normally, and independent WAV capture contained
+4.98 seconds at 996 Hz from the generated 997 Hz tone (DMA resumed at
+frame 94464). The source image SHA-256 was unchanged. Its four independent
+native sample checks also passed. QEMU only.

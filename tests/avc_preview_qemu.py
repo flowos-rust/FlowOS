@@ -8,6 +8,7 @@ No third-party video, existing disk image, physical disk, or network is used.
 import argparse
 from pathlib import Path
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -16,7 +17,7 @@ import time
 import wave
 
 from pe_address_wait_qemu import DEFAULT_KERNEL, ROOT, build_disk, run
-from usb_fat_qemu import Qmp, regular, wait_text
+from usb_fat_qemu import Qmp, regular, wait_text, digest
 
 
 def clips(directory):
@@ -47,6 +48,52 @@ def video_pixels(path, native=False):
     return b"".join(rgb[3 * (width * y + x1):3 * (width * y + x2)] for y in range(y1, y2))
 
 
+def profile_disk(folder, trial, trial_sha, kernel, player, fixtures):
+    """Verify a supplied source-built profile, then add generated clips to a copy."""
+    trial = regular(trial)
+    if digest(trial) != trial_sha.lower():
+        raise ValueError("profile trial SHA mismatch")
+    helper = runpy.run_path(str(ROOT / "scripts/rebuild-trial.py"))
+    esp_start, _ = helper["esp_bounds"](trial)
+    # This optional entry point is restricted to build-minimal-image.py's
+    # source-built profile geometry and labels, not arbitrary disk images.
+    profile = runpy.run_path(str(ROOT / "scripts/build-minimal-image.py"))
+    data_start = profile["DATA_START"] * 512
+    if esp_start != profile["ESP_START"] * 512 or trial.stat().st_size != profile["TOTAL"] * 512:
+        raise ValueError("not a source-built minimal profile")
+    with trial.open("rb") as f:
+        f.seek(data_start)
+        b = f.read(512)
+        if b[71:82] != b"FLOWDATA   " or b[510:] != b"\x55\xaa":
+            raise ValueError("source profile FLOWDATA label mismatch")
+    disk = folder / "profile-test-disk.img"
+    shutil.copyfile(trial, disk)
+    if digest(disk) != trial_sha.lower():
+        raise ValueError("profile copy mismatch")
+    data = f"{disk}@@{data_start}"
+    esp = f"{disk}@@{esp_start}"
+    for volume, name, expected in [(esp, "/EFI/BOOT/BOOTX64.EFI", kernel),
+                                    (data, "/FLOWAVC.EXE", player)]:
+        target = folder / ("readback-" + expected.name)
+        run("mcopy", "-i", volume, "::" + name, target)
+        if digest(target) != digest(expected):
+            raise ValueError("profile kernel or worker mismatch")
+    listing = subprocess.run(["mdir", "-b", "-i", data, "::/"], text=True,
+                             capture_output=True, check=True).stdout.upper().splitlines()
+    names = {line.rstrip("/").split("/")[-1] for line in listing}
+    for src in fixtures:
+        if src.name.upper() in names:
+            raise ValueError("generated clip would replace existing profile file")
+        run("mcopy", "-n", "-i", data, src, "::/" + src.name)
+        dest = folder / ("readback-" + src.name)
+        run("mcopy", "-i", data, "::/" + src.name, dest)
+        if digest(dest) != digest(src):
+            raise ValueError("generated clip readback mismatch")
+    if digest(trial) != trial_sha.lower():
+        raise ValueError("original source profile changed")
+    return disk
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--native", action="store_true", help="open the built-in Video window")
@@ -54,11 +101,15 @@ def main():
     p.add_argument("--firmware", type=Path)
     p.add_argument("--memory",type=int,default=1280,help="Guest RAM MiB; optional AAC DMA cache requires headroom")
     p.add_argument("--kernel", type=Path, default=DEFAULT_KERNEL)
+    p.add_argument("--profile-trial", type=Path, help="test a SHA-pinned source-built profile already staged with FLOWAVC.EXE")
+    p.add_argument("--profile-sha256", help="required with --profile-trial")
     p.add_argument("--player", type=Path, default=ROOT / (
         "apps/flow-avc-preview/target/x86_64-pc-windows-msvc/release/flowavc.exe"))
     for flag in ("code", "vars", "out"):
         p.add_argument(f"--{flag}", type=Path, required=True)
     args = p.parse_args()
+    if bool(args.profile_trial) != bool(args.profile_sha256):
+        p.error("--profile-trial and --profile-sha256 must be used together")
     kernel, player, code, fw_vars = map(regular, (args.kernel, args.player, args.code, args.vars))
     if ',' in str(code):
         p.error("firmware code path must not contain a comma")
@@ -71,7 +122,9 @@ def main():
         folder = Path(tmp)
         exe = folder / "FLOWAVC.EXE"
         shutil.copyfile(player, exe)
-        disk = build_disk(folder, kernel, exe, *clips(folder))
+        fixtures = clips(folder)
+        disk = (profile_disk(folder, args.profile_trial, args.profile_sha256, kernel, player, fixtures)
+                if args.profile_trial else build_disk(folder, kernel, exe, *fixtures))
         vars_copy = folder / "vars.fd"
         shutil.copyfile(fw_vars, vars_copy)
         argv = [args.qemu]
@@ -188,8 +241,19 @@ def main():
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             proc.kill()
-    if video_pixels(out / "playing-a.ppm", args.native) == video_pixels(out / "playing-b.ppm", args.native):
-        raise RuntimeError("the playing screenshots show the same frame")
+    if args.profile_trial and digest(regular(args.profile_trial)) != args.profile_sha256.lower():
+        raise RuntimeError("original source profile changed during guest test")
+    # TCG can deliver the serial frame event before scanout, and a playing
+    # screenshot may still show the preceding paused frame. Require actual
+    # vivid test-pattern pixels in the held and final frames, and a distinct
+    # final frame rather than accepting blank or UI-only changes as playback.
+    held = video_pixels(out / "paused-a.ppm", args.native)
+    ended = video_pixels(out / "ended.ppm", args.native)
+    def pattern_pixels(rgb):
+        return sum(max(r, g, b) - min(r, g, b) >= 100
+                   for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3]))
+    if min(pattern_pixels(held), pattern_pixels(ended)) < 1000 or held == ended:
+        raise RuntimeError("actual paused and final test-pattern frames not verified")
     starts = re.findall(r"AUDIO preview start rate=48000 frame=(\d+)",
                         serial.read_text(errors="replace"))
     if len(starts) != 2 or starts[0] != "0" or not 0 < int(starts[1]) < 240000:

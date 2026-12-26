@@ -223,6 +223,13 @@ const NO_DISPATCH: Dispatch = Dispatch {
     handled_resume: false,
 };
 
+#[derive(Clone, Copy)]
+struct ThemeSlot {
+    token: u64,
+    dpi: u32,
+}
+const NO_THEME: ThemeSlot = ThemeSlot { token: 0, dpi: 0 };
+
 struct State {
     /// The calling thread's last error while a call runs; `call`
     /// swaps it with that thread's own slot in `last_errors`, so the
@@ -230,6 +237,8 @@ struct State {
     /// EXE had one thread.
     last_error: u32,
     next_generation: u32,
+    themes: [ThemeSlot; 8],
+    theme_generation: u64,
     files: [File; HANDLES],
     /// This program's arena size in pages (main.rs arena_pages):
     /// a quarter of its pool, 16384 pages = 64 MiB at most.  The
@@ -320,6 +329,8 @@ struct State {
 const EMPTY: State = State {
     last_error: 0,
     next_generation: 1,
+    themes: [NO_THEME; 8],
+    theme_generation: 1,
     files: [NO_FILE; HANDLES],
     arena_pages: 0,
     virtual_bitmap: [0; 256],
@@ -407,6 +418,7 @@ pub fn reset(slot: usize) {
     let s = state();
     s.last_error = 0;
     s.next_generation = 1;
+    s.themes = [NO_THEME; 8];
     for f in &mut s.files { f.used = false; f.size = 0; f.position = 0; f.path_len = 0; }
     s.arena_pages = 0;
     s.virtual_bitmap = [0; 256];
@@ -18092,6 +18104,7 @@ fn module_by_name(state: &State, name: &[u8]) -> Option<u64> {
         (b"shlwapi.dll", pe::SHLWAPI_BASE),
         (b"ntdll.dll", pe::NTDLL_BASE),
         (b"bcryptprimitives.dll", pe::BCRYPTPRIMITIVES_BASE),
+        (b"uxtheme.dll", pe::UXTHEME_BASE),
     ] {
         if matches(dll) {
             return Some(base);
@@ -18105,7 +18118,7 @@ fn known_module(state: &State, module: u64) -> bool {
         || state.dlls[..state.dll_count]
             .iter()
             .any(|d| d.base == module && d.flags & pe::DLL_LOADED != 0)
-        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE, pe::BCRYPTPRIMITIVES_BASE].contains(&module)
+        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE, pe::BCRYPTPRIMITIVES_BASE, pe::UXTHEME_BASE].contains(&module)
 }
 
 /// The full name the Win32 path queries report: Flow's C: mapping of
@@ -18137,6 +18150,7 @@ fn module_full_name(state: &State, module: u64, out: &mut [u8; 100]) -> Option<u
             pe::SHLWAPI_BASE => b"SHLWAPI.DLL",
             pe::NTDLL_BASE => b"NTDLL.DLL",
             pe::BCRYPTPRIMITIVES_BASE => b"BCRYPTPRIMITIVES.DLL",
+            pe::UXTHEME_BASE => b"UXTHEME.DLL",
             _ => return None,
         };
         out[..plain.len()].copy_from_slice(plain);
@@ -18313,6 +18327,143 @@ fn process_prng(process: usize, state: &mut State, at: u64, count: u64) -> u64 {
     1 // Keep the caller's LastError unchanged on success.
 }
 
+// ---- bounded native window theme geometry ------------------------------
+//
+// No .msstyles loader or Windows theme assets. The built-in WINDOW
+// caption has Flow's rectangular input area, including its real
+// eight-pixel window sizing edges (desktop.rs). Unsupported classes,
+// parts, styles and regions fail explicitly, never as an empty success.
+
+const THEME_E_HANDLE: u64 = 0x8007_0006;
+const THEME_E_INVALIDARG: u64 = 0x8007_0057;
+const THEME_E_POINTER: u64 = 0x8000_4003;
+const THEME_E_NOTIMPL: u64 = 0x8000_4001;
+
+fn open_theme_data(process: usize, state: &mut State, hwnd: u64,
+                   classes: u64, dpi: u32) -> u64 {
+    // Flow's one native coordinate/DPI profile is 96 DPI; it does not
+    // synthesize assets for unsupported monitor DPIs. NULL HWND obtains
+    // unattached class data, as needed for a custom frame.
+    if dpi != 96 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    if hwnd != 0 && (!state.gui.exists
+        || (hwnd != HWND && find_control(&state.gui, hwnd).is_none())) {
+        return fail(state, ERROR_INVALID_WINDOW_HANDLE, 0);
+    }
+    let mut list = [0u16; 128];
+    let Some(n) = user_wide_string(process, classes, &mut list) else {
+        return fail(state, ERROR_NOACCESS, 0);
+    };
+    // Match the first available class in the preference list. The
+    // sole available class is WINDOW, ASCII case-insensitive.
+    if !list[..n].split(|&c| c == b';' as u16).any(|name| {
+        name.len() == 6 && name.iter().zip(b"WINDOW").all(|(&c, &b)| {
+            c < 128 && (c as u8).eq_ignore_ascii_case(&b)
+        })
+    }) {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let Some(slot) = state.themes.iter().position(|t| t.token == 0) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    if state.theme_generation >= (1u64 << 40) {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0); // never reuse stale token
+    }
+    // Opaque process-local resource, never a ring-0 pointer.
+    let token = 0x5448_0000_0000_0000 | ((active_slot() as u64) << 44)
+        | (state.theme_generation << 4) | ((slot + 1) as u64);
+    state.theme_generation += 1;
+    state.themes[slot] = ThemeSlot { token, dpi };
+    token
+}
+
+fn theme_slot(state: &State, token: u64) -> Option<usize> {
+    (token != 0).then(|| state.themes.iter().position(|t| t.token == token)).flatten()
+}
+
+fn close_theme_data(state: &mut State, token: u64) -> u64 {
+    let Some(slot) = theme_slot(state, token) else { return THEME_E_HANDLE; };
+    state.themes[slot] = NO_THEME;
+    0 // S_OK
+}
+
+fn hit_test_theme_background(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = theme_slot(state, a[0]) else { return THEME_E_HANDLE; };
+    if state.themes[slot].dpi != 96 { return THEME_E_NOTIMPL; }
+
+    // WINDOW::WP_CAPTION (part 1), in active/inactive/disabled states.
+    // Flow draws those in the same frame geometry; no unrelated parts
+    // are claimed. The HDC can be null, otherwise it must be live.
+    if a[2] as u32 != 1 || !(1..=3).contains(&(a[3] as u32)) {
+        return THEME_E_NOTIMPL;
+    }
+    if a[1] != 0 && dc_info(&state.gui, a[1]).is_none() {
+        return THEME_E_HANDLE;
+    }
+    // No supplied HRGN clipping or sizing-template parsing in this
+    // subset. System sizing margins are Flow's own resize interaction
+    // width, shared with the native desktop's mouse hit testing.
+    const FIXED: u32 = 0x2;
+    const CAPTION: u32 = 0x4;
+    const LEFT: u32 = 0x10;
+    const TOP: u32 = 0x20;
+    const RIGHT: u32 = 0x40;
+    const BOTTOM: u32 = 0x80;
+    const RESIZE: u32 = LEFT | TOP | RIGHT | BOTTOM;
+    const SYSTEM_MARGINS: u32 = 0x200;
+    let options = a[4] as u32;
+    if a[6] != 0 || options & !(FIXED | CAPTION | RESIZE | SYSTEM_MARGINS) != 0 {
+        return THEME_E_NOTIMPL;
+    }
+    if options & (FIXED | CAPTION) == FIXED | CAPTION
+        || options & SYSTEM_MARGINS != 0 && options & RESIZE == 0 {
+        return THEME_E_INVALIDARG;
+    }
+    let mut raw = [0u8; 16];
+    if !copy_from_user(process, a[5], &mut raw)
+        || !user_write_range(process, a[8], 2) {
+        return THEME_E_POINTER;
+    }
+    let [l, t, r, b] = core::array::from_fn(|i| dword(&raw, i*4) as i32 as i64);
+    // POINT is an 8-byte Win64 by-value aggregate, not a pointer.
+    let x = (a[7] as u32 as i32) as i64;
+    let y = ((a[7] >> 32) as u32 as i32) as i64;
+    if r <= l || b <= t {
+        return THEME_E_INVALIDARG;
+    }
+    // Work in i64 so a RECT spanning i32::MIN..i32::MAX never wraps.
+    let hit: u16 = if x < l || x >= r || y < t || y >= b {
+        0 // HTNOWHERE; right and bottom edges are exclusive
+    } else {
+        let w = crate::desktop::WIN32_RESIZE_EDGE.min((r-l)/2);
+        let h = crate::desktop::WIN32_RESIZE_EDGE.min((b-t)/2);
+        let left = x < l+w;
+        let top = y < t+h;
+        let right = x >= r-w;
+        let bottom = y >= b-h;
+        let segment = (if left { LEFT } else if right { RIGHT } else { 0 })
+            | (if top { TOP } else if bottom { BOTTOM } else { 0 });
+        let code = |edges: u32| -> u16 {
+            match edges {
+                LEFT => 10, RIGHT => 11, TOP => 12,
+                0x30 => 13, 0x60 => 14, BOTTOM => 15,
+                0x90 => 16, 0xc0 => 17, _ => 1, // HTCLIENT
+            }
+        };
+        let sizing = segment & options & RESIZE;
+        if sizing != 0 { code(sizing) }
+        else if options & CAPTION != 0 && top { 2 } // HTCAPTION
+        else if segment == 0 { 1 } // HTCLIENT
+        else if options & (FIXED | RESIZE) != 0 { 18 } // HTBORDER
+        else { code(segment) }
+    };
+    if !copy_to_user(process, a[8], &hit.to_le_bytes()) {
+        return THEME_E_POINTER;
+    }
+    0 // S_OK; the WORD is written only after all arguments are checked
+}
+
 fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if !known_module(state, a[0]) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
@@ -18344,6 +18495,7 @@ fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
         pe::SHLWAPI_BASE => Some(b"shlwapi.dll"),
         pe::NTDLL_BASE => Some(b"ntdll.dll"),
         pe::BCRYPTPRIMITIVES_BASE => Some(b"bcryptprimitives.dll"),
+        pe::UXTHEME_BASE => Some(b"uxtheme.dll"),
         _ => None,
     };
     let found = match system {
@@ -19908,6 +20060,10 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         472 => query_full_process_image_name_w(process, state, &a),
         477 => get_final_path_name_by_handle_w(process, state, &a),
         478 => process_prng(process, state, a[0], a[1]),
+        479 => open_theme_data(process, state, a[0], a[1], a[2] as u32),
+        480 => close_theme_data(state, a[0]),
+        481 => hit_test_theme_background(process, state, &a),
+        482 => open_theme_data(process, state, a[0], a[1], 96),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

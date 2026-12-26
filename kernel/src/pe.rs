@@ -117,6 +117,7 @@ pub const WINDOWSCODECS_BASE: u64 = COMPAT + 0x1_8000;
 pub const SHLWAPI_BASE: u64 = COMPAT + 0x1_9000;
 pub const NTDLL_BASE: u64 = COMPAT + 0x1_a000;
 pub const BCRYPTPRIMITIVES_BASE: u64 = COMPAT + 0x1_b000;
+pub const UXTHEME_BASE: u64 = COMPAT + 0x1_c000;
 
 // Flow's Win32 compatibility profile, shared by the PEB and RtlGetVersion.
 // It is not a claim to implement Windows 10 or any of its builds.
@@ -1191,6 +1192,10 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"GetExitCodeProcess", 476, 2),
     (b"kernel32.dll", b"GetFinalPathNameByHandleW", 477, 4),
     (b"bcryptprimitives.dll", b"ProcessPrng", 478, 2),
+    (b"uxtheme.dll", b"OpenThemeDataForDpi", 479, 3),
+    (b"uxtheme.dll", b"CloseThemeData", 480, 1),
+    (b"uxtheme.dll", b"HitTestThemeBackground", 481, 9),
+    (b"uxtheme.dll", b"OpenThemeData", 482, 2),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2068,6 +2073,10 @@ global_asm!(
     FLOW_WIN32 476, 2
     FLOW_WIN32 477, 4
     FLOW_WIN32 478, 2
+    FLOW_WIN32 479, 3
+    FLOW_WIN32 480, 1
+    FLOW_WIN32 481, 9
+    FLOW_WIN32 482, 2
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -3836,6 +3845,7 @@ fn system_dll(name: &[u8]) -> bool {
         b"shlwapi.dll",
         b"ntdll.dll",
         b"bcryptprimitives.dll",
+        b"uxtheme.dll",
     ]
     .iter()
     .any(|d| name.eq_ignore_ascii_case(d))

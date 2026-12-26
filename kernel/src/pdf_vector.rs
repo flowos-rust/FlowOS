@@ -1,5 +1,5 @@
-//! Filled straight-edge and cubic Bézier PDF paths (DeviceGray/RGB), an
-//! intentionally strict vector-only subset. Unsupported text, strokes, clipping, images,
+//! Filled and stroked straight-edge and cubic Bézier PDF paths (DeviceGray/RGB),
+//! an intentionally strict vector-only subset. Unsupported text, clipping, images,
 //! transparency or annotation cause refusal, not a misleading partial page.
 use super::{coord, box_dims, dict_get, field, read_page_contents, reference,
     name_valid, Lex, Pdf, R, MAX_CONTENT, LIMIT, TREE_LIMIT};
@@ -73,6 +73,7 @@ fn render(pdf:&Pdf<'_>,page:&[u8],scratch:&mut[u8],pixels:&mut[u8])->R<(usize,us
         pixels,width,height,media:[media[2],media[3]],state:INITIAL,
         stack:[INITIAL;16],depth:0,edges:[EMPTY_EDGE;MAX_EDGES],n_edges:0,
         first:None,last:None,move_budget:0,painted:0,budget:WRITE_BUDGET,
+        paths:[EMPTY_PATH;MAX_EDGES],n_paths:0,path_start:0,closed:false,drawn:false,degenerate:false,
         curve_budget:CURVE_BUDGET,scan_budget:SCAN_BUDGET,
     };
     painter.program(&scratch[..total])?;
@@ -80,8 +81,12 @@ fn render(pdf:&Pdf<'_>,page:&[u8],scratch:&mut[u8],pixels:&mut[u8])->R<(usize,us
 }
 
 #[derive(Clone,Copy)]
-struct State {m:[i64;6],rgb:[u8;3]}
-const INITIAL:State=State{m:[ONE,0,0,ONE,0,0],rgb:[0,0,0]};
+struct State {m:[i64;6],rgb:[u8;3],stroke:[u8;3],width:i64,cap:u8,join:u8,miter:i64}
+const INITIAL:State=State{m:[ONE,0,0,ONE,0,0],rgb:[0,0,0],stroke:[0,0,0],
+    width:ONE,cap:0,join:0,miter:10*ONE};
+#[derive(Clone,Copy)]
+struct Subpath {start:u16,end:u16,closed:bool}
+const EMPTY_PATH:Subpath=Subpath{start:0,end:0,closed:false};
 #[derive(Clone,Copy,PartialEq)]
 struct Point{x:i64,y:i64}
 #[derive(Clone,Copy)]
@@ -101,6 +106,8 @@ struct Painter<'a>{
     edges:[Edge;MAX_EDGES],n_edges:usize,first:Option<Point>,last:Option<Point>,
     move_budget:usize,painted:usize,budget:usize,
     curve_budget:usize,scan_budget:usize,
+    paths:[Subpath;MAX_EDGES],n_paths:usize,path_start:usize,
+    closed:bool,drawn:bool,degenerate:bool,
 }
 impl Painter<'_>{
     fn transformed(&self,x:i64,y:i64)->R<Point>{
@@ -126,18 +133,35 @@ impl Painter<'_>{
     }
     fn close(&mut self)->R<()>{
         let (Some(a),Some(b))=(self.last,self.first)else{return Err(BAD_VECTOR)};
-        self.edge(a,b)?;self.last=Some(b);Ok(())
+        self.edge(a,b)?;self.last=Some(b);self.closed=true;Ok(())
+    }
+    // Capture explicit stroke edges before adding the implicit closing edge
+    // used by fill. A PDF move starts a new path; stroke must not connect it.
+    fn finish_subpath(&mut self)->R<()>{
+        let (Some(first),Some(last))=(self.first,self.last)else{return Ok(())};
+        if self.path_start<self.n_edges{
+            *self.paths.get_mut(self.n_paths).ok_or(LIMIT)?=Subpath{
+                start:self.path_start as u16,end:self.n_edges as u16,closed:self.closed,
+            };
+            self.n_paths+=1;
+        }else if self.drawn||self.closed{
+            self.degenerate=true;
+        }
+        self.edge(last,first)?;
+        Ok(())
     }
     fn start(&mut self,p:Point)->R<()>{
-        if self.last.is_some(){self.close()?;}
-        self.first=Some(p);self.last=Some(p);
+        self.finish_subpath()?;
+        self.first=Some(p);self.last=Some(p);self.closed=false;self.drawn=false;
+        self.path_start=self.n_edges;
         self.move_budget+=1;
         if self.move_budget>MAX_EDGES{return Err(LIMIT)}
         Ok(())
     }
     fn line(&mut self,p:Point)->R<()>{
         let a=self.last.ok_or(BAD_VECTOR)?;
-        self.edge(a,p)?;self.last=Some(p);Ok(())
+        if self.closed{return Err(BAD_VECTOR)}
+        self.edge(a,p)?;self.last=Some(p);self.drawn=true;Ok(())
     }
     fn midpoint(a:Point,b:Point)->Point{
         Point{x:(a.x+b.x)/2,y:(a.y+b.y)/2}
@@ -167,11 +191,13 @@ impl Painter<'_>{
     }
     fn cubic(&mut self,b:Point,c:Point,d:Point)->R<()>{
         let a=self.last.ok_or(BAD_VECTOR)?;
+        if self.closed{return Err(BAD_VECTOR)}
         self.flatten(a,b,c,d,0)?;
-        self.last=Some(d);Ok(())
+        self.last=Some(d);self.drawn=true;Ok(())
     }
     fn clear(&mut self){
         self.first=None;self.last=None;self.n_edges=0;self.move_budget=0;
+        self.n_paths=0;self.path_start=0;self.closed=false;self.drawn=false;self.degenerate=false;
     }
     fn rectangle(&mut self,x:i64,y:i64,w:i64,h:i64)->R<()>{
         let x2=narrow(x as i128+w as i128)?;
@@ -182,54 +208,126 @@ impl Painter<'_>{
         self.line(self.transformed(x,y2)?)?;
         self.close()
     }
-    fn paint(&mut self,even_odd:bool)->R<()>{
-        if self.last.is_some(){self.close()?}
+    fn paint(&mut self,fill:bool,stroke:bool,even_odd:bool)->R<()>{
+        self.finish_subpath()?;
         self.painted+=1;
         if self.painted>MAX_PAINTS{return Err(LIMIT)}
-        let mut min_y=i64::MAX;let mut max_y=i64::MIN;
-        for e in &self.edges[..self.n_edges]{
-            min_y=min_y.min(e.a.y).min(e.b.y);
-            max_y=max_y.max(e.a.y).max(e.b.y);
+        if fill{
+            raster_edges(&self.edges[..self.n_edges],self.pixels,self.width,self.height,
+                self.state.rgb,even_odd,&mut self.budget,&mut self.scan_budget)?;
         }
-        if min_y<max_y {
-            let lo=center_ceil(min_y,self.height);
-            let hi=center_ceil(max_y,self.height);
-            self.scan_budget=self.scan_budget.checked_sub(
-                (hi-lo).checked_mul(self.n_edges).ok_or(LIMIT)?).ok_or(LIMIT)?;
-            for row in lo..hi {
-                let y=row as i64*SUB+SUB/2;
-                // Half-open edge crossing at each pixel-center scanline;
-                // horizontal edges contribute no crossings.
-                let mut hits=[(0i64,0i32);MAX_EDGES];
-                let mut n=0;
-                for e in &self.edges[..self.n_edges]{
-                    if (e.a.y<=y&&y<e.b.y)||(e.b.y<=y&&y<e.a.y){
-                        let x=e.a.x as i128+(y-e.a.y) as i128*(e.b.x-e.a.x) as i128/
-                            (e.b.y-e.a.y) as i128;
-                        hits[n]=(x as i64,if e.b.y>e.a.y{1}else{-1});n+=1;
-                    }
-                }
-                hits[..n].sort_unstable_by_key(|v|v.0);
-                let mut winding=0i32;let mut previous=0i64;
-                let mut i=0;
-                while i<n {
-                    let x=hits[i].0;
-                    if if even_odd {winding.rem_euclid(2)!=0}else{winding!=0}{
-                        let l=center_ceil(previous,self.width);
-                        let r=center_ceil(x,self.width);
-                        let count=r.saturating_sub(l);
-                        self.budget=self.budget.checked_sub(count).ok_or(LIMIT)?;
-                        for dest in self.pixels[(row*self.width+l)*3..(row*self.width+r)*3].chunks_exact_mut(3){
-                            dest.copy_from_slice(&self.state.rgb);
-                        }
-                    }
-                    while i<n&&hits[i].0==x {winding+=hits[i].1;i+=1;}
-                    previous=x;
-                }
-                if winding!=0{return Err(BAD_VECTOR)}
+        if stroke{self.stroke()?;}
+        self.clear();Ok(())
+    }
+    // Stroke subset: uniform scale + rotation/reflection (similarity)
+    // in PDF user space; nonuniform/sheared transforms require a full
+    // offset-outline transform and are refused instead of approximated.
+    fn stroke_radius(&self)->R<i64>{
+        let [a,b,c,d,_,_]=self.state.m;
+        let ax=a as i128;let ay=b as i128;
+        let bx=c as i128;let by=d as i128;
+        let scale2=ax*ax+ay*ay;
+        let other=bx*bx+by*by;
+        if scale2==0 || (scale2-other).abs()>scale2/100_000 ||
+            (ax*bx+ay*by).abs()>scale2/100_000{return Err(BAD_VECTOR)}
+        if self.state.width<=0{return Err(BAD_VECTOR)} // hairline not yet supported
+        let scale=(scale2 as u128).isqrt() as i128;
+        let numerator=self.state.width as i128*scale*SUB as i128;
+        let rx=numerator*self.width as i128/(2*ONE as i128*self.media[0] as i128);
+        let ry=numerator*self.height as i128/(2*ONE as i128*self.media[1] as i128);
+        // Fitted pixel dimensions are integer-rounded. A circular offset
+        // is accepted only when this rounding changes its horizontal and
+        // vertical radii by no more than half a fitted pixel.
+        if (rx-ry).abs()>SUB as i128/2{return Err(BAD_VECTOR)}
+        let radius=(rx+ry)/2;
+        if radius<1||radius>512*SUB as i128{return Err(LIMIT)}
+        Ok(radius as i64)
+    }
+    fn polygon(&mut self,points:&[Point])->R<()>{
+        let mut edges=[EMPTY_EDGE;4];
+        if points.len()<3||points.len()>4{return Err(BAD_VECTOR)}
+        for (i,a) in points.iter().enumerate(){
+            edges[i]=Edge{a:*a,b:points[(i+1)%points.len()]};
+        }
+        raster_edges(&edges[..points.len()],self.pixels,self.width,self.height,self.state.stroke,
+            false,&mut self.budget,&mut self.scan_budget)
+    }
+    fn circle(&mut self,p:Point,r:i64)->R<()>{
+        let lo=center_ceil(p.y-r,self.height);let hi=center_ceil(p.y+r,self.height);
+        self.scan_budget=self.scan_budget.checked_sub(hi-lo).ok_or(LIMIT)?;
+        for row in lo..hi{
+            let dy=row as i64*SUB+SUB/2-p.y;
+            let n=r*r-dy*dy;
+            if n<=0{continue}
+            let dx=(n as u64).isqrt() as i64;
+            let l=center_ceil(p.x-dx,self.width);let right=center_ceil(p.x+dx,self.width);
+            self.budget=self.budget.checked_sub(right.saturating_sub(l)).ok_or(LIMIT)?;
+            for dest in self.pixels[(row*self.width+l)*3..(row*self.width+right)*3].chunks_exact_mut(3){
+                dest.copy_from_slice(&self.state.stroke);
             }
         }
-        self.clear();Ok(())
+        Ok(())
+    }
+    fn segment(&mut self,e:Edge,r:i64,start_cap:bool,end_cap:bool)->R<()>{
+        let n=normal(e,r)?;
+        let mut a=e.a;let mut b=e.b;
+        // Butt=0, round=1, projecting square=2.
+        let tangent=Point{x:n.y,y:-n.x};
+        if self.state.cap==2{
+            if start_cap{a=sub(a,tangent);}
+            if end_cap{b=add(b,tangent);}
+        }
+        self.polygon(&[add(a,n),add(b,n),sub(b,n),sub(a,n)])?;
+        if self.state.cap==1{
+            if start_cap{self.circle(e.a,r)?;}
+            if end_cap{self.circle(e.b,r)?;}
+        }
+        Ok(())
+    }
+    fn join(&mut self,a:Edge,b:Edge,r:i64)->R<()>{
+        if a.b!=b.a{return Err(BAD_VECTOR)}
+        let p=a.b;
+        let da=sub(a.b,a.a);let db=sub(b.b,b.a);
+        let turn=cross(da,db);
+        if self.state.join==1{
+            // The union of the strips and a disk creates the round outer
+            // join, without alpha accumulation (opaque device colors only).
+            if turn!=0||dot(da,db)<0{self.circle(p,r)?;}
+            return Ok(())
+        }
+        if turn==0{return Ok(())}
+        let mut n1=normal(a,r)?;let mut n2=normal(b,r)?;
+        if turn>0{n1=neg(n1);n2=neg(n2);}
+        let left=add(p,n1);let right=add(p,n2);
+        // Miter=0, round=1, bevel=2. Solve the offset line intersection in
+        // i128 and limit before narrowing/squaring; near parallel segments
+        // cannot produce an unbounded miter or arithmetic overflow.
+        if self.state.join==0{
+            let numerator=cross(sub(n2,n1),db);
+            let mx=n1.x as i128+da.x as i128*numerator/turn;
+            let my=n1.y as i128+da.y as i128*numerator/turn;
+            let limit=r as i128*self.state.miter as i128/ONE as i128;
+            if mx.abs()<=limit&&my.abs()<=limit&&mx*mx+my*my<=limit*limit{
+                return self.polygon(&[p,left,add(p,Point{x:mx as i64,y:my as i64}),right])
+            }
+        }
+        self.polygon(&[p,left,right])
+    }
+    fn stroke(&mut self)->R<()>{
+        let r=self.stroke_radius()?;
+        // Degenerate isolated subpaths need a round dot; do not present a
+        // silently incomplete page for that special case.
+        if self.degenerate&&self.state.cap==1{return Err(BAD_VECTOR)}
+        for i in 0..self.n_paths{
+            let Subpath{start,end,closed}=self.paths[i];
+            let start=start as usize;let end=end as usize;
+            for j in start..end{
+                self.segment(self.edges[j],r,!closed&&j==start,!closed&&j+1==end)?;
+                if j+1<end{self.join(self.edges[j],self.edges[j+1],r)?;}
+            }
+            if closed{self.join(self.edges[end-1],self.edges[start],r)?;}
+        }
+        Ok(())
     }
     fn numbers<const N:usize>(args:&[&[u8]])->R<[i64;N]>{
         if args.len()!=N{return Err(BAD_VECTOR)}
@@ -275,10 +373,22 @@ impl Painter<'_>{
                     self.depth=self.depth.checked_sub(1).ok_or(BAD_VECTOR)?;
                     self.state=self.stack[self.depth];
                 }
-                b"cm"=>{self.concatenate(Self::numbers(a)?)?;}
-                b"g"=>{let [v]=Self::numbers(a)?;self.state.rgb=[Self::color(v)?;3];}
-                b"rg"=>{let [r,g,b]=Self::numbers(a)?;
+                b"cm" if self.first.is_none()=>{self.concatenate(Self::numbers(a)?)?;}
+                b"g" if self.first.is_none()=>{let [v]=Self::numbers(a)?;self.state.rgb=[Self::color(v)?;3];}
+                b"rg" if self.first.is_none()=>{let [r,g,b]=Self::numbers(a)?;
                     self.state.rgb=[Self::color(r)?,Self::color(g)?,Self::color(b)?];}
+                b"G" if self.first.is_none()=>{let [v]=Self::numbers(a)?;self.state.stroke=[Self::color(v)?;3];}
+                b"RG" if self.first.is_none()=>{let [r,g,b]=Self::numbers(a)?;
+                    self.state.stroke=[Self::color(r)?,Self::color(g)?,Self::color(b)?];}
+                b"w" if self.first.is_none()=>{let [v]=Self::numbers(a)?;
+                    if !(0..=100_000*ONE).contains(&v){return Err(BAD_VECTOR)}
+                    self.state.width=v;}
+                b"J"|b"j" if self.first.is_none()=>{let [v]=Self::numbers(a)?;
+                    if ![0,ONE,2*ONE].contains(&v){return Err(BAD_VECTOR)}
+                    if token==b"J"{self.state.cap=(v/ONE) as u8}else{self.state.join=(v/ONE) as u8}}
+                b"M" if self.first.is_none()=>{let [v]=Self::numbers(a)?;
+                    if !(ONE..=100*ONE).contains(&v){return Err(BAD_VECTOR)}
+                    self.state.miter=v;}
                 b"m"=>{let [x,y]=Self::numbers(a)?;self.start(self.transformed(x,y)?)?;}
                 b"l"=>{let [x,y]=Self::numbers(a)?;self.line(self.transformed(x,y)?)?;}
                 b"c"=>{let [x1,y1,x2,y2,x3,y3]=Self::numbers(a)?;
@@ -292,8 +402,12 @@ impl Painter<'_>{
                     self.cubic(self.transformed(x1,y1)?,last,last)?;}
                 b"h" if n==0=>self.close()?,
                 b"re"=>{let [x,y,w,h]=Self::numbers(a)?;self.rectangle(x,y,w,h)?;}
-                b"f"|b"F" if n==0=>self.paint(false)?,
-                b"f*" if n==0=>self.paint(true)?,
+                b"f"|b"F" if n==0=>self.paint(true,false,false)?,
+                b"f*" if n==0=>self.paint(true,false,true)?,
+                b"S" if n==0=>self.paint(false,true,false)?,
+                b"s" if n==0=>{self.close()?;self.paint(false,true,false)?;}
+                b"B"|b"B*" if n==0=>self.paint(true,true,token==b"B*")?,
+                b"b"|b"b*" if n==0=>{self.close()?;self.paint(true,true,token==b"b*")?;}
                 b"n" if n==0=>self.clear(),
                 _=>return Err(BAD_VECTOR),
             }
@@ -304,6 +418,72 @@ impl Painter<'_>{
         }
         Ok(())
     }
+}
+
+fn add(a:Point,b:Point)->Point{Point{x:a.x+b.x,y:a.y+b.y}}
+fn sub(a:Point,b:Point)->Point{Point{x:a.x-b.x,y:a.y-b.y}}
+fn neg(a:Point)->Point{Point{x:-a.x,y:-a.y}}
+fn dot(a:Point,b:Point)->i128{a.x as i128*b.x as i128+a.y as i128*b.y as i128}
+fn cross(a:Point,b:Point)->i128{a.x as i128*b.y as i128-a.y as i128*b.x as i128}
+fn normal(e:Edge,r:i64)->R<Point>{
+    let d=sub(e.b,e.a);
+    // Additional fixed precision avoids exaggerating offsets for very
+    // short flattened curve edges; all products fit i128.
+    let scaled=(dot(d,d) as u128*1_000_000_000_000).isqrt() as i128;
+    if scaled==0{return Err(BAD_VECTOR)}
+    Ok(Point{x:(-d.y as i128*r as i128*1_000_000/scaled) as i64,
+        y:(d.x as i128*r as i128*1_000_000/scaled) as i64})
+}
+fn raster_edges(edges:&[Edge],pixels:&mut[u8],width:usize,height:usize,
+    rgb:[u8;3],even_odd:bool,budget:&mut usize,scan_budget:&mut usize)->R<()>{
+        let mut min_y=i64::MAX;let mut max_y=i64::MIN;
+        for e in edges{
+            min_y=min_y.min(e.a.y).min(e.b.y);
+            max_y=max_y.max(e.a.y).max(e.b.y);
+        }
+        if min_y<max_y {
+            let lo=center_ceil(min_y,height);
+            let hi=center_ceil(max_y,height);
+            *scan_budget=scan_budget.checked_sub(
+                (hi-lo).checked_mul(edges.len()).ok_or(LIMIT)?).ok_or(LIMIT)?;
+            // Reuse the bounded crossing array: only entries below n
+            // are read and every one is overwritten on each scanline.
+            // This avoids repeatedly clearing 512 slots for each small
+            // stroke polygon, preserving the scan-work bound in practice.
+            let mut hits=[(0i64,0i32);MAX_EDGES];
+            for row in lo..hi {
+                let y=row as i64*SUB+SUB/2;
+                // Half-open edge crossing at each pixel-center scanline;
+                // horizontal edges contribute no crossings.
+                let mut n=0;
+                for e in edges{
+                    if (e.a.y<=y&&y<e.b.y)||(e.b.y<=y&&y<e.a.y){
+                        let x=e.a.x as i128+(y-e.a.y) as i128*(e.b.x-e.a.x) as i128/
+                            (e.b.y-e.a.y) as i128;
+                        hits[n]=(x as i64,if e.b.y>e.a.y{1}else{-1});n+=1;
+                    }
+                }
+                hits[..n].sort_unstable_by_key(|v|v.0);
+                let mut winding=0i32;let mut previous=0i64;
+                let mut i=0;
+                while i<n {
+                    let x=hits[i].0;
+                    if if even_odd {winding.rem_euclid(2)!=0}else{winding!=0}{
+                        let l=center_ceil(previous,width);
+                        let r=center_ceil(x,width);
+                        let count=r.saturating_sub(l);
+                        *budget=budget.checked_sub(count).ok_or(LIMIT)?;
+                        for dest in pixels[(row*width+l)*3..(row*width+r)*3].chunks_exact_mut(3){
+                            dest.copy_from_slice(&rgb);
+                        }
+                    }
+                    while i<n&&hits[i].0==x {winding+=hits[i].1;i+=1;}
+                    previous=x;
+                }
+                if winding!=0{return Err(BAD_VECTOR)}
+            }
+        }
+    Ok(())
 }
 
 fn center_ceil(v:i64,max:usize)->usize{

@@ -1,7 +1,7 @@
 //! Files: tabs, two panes, instant search and a Space preview.
 //!
 //! USB is a separate, bounded read-only FAT browser with small text previews
-//! and an explicit single-file copy to C: (512 KiB, binary safe).
+//! and an explicit single-file copy to C: (2 MiB, binary safe).
 //! Each other pane sits on C: (FLOWDATA, writable) or D: (NTFS,
 //! read-only, C:/D: chips in the pane header when an NTFS
 //! volume mounted; the D: title shows D:/... and the volume
@@ -36,7 +36,7 @@
 //! folder that filters on every keystroke (folders under it are not
 //! searched, and the field says so); sorting by name, size or type,
 //! either way, folders first; a Space preview for text, folder and
-//! ZIP contents and honest information for everything else;
+//! ZIP and POSIX ustar TAR/TAR.GZ contents, with honest refusal otherwise;
 //! and Copy and Move between the panes through the same guarded
 //! writer as the rest of the system.  Delete moves a file to the
 //! trash (storage_write.rs: numbered, metadata only, its old path
@@ -98,6 +98,9 @@
 //! created with bounded fixed-Huffman DEFLATE and stored fallback; every
 //! entry decompressed and CRC-checked whole before anything is
 //! written; unsafe paths, symlinks, passwords and ZIP64 are refused.
+//! External POSIX ustar .tar/.tar.gz/.tgz can also be previewed and
+//! extracted with the same path plan and guarded writer. The entire
+//! gzip member (if any) is checked into a separate bounded snapshot.
 
 use super::*;
 
@@ -146,7 +149,7 @@ const FX_USB_PARTIAL: &str = "USB listing limited to 32 entries; more may exist.
 const FX_USB_ERROR: &str = "USB folder could not be read; go Back or retry USB.";
 const FX_USB_DIR: &str = "Press Enter or double-click to browse this USB folder.";
 const FX_USB_PREVIEW: &str = "USB preview supports text files up to 2048 bytes.";
-const FX_USB_COPY: &str = "USB Copy > supports one file up to 512 KiB, into C: only.";
+const FX_USB_COPY: &str = "USB Copy > supports one file up to 2 MiB, into C: only.";
 const FX_USB_COPY_READ_ERROR: &str = "USB file read failed; nothing copied. Refresh USB or retry.";
 const FX_USB_COPIED: &str = "USB file copied to C: and verified; USB unchanged.";
 const FX_USB_COLLISION: &str = "USB copy destination exists or is protected; nothing replaced.";
@@ -171,7 +174,7 @@ fn fx_status_ar(en: &str) -> Option<&'static str> {
         FX_USB_ERROR => "تعذرت قراءة مجلد USB؛ ارجع للخلف أو أعد المحاولة.",
         FX_USB_DIR => "اضغط Enter أو انقر مرتين لتصفح مجلد USB.",
         FX_USB_PREVIEW => "معاينة نصوص USB حتى 2048 بايت.",
-        FX_USB_COPY => "انسخ ملفاً واحداً حتى 512 كيلوبايت من USB إلى C: فقط.",
+        FX_USB_COPY => "انسخ ملفاً واحداً حتى 2 ميجابايت من USB إلى C: فقط.",
         FX_USB_COPY_READ_ERROR => "تعذرت قراءة ملف USB؛ لم يُنسخ شيء. حدّث USB أو أعد المحاولة.",
         FX_USB_COPIED => "تم النسخ إلى C: والتحقق منه، دون تغيير USB.",
         FX_USB_COLLISION => "وجهة النسخ موجودة أو محمية؛ لم يُستبدل شيء.",
@@ -209,6 +212,25 @@ fn fx_status_ar(en: &str) -> Option<&'static str> {
         "ZIP created and verified in the other pane. Rename it if desired." => "تم إنشاء ZIP والتحقق منه في اللوحة الثانية. يمكنك إعادة تسميته.",
         "ZIP extracted to the other pane and flushed." => "تم فك ضغط ZIP في اللوحة الثانية وحفظ الملفات.",
         "Select a file first; Extract ZIP works on one file." => "حدد ملف ZIP واحداً أولاً لفك ضغطه.",
+        "Select one ZIP, TAR or TAR.GZ archive first." => "حدد أرشيف ZIP أو TAR أو TAR.GZ واحداً أولاً.",
+        "Archive refused: input larger than 512 KiB" => "الأرشيف: أكبر من 512 كيلوبايت.",
+        "Archive refused: disk read failed" | "Archive refused: short read, nothing used" => "تعذرت قراءة الأرشيف بالكامل.",
+        "Archive refused: destination is protected; nothing written" => "المجلد الهدف محمي، لم يُكتب شيء.",
+        "Archive refused: code and the account file are never extracted; nothing written" => "كود النظام وملف الحساب محميان، لم يُكتب شيء.",
+        "Archive refused: a name already exists in the other pane; nothing written" => "الاسم موجود مسبقاً، لم يُستبدل شيء.",
+        "Archive refused: more than 32 extraction paths" => "الحد 32 مساراً لفك الضغط.",
+        "Archive refused: file and folder paths conflict" => "مسارات الملفات والمجلدات متضاربة.",
+        "Archive refused: destination folder path is too long" => "مسار المجلد الهدف طويل جداً.",
+        "Archive refused: unsafe, invalid or overlong UTF-8 path" | "TAR refused: unsafe, invalid or overlong UTF-8 path" => "مسار غير آمن أو غير صالح أو طويل جداً.",
+        "TAR refused: malformed header, checksum, padding or end blocks" => "أرشيف TAR تالف أو غير صالح.",
+        "TAR refused: POSIX ustar only; extended formats unsupported" => "TAR: صيغة ustar فقط، الصيغ الممتدة غير مدعومة.",
+        "TAR refused: links, special files and extended records unsupported" => "TAR: الروابط والملفات الخاصة والصيغ الممتدة غير مدعومة.",
+        "TAR refused: duplicate or conflicting paths" => "TAR: مسارات الملفات مكررة أو متضاربة.",
+        "TAR refused: entry larger than 2 MiB" => "TAR: حد الملف 2 ميجابايت.",
+        "TAR refused: at most 16 header records" => "TAR: الحد 16 سجلاً.",
+        "TAR refused: expanded archive exceeds 2 MiB plus 32 KiB" | "TAR.GZ refused: damaged gzip or expanded archive exceeds 2 MiB plus 32 KiB" => "الأرشيف تالف أو يتجاوز حجم فك الضغط المسموح.",
+        "TAR extracted to the other pane and flushed." => "تم استخراج TAR وحفظ الملفات في اللوحة الثانية.",
+        "TAR.GZ extracted to the other pane and flushed." => "تم فك ضغط TAR.GZ وحفظ الملفات في اللوحة الثانية.",
         _ => return None,
     })
 }
@@ -300,7 +322,7 @@ fn fx_kind(name: &[u8], directory: bool) -> FxKind {
         FxKind::Text
     } else if is(&[b"EXE", b"DLL", b"EFI", b"BAT", b"CMD", b"MSI", b"COM"]) {
         FxKind::Program
-    } else if is(&[b"ZIP", b"RAR", b"7Z", b"TAR", b"GZ", b"BZ2", b"XZ"]) {
+    } else if is(&[b"ZIP", b"RAR", b"7Z", b"TAR", b"GZ", b"TGZ", b"BZ2", b"XZ"]) {
         FxKind::Archive
     } else if is(&[b"PDF"]) {
         FxKind::Pdf
@@ -571,27 +593,57 @@ fn archive_plan_scratch() -> &'static mut [archive::PlanStep; archive::MAX_PLAN]
     unsafe { &mut *ptr::addr_of_mut!(PLAN) }
 }
 
-/// Read and check one ZIP whole.  The buffers are static for the
+/// Read and check one supported archive whole.  The buffers are static for the
 /// same reason the writer's copy buffer is: disk work runs with
 /// interrupts off in one task, and no UI stack should hold them.
 fn read_archive(
     path: &[u8],
 ) -> Result<(&'static [u8], [archive::Entry; archive::MAX_ENTRIES], usize), &'static str> {
     static mut BUFFER: [u8; archive::MAX_ARCHIVE] = [0; archive::MAX_ARCHIVE];
-    let size = storage::file_size(path).ok_or("ZIP refused: not a readable file")? as usize;
+    static mut TAR: [u8; archive::MAX_TAR_IMAGE] = [0; archive::MAX_TAR_IMAGE];
+    let kind = archive::Kind::from_name(path).ok_or("Archive refused: unsupported extension")?;
+    let size = storage::file_size(path).ok_or("Archive refused: not a readable file")? as usize;
     if size > archive::MAX_ARCHIVE {
-        return Err("ZIP refused: larger than 512 KiB");
+        return Err("Archive refused: input larger than 512 KiB");
     }
     let buffer = unsafe { &mut *ptr::addr_of_mut!(BUFFER) };
-    let read = storage::read_file(path, buffer).ok_or("ZIP refused: disk read failed")?;
+    let read = storage::read_file(path, buffer).ok_or("Archive refused: disk read failed")?;
     if read != size {
-        return Err("ZIP refused: short read, nothing used");
+        return Err("Archive refused: short read, nothing used");
     }
-    let bytes: &'static [u8] = unsafe { &(&*ptr::addr_of!(BUFFER))[..read] };
+    let input: &'static [u8] = unsafe { &(&*ptr::addr_of!(BUFFER))[..read] };
+    let bytes: &'static [u8] = if kind == archive::Kind::TarGzip {
+        let expanded = unsafe { &mut *ptr::addr_of_mut!(TAR) };
+        let len = browser::decode_gzip(input, expanded)
+            .map_err(|_| "TAR.GZ refused: damaged gzip or expanded archive exceeds 2 MiB plus 32 KiB")?;
+        &expanded[..len]
+    } else { input };
     let mut entries = [archive::NO_ENTRY; archive::MAX_ENTRIES];
-    let count = archive::parse(bytes, &mut entries, archive_scratch())?;
-    archive::plan(&entries[..count], archive_plan_scratch())?;
+    let count = if kind == archive::Kind::Zip {
+        archive::parse(bytes, &mut entries, archive_scratch())?
+    } else {
+        archive::parse_tar(bytes, &mut entries)?
+    };
+    archive::plan(&entries[..count], archive_plan_scratch())
+        .map_err(|msg| archive_error(kind, msg))?;
     Ok((bytes, entries, count))
+}
+
+/// The common extraction plan and guarded writer originally served ZIP.
+/// Preserve old ZIP diagnostics and accurately label shared refusals for TAR.
+fn archive_error(kind: archive::Kind, msg: &'static str) -> &'static str {
+    if kind == archive::Kind::Zip { return msg; }
+    match msg {
+        "ZIP refused: destination is protected; nothing written" => "Archive refused: destination is protected; nothing written",
+        "ZIP refused: code and the account file are never extracted; nothing written" =>
+            "Archive refused: code and the account file are never extracted; nothing written",
+        "ZIP refused: a name already exists in the other pane; nothing written" =>
+            "Archive refused: a name already exists in the other pane; nothing written",
+        "ZIP refused: more than 32 extraction paths" => "Archive refused: more than 32 extraction paths",
+        "ZIP refused: file and folder paths conflict" => "Archive refused: file and folder paths conflict",
+        "ZIP refused: destination folder path is too long" => "Archive refused: destination folder path is too long",
+        _ => msg,
+    }
 }
 
 impl Desktop {
@@ -1215,11 +1267,11 @@ impl Desktop {
             .is_some_and(|e| !e.directory && has_extension(&e.name[..e.name_len], b"EXE"))
     }
 
-    fn fx_selected_is_zip(&self) -> bool {
+    fn fx_selected_is_archive(&self) -> bool {
         self.fx_drive(self.fx_active()) == 0
             && self.fx_marked_count(self.fx_active()) == 1
             && self.fx_selected(self.fx_active())
-            .is_some_and(|e| !e.directory && has_extension(&e.name[..e.name_len], b"ZIP"))
+            .is_some_and(|e| !e.directory && archive::Kind::from_name(&e.name[..e.name_len]).is_some())
     }
 
     /// The focused selection as a FLOWDATA path, for the EXE
@@ -1302,7 +1354,7 @@ impl Desktop {
                 self.fx_pdf_image_dims=(dw,dh);
                 self.fx_pdf_count=result.count;
                 self.fx_pdf_at=page;
-                self.fx_preview_note="Vector page (filled paths, read-only). F: fit page / width.";
+                self.fx_preview_note="Vector page (filled and stroked paths, read-only). F: fit page / width.";
                 serial::write(b"files: PDF vector page ");
                 serial::num((page+1) as u64); serial::write(b"/");
                 serial::num(result.count as u64); serial::write(b" fitted=");
@@ -1487,19 +1539,24 @@ impl Desktop {
             }
             self.fx_preview_text(&text[..len]);
             self.fx_preview_note = "Enter or a double click opens it.";
-        } else if has_extension(name, b"ZIP") && self.fx_preview_drive == 1 {
+        } else if archive::Kind::from_name(name).is_some() && self.fx_preview_drive == 1 {
             self.fx_preview_text(
-                b"A ZIP on D:. Previewing or extracting it here is not\nclaimed; copy it to C: first (long/Arabic name, up to 32 MiB),\nthen Extract ZIP works there. Nothing was read as a ZIP.\n",
+                b"An archive on D:. Copy it to C: first to preview or extract.\nNo archive data was read.\n",
             );
             self.fx_preview_note = "D: is read-only; Copy goes to the other pane.";
-        } else if has_extension(name, b"ZIP") {
+        } else if let Some(kind) = archive::Kind::from_name(name) {
             match disk(|| read_archive(&out[..n])) {
                 Ok((_, entries, count)) => {
                     let mut text = [0u8; 4096];
                     let mut len = 0;
-                    append_bytes(&mut text, &mut len, b"ZIP, checked whole: ");
+                    append_bytes(&mut text, &mut len, kind.label());
+                    append_bytes(&mut text, &mut len, b", checked whole: ");
                     append_num(&mut text, &mut len, count as u64);
-                    append_bytes(&mut text, &mut len, b" records, every CRC-32 matching\n\n");
+                    append_bytes(&mut text, &mut len, match kind {
+                        archive::Kind::Zip => b" records, every CRC-32 matching\n\n".as_slice(),
+                        archive::Kind::Tar => b" records, header checksums match (no data CRC)\n\n".as_slice(),
+                        archive::Kind::TarGzip => b" records, gzip CRC and TAR headers match\n\n".as_slice(),
+                    });
                     for (i, e) in entries[..count].iter().enumerate() {
                         // Never cut a UTF-8 name or silently omit a row.
                         if len + e.name_len + 80 > text.len() {
@@ -1522,7 +1579,8 @@ impl Desktop {
                     }
                     self.fx_preview_text(&text[..len]);
                     self.fx_preview_note =
-                        "Extract ZIP writes these to the other pane, never over a name.";
+                        if kind == archive::Kind::Zip { "Extract ZIP writes these to the other pane, never over a name." }
+                        else { "Extract TAR writes these to the other pane, never over a name." };
                 }
                 Err(why) => {
                     self.fx_preview_text(why.as_bytes());
@@ -1791,7 +1849,7 @@ impl Desktop {
         );
     }
 
-    /// Explicit Copy > only, one file up to 512 KiB. Re-resolve the
+    /// Explicit Copy > only, one file up to 2 MiB. Re-resolve the
     /// source path on USB with IRQs enabled, fully read before the
     /// guarded FLOWDATA writer is entered. Never pass the USB path
     /// to the C: writer. Its NewFile door rejects aliases and any
@@ -1800,7 +1858,7 @@ impl Desktop {
         if source.drive!=USB_DRIVE || dest.drive!=0 || entry.directory || entry.truncated
             || entry.size>usb::fat::MAX_COPY as u64 || Self::fx_protected(&entry) {
             self.files_status=FX_USB_COPY;
-            serial::write(b"files: USB copy limited to one unprotected file up to 512 KiB\n");
+            serial::write(b"files: USB copy limited to one unprotected file up to 2 MiB\n");
             return;
         }
         let name=&entry.name[..entry.name_len];
@@ -1834,7 +1892,7 @@ impl Desktop {
             }
             // Keep the whole source snapshot for the guarded new-file
             // writer, but verify the destination in bounded 64 KiB
-            // windows rather than allocating a second 512 KiB buffer.
+            // windows rather than allocating a second 2 MiB buffer.
             let mut at=0usize;
             while at<count {
                 let n=(count-at).min(check.len());
@@ -3757,8 +3815,8 @@ impl Desktop {
     /// no transaction journal: I/O or an alias collision among newly
     /// created names can leave earlier entries, explicitly reported.
     fn fx_extract(&mut self) {
-        if !self.fx_selected_is_zip() {
-            self.files_status = "Select a file first; Extract ZIP works on one file.";
+        if !self.fx_selected_is_archive() {
+            self.files_status = "Select one ZIP, TAR or TAR.GZ archive first.";
             return;
         }
         let pane = self.fx_active();
@@ -3774,10 +3832,11 @@ impl Desktop {
             return;
         }
         let Some(entry) = self.fx_selected(pane) else { return; };
+        let Some(kind) = archive::Kind::from_name(&entry.name[..entry.name_len]) else { return; };
         let mut out = [0u8; 384];
         let n = self.fx_path(pane, &entry.name[..entry.name_len], &mut out);
         if n == usize::MAX {
-            self.files_status = "ZIP refused: unsafe, invalid or overlong UTF-8 path";
+            self.files_status = "Archive refused: unsafe, invalid or overlong UTF-8 path";
             return;
         }
         let result = disk(|| -> Result<(), &'static str> {
@@ -3785,20 +3844,22 @@ impl Desktop {
             storage::archive_destination(&base.path[..base.path_len])?;
             let (bytes, entries, count) = read_archive(&out[..n])?;
             let plan = archive_plan_scratch();
-            let planned = archive::plan(&entries[..count], plan)?;
+            let planned = archive::plan(&entries[..count], plan).map_err(|msg| archive_error(kind, msg))?;
             // Full preflight: no path alias may already exist, no
             // existing folders are merged, and no path is cut.
             for step in &plan[..planned] {
                 let mut target = [0u8; 384];
                 let t = self.fx_path(other, &step.name[..step.name_len], &mut target);
                 if t == usize::MAX || (step.entry.is_none() && t > 192) {
-                    return Err("ZIP refused: destination folder path is too long");
+                    return Err(archive_error(kind, "ZIP refused: destination folder path is too long"));
                 }
                 if let Err(why) = storage::archive_target_free(&target[..t]) {
-                    serial::write(b"files: ZIP preflight refused target ");
+                    serial::write(b"files: ");
+                    serial::write(kind.label());
+                    serial::write(b" preflight refused target ");
                     serial::write(&target[..t]);
                     serial::write(b"\n");
-                    return Err(why);
+                    return Err(archive_error(kind, why));
                 }
             }
             let mut file_count = 0;
@@ -3820,7 +3881,9 @@ impl Desktop {
                     storage::create_dir(&target[..t]).map(|()| { folder_count += 1; })
                 };
                 if let Err(why) = done {
-                    serial::write(b"files: ZIP extraction stopped: ");
+                    serial::write(b"files: ");
+                    serial::write(kind.label());
+                    serial::write(b" extraction stopped: ");
                     serial::write(why.as_bytes());
                     serial::write(b"\n");
                     return Err(if i == 0 { why } else {
@@ -3830,7 +3893,9 @@ impl Desktop {
             }
             serial::write(b"files: extracted ");
             serial::num(file_count);
-            serial::write(b" ZIP files, folders=");
+            serial::write(b" ");
+            serial::write(kind.label());
+            serial::write(b" files, folders=");
             serial::num(folder_count);
             serial::write(b" from ");
             serial::write(&out[..n]);
@@ -3840,7 +3905,11 @@ impl Desktop {
             Ok(())
         });
         self.files_status = match result {
-            Ok(()) => "ZIP extracted to the other pane and flushed.",
+            Ok(()) => match kind {
+                archive::Kind::Zip => "ZIP extracted to the other pane and flushed.",
+                archive::Kind::Tar => "TAR extracted to the other pane and flushed.",
+                archive::Kind::TarGzip => "TAR.GZ extracted to the other pane and flushed.",
+            },
             Err(why) => {
                 serial::write(b"files: ");
                 serial::write(why.as_bytes());
@@ -4723,7 +4792,7 @@ impl Desktop {
                 _ => {
                     if self.fx_selected_is_exe() {
                         self.launch_selected_hello();
-                    } else if self.fx_selected_is_zip() {
+                    } else if self.fx_selected_is_archive() {
                         self.fx_extract();
                     } else if self.fx_marked_count(self.fx_active()) > 0 {
                         self.fx_create_archive();
@@ -5611,8 +5680,14 @@ impl Desktop {
         let (x, y, bw, _) = action_rect(w, 7);
         if self.fx_selected_is_exe() {
             self.chip(c, x, y, bw, "Run program", "تشغيل البرنامج", true);
-        } else if self.fx_selected_is_zip() {
-            self.chip(c, x, y, bw, "Extract ZIP", "استخراج ZIP", true);
+        } else if self.fx_selected_is_archive() {
+            let kind = self.fx_selected(pane).and_then(|entry|
+                archive::Kind::from_name(&entry.name[..entry.name_len]));
+            if kind == Some(archive::Kind::Zip) {
+                self.chip(c, x, y, bw, "Extract ZIP", "استخراج ZIP", true);
+            } else {
+                self.chip(c, x, y, bw, "Extract TAR", "استخراج TAR", true);
+            }
         } else if self.fx_marked_count(pane) > 0 {
             self.chip(c, x, y, bw, "Create ZIP", "إنشاء ZIP", true);
         }

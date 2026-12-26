@@ -11,14 +11,14 @@ pub const SECTOR: usize = 512;
 pub const MAX_FILES: usize = 32;
 pub const MAX_PREVIEW: usize = 2048;
 /// Explicit one-file copy-out; this does not raise the preview limit.
-pub const MAX_COPY: usize = 512 * 1024;
+pub const MAX_COPY: usize = 2 * 1024 * 1024;
 pub const MAX_NAME: usize = 128;
 pub const MAX_PATH: usize = 384;
 const MAX_DEPTH: usize = 8;
 const MAX_ROOT_SECTORS: usize = 64;
 const MAX_ROOT_CLUSTERS: usize = 64;
 const MAX_SECTOR_READS: usize = 192;
-const MAX_COPY_SECTOR_READS: usize = 4096;
+const MAX_COPY_SECTOR_READS: usize = 12_288;
 
 pub type Error = &'static str;
 pub trait Reader {
@@ -35,8 +35,8 @@ impl<'a, R> Bounded<'a, R> {
     pub fn new(reader: &'a mut R) -> Self {
         Self { reader, remaining: MAX_SECTOR_READS }
     }
-    /// Separate finite budget for explicit whole-file copy: 1024 data
-    /// sectors + up to 1024 FAT reads, plus bounded partition/path lookup.
+    /// Separate finite budget for explicit whole-file copy: 4096 data
+    /// sectors + up to 4096 FAT reads, plus bounded partition/path lookup.
     pub fn for_copy(reader: &'a mut R) -> Self {
         Self { reader, remaining: MAX_COPY_SECTOR_READS }
     }
@@ -494,7 +494,7 @@ impl Volume {
     /// sizes, oversized input/output, or any incomplete/invalid chain.
     /// The caller must not publish the buffer unless this returns Ok.
     pub fn copy_file<R: Reader>(&self,r:&mut R,path:&[u8],expected:usize,out:&mut [u8])->Result<usize,Error>{
-        if expected>MAX_COPY || expected>out.len(){return Err("USB copy exceeds 512 KiB bound");}
+        if expected>MAX_COPY || expected>out.len(){return Err("USB copy exceeds 2 MiB bound");}
         let e=self.file_entry(r,path)?;
         if e.size as usize != expected {return Err("USB selected file size changed");}
         self.read_entry(r,e,out)
@@ -705,7 +705,7 @@ mod tests {
             assert_eq!(&l.entries[0].name[..l.entries[0].name_len],b"SAFE~1.TXT");
         }
     }
-    // 1024 one-sector clusters, every link fragmented; the last FAT
+    // 4096 one-sector clusters, every link fragmented; the last FAT
     // entry is in a different FAT sector. Includes all byte values.
     fn large_binary(d:&mut Disk){
         fat16(d,0);

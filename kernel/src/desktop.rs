@@ -62,6 +62,9 @@ use super::*;
 #[path = "desktop_files.rs"]
 mod files;
 
+/// The actual Win32 frame resizing interaction width, in native 96 DPI pixels.
+pub const WIN32_RESIZE_EDGE: i64 = 8;
+
 const WHITE: Color = Color::hex(0xffffff);
 const INK: Color = Color::hex(0xe2ebfc);
 const MUTED: Color = Color::hex(0x9db1d4);
@@ -7890,10 +7893,11 @@ impl Desktop {
                         locked(|| procs::gui_click(slot, x - g.x, y - g.y - TITLE_H, self.click_modifiers));
                     }
                 } else if g.sizable && !g.zoomed && {
-                    let edges = (x < g.x + 8) as u8
-                        | ((x >= g.x + g.w - 8) as u8) << 1
-                        | ((y < g.y + 8) as u8) << 2
-                        | ((y >= g.y + g.h - 8) as u8) << 3;
+                    let edge = WIN32_RESIZE_EDGE as i32;
+                    let edges = (x < g.x + edge) as u8
+                        | ((x >= g.x + g.w - edge) as u8) << 1
+                        | ((y < g.y + edge) as u8) << 2
+                        | ((y >= g.y + g.h - edge) as u8) << 3;
                     if edges != 0 {
                         self.gui_resize = Some((slot, edges, x, y, g.x, g.y, g.w, g.h));
                     }

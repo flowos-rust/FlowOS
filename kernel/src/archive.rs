@@ -1,4 +1,4 @@
-//! One deliberately bounded, original ZIP reader and writer for Files.
+//! Bounded original ZIP reader/writer and POSIX ustar reader for Files.
 //!
 //! This is not a general unzipper and does not pretend to be one.
 //! It accepts only a single-disk ZIP of at most 512 KiB, with at
@@ -23,6 +23,12 @@
 //! unsupported, never fed to a hopeful decoder.
 //! Creation uses bounded fixed-Huffman compression with STORE fallback;
 //! the resulting ZIP is parsed and CRC-checked before the desktop writes it.
+//! TAR accepts a strict POSIX ustar subset (regular files and directories),
+//! with verified unsigned header checksums, bounded padded records, two zero
+//! end blocks, and the same UTF-8 path and tree rules. TAR has no embedded
+//! file-data CRC; our CRC tracks the already checked RAM snapshot only.
+//! A .tar.gz/.tgz file is decoded into one separate bounded TAR snapshot
+//! by the existing gzip decoder (one member, CRC-32 and ISIZE validated).
 
 use super::browser;
 
@@ -33,6 +39,27 @@ pub const MAX_ENTRIES: usize = 16;
 pub const MAX_PATH: usize = 256;
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_PLAN: usize = 32;
+/// Whole unpacked TAR, including record padding and end blocks.
+pub const MAX_TAR_IMAGE: usize = MAX_ENTRY + 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Zip, Tar, TarGzip }
+
+impl Kind {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        fn suffix(name: &[u8], ending: &[u8]) -> bool {
+            name.len() > ending.len() && name[name.len() - ending.len()..].eq_ignore_ascii_case(ending)
+        }
+        if suffix(name, b".zip") { Some(Self::Zip) }
+        else if suffix(name, b".tar") { Some(Self::Tar) }
+        else if suffix(name, b".tar.gz") || suffix(name, b".tgz") { Some(Self::TarGzip) }
+        else { None }
+    }
+
+    pub fn label(self) -> &'static [u8] {
+        match self { Self::Zip => b"ZIP", Self::Tar => b"TAR", Self::TarGzip => b"TAR.GZ" }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -397,6 +424,143 @@ pub fn parse(b: &[u8], out: &mut [Entry; MAX_ENTRIES],
         }
     }
     Ok(total)
+}
+
+/// POSIX ASCII octal fields, no GNU base-256 or signed extension.
+/// Leading spaces and the conventional NUL/space terminator are
+/// accepted; digits after a terminator are malformed.
+fn tar_octal(field: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while field.get(at) == Some(&b' ') { at += 1; }
+    let mut val = 0usize;
+    let start = at;
+    while let Some(&b @ b'0'..=b'7') = field.get(at) {
+        val = val.checked_mul(8)?.checked_add((b - b'0') as usize)?;
+        at += 1;
+    }
+    if at == start || field[at..].iter().any(|b| !matches!(b, 0 | b' ')) {
+        return None;
+    }
+    Some(val)
+}
+
+fn tar_string(field: &[u8]) -> Option<&[u8]> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if field[end..].iter().any(|&b| b != 0) { return None; }
+    Some(&field[..end])
+}
+
+/// Strict, interoperable POSIX ustar reader. Here b is either the raw
+/// TAR file or an entire, verified gzip member's decompressed TAR.
+/// Refuse all extended records (including PAX and GNU long/sparse
+/// names), links, special files and non-ustar layouts. Header CRC is
+/// not a TAR feature: header checksums are checked and each file's
+/// current bytes receive a RAM-only CRC for subsequent extraction.
+pub fn parse_tar(b: &[u8], out: &mut [Entry; MAX_ENTRIES]) -> Result<usize, &'static str> {
+    const BAD: &str = "TAR refused: malformed header, checksum, padding or end blocks";
+    if b.len() > MAX_TAR_IMAGE {
+        return Err("TAR refused: expanded archive exceeds 2 MiB plus 32 KiB");
+    }
+    if b.len() < 1024 || b.len() % 512 != 0 { return Err(BAD); }
+    let mut at = 0;
+    let mut count = 0;
+    let mut records = 0;
+    let mut root_seen = false;
+    loop {
+        let h = b.get(at..at + 512).ok_or(BAD)?;
+        if h.iter().all(|&v| v == 0) {
+            if b.len() - at < 1024 || b[at..].iter().any(|&v| v != 0) {
+                return Err(BAD);
+            }
+            if count == 0 { return Err("TAR refused: no file or folder records"); }
+            break;
+        }
+        if records == MAX_ENTRIES { return Err("TAR refused: at most 16 header records"); }
+        records += 1;
+        if h.get(257..265) != Some(b"ustar\x0000".as_slice()) {
+            return Err("TAR refused: POSIX ustar only; extended formats unsupported");
+        }
+        // POSIX checksum counts bytes unsigned, with the entire checksum
+        // field treated as ASCII spaces.
+        let expected = tar_octal(&h[148..156]).ok_or(BAD)?;
+        let actual: usize = h[..148].iter().chain(&h[156..]).map(|&v| v as usize).sum::<usize>() + 8 * 32;
+        if actual != expected { return Err(BAD); }
+        // Ordinary metadata is not applied to the extracted file. Check
+        // that all numeric fields use the supported ASCII octal format.
+        for field in [&h[100..108], &h[108..116], &h[116..124], &h[136..148]] {
+            tar_octal(field).ok_or(BAD)?;
+        }
+        let size = tar_octal(&h[124..136]).ok_or(BAD)?;
+        if size > MAX_ENTRY { return Err("TAR refused: entry larger than 2 MiB"); }
+        let directory = match h[156] {
+            0 | b'0' => false,
+            b'5' => true,
+            _ => return Err("TAR refused: links, special files and extended records unsupported"),
+        };
+        if directory && size != 0 || h[157..257].iter().any(|&v| v != 0) {
+            return Err(BAD);
+        }
+        // Do not interpret unused tail or vendor extension fields.
+        if h[500..512].iter().any(|&v| v != 0) { return Err(BAD); }
+        let start = at + 512;
+        let end = start.checked_add(size).ok_or(BAD)?;
+        let next = end.checked_add(511).ok_or(BAD)? / 512 * 512;
+        let data = b.get(start..end).ok_or(BAD)?;
+        if b.get(end..next).ok_or(BAD)?.iter().any(|&v| v != 0) { return Err(BAD); }
+
+        let basename = tar_string(&h[..100]).ok_or(BAD)?;
+        let prefix = tar_string(&h[345..500]).ok_or(BAD)?;
+        if basename.is_empty() { return Err(BAD); }
+        let mut name = [0u8; MAX_PATH];
+        let mut n = 0;
+        if !prefix.is_empty() {
+            name[..prefix.len()].copy_from_slice(prefix);
+            n += prefix.len();
+            name[n] = b'/'; n += 1;
+        }
+        // Bound checked even when both fields occupy all their bytes.
+        if n + basename.len() > MAX_PATH { return Err(BAD); }
+        name[n..n + basename.len()].copy_from_slice(basename);
+        n += basename.len();
+        let joined = &name[..n];
+        if directory && matches!(joined, b"." | b"./") {
+            // tar --format=ustar -cf file.tar . includes a benign root
+            // directory header. It is not an extraction target.
+            if root_seen { return Err(BAD); }
+            root_seen = true;
+            at = next;
+            continue;
+        }
+        // Common tar producer prefix "./": remove one leading "./",
+        // not arbitrary traversals in the middle of the path.
+        let offset = if joined.starts_with(b"./") { 2 } else { 0 };
+        let mut entry = NO_ENTRY;
+        let mut len = n - offset;
+        entry.name[..len].copy_from_slice(&name[offset..n]);
+        if directory && !entry.name[..len].ends_with(b"/") {
+            if len == MAX_PATH { return Err(BAD); }
+            entry.name[len] = b'/'; len += 1;
+        }
+        if !valid_path(&entry.name[..len], directory) {
+            return Err("TAR refused: unsafe, invalid or overlong UTF-8 path");
+        }
+        if out[..count].iter().any(|e|
+            conflicts(&e.name[..e.name_len], e.directory, &entry.name[..len], directory)) {
+            return Err("TAR refused: duplicate or conflicting paths");
+        }
+        entry.name_len = len;
+        entry.directory = directory;
+        entry.size = size;
+        entry.at = start;
+        entry.local = at;
+        entry.method = 0; // bytes in the validated TAR snapshot
+        entry.stored = size;
+        entry.crc = crc32(data); // snapshot CRC, not an embedded TAR checksum
+        out[count] = entry;
+        count += 1;
+        at = next;
+    }
+    Ok(count)
 }
 
 /// Bounded workspace for a simple fixed-Huffman DEFLATE encoder.

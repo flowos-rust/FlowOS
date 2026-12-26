@@ -164,6 +164,38 @@ def vector_screenshot(q,out,label,page,tesseract,curves=False):
     assert re.search(rf"(?<!\d){page}\s*[/|]\s*2(?!\d)",result.stdout),(label,result.stdout)
     print(f"{label}: real painted PDF colors, ring hole and counter {page}/2",flush=True)
 
+def stroke_screenshot(q,out,label,page,tesseract):
+    from PIL import Image
+    from pdf_vector_fixture import COLORS
+    target=out/(label+".ppm");q.shot(target)
+    png=out/(label+".png");im=Image.open(target).convert("RGB");im.save(png)
+    first,second=COLORS[:2] if page==1 else COLORS[2:]
+    forbidden=set(COLORS[2:] if page==1 else COLORS[:2])
+    def match(pixel,color):return max(abs(a-b) for a,b in zip(pixel,color))<=1
+    pixels=list(im.getdata())
+    for color in forbidden:
+        assert sum(match(pixel,color) for pixel in pixels)<20,(label,color)
+    coords=[(i%im.width,i//im.width) for i,p in enumerate(pixels) if match(p,first)]
+    assert len(coords)>400
+    assert sum(match(pixel,second) for pixel in pixels)>400
+    # Two independently generated filled squares anchor the page transform.
+    left=min(x for x,y in coords);right=max(x for x,y in coords);top=min(y for x,y in coords)
+    scale=(right-left+1)/220;ox=left-10*scale;oy=top-10*scale
+    def sample(x,y):return im.getpixel((round(ox+x*scale),round(oy+y*scale)))
+    white=(255,255,255)
+    for x,y in [(37,42),(36,59),(155,42),(62,124),(60,185)]:
+        assert sample(x,y)==white,(label,x,y,sample(x,y))
+    for x,y in [(37,63),(36,80),(155,66),(60,150)]:
+        assert match(sample(x,y),second),(label,x,y,sample(x,y))
+    assert match(sample(155,195),first),(label,sample(155,195))
+    scaled=out/(label+"-ocr.png")
+    im.resize((im.width*2,im.height*2),Image.Resampling.NEAREST).save(scaled)
+    result=subprocess.run([str(tesseract),str(scaled),"stdout","--psm","11"],
+                           check=True,capture_output=True,text=True,timeout=30)
+    (out/(label+".ocr.txt")).write_text(result.stdout)
+    assert re.search(rf"(?<!\d){page}\s*[/|]\s*2(?!\d)",result.stdout),(label,result.stdout)
+    print(f"{label}: true open paths, caps, curve outline, distinct fill/stroke, counter {page}/2",flush=True)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for arg in ("qemu","firmware","code","vars","trial","out"):
@@ -175,8 +207,9 @@ def main():
     kind.add_argument("--scanned",action="store_true",help="Use two full-page 1654x2339 baseline JPEG XObjects")
     kind.add_argument("--vector",action="store_true",help="Use independent ReportLab filled vector paths")
     kind.add_argument("--curves",action="store_true",help="Use independent ReportLab filled cubic Bézier paths")
+    kind.add_argument("--strokes",action="store_true",help="Use independent ReportLab stroked paths")
     a = ap.parse_args()
-    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if (a.reportlab or a.vector or a.curves) else WORDS
+    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if (a.reportlab or a.vector or a.curves or a.strokes) else WORDS
     page_count=len(words)
     trial = regular(a.trial)
     a.out.mkdir(parents=True,exist_ok=False)
@@ -191,9 +224,9 @@ def main():
     if b[71:82] != b"FLOWDATA   " or b[510:512] != b"\x55\xaa":
         raise ValueError("Expected fixed FLOWDATA FAT32 layout; no fixture inserted")
     pdf = out/NAME
-    if a.vector or a.curves:
-        from pdf_vector_fixture import make_vector_pdf,make_curves_pdf
-        (make_curves_pdf if a.curves else make_vector_pdf)(pdf)
+    if a.vector or a.curves or a.strokes:
+        from pdf_vector_fixture import make_vector_pdf,make_curves_pdf,make_strokes_pdf
+        (make_strokes_pdf if a.strokes else make_curves_pdf if a.curves else make_vector_pdf)(pdf)
     elif a.scanned:
         scanned_fixture(pdf)
     elif a.reportlab:
@@ -239,10 +272,11 @@ def main():
             q.key("spc")
             visits=Counter()
             def event_for(page):
-                if a.vector or a.curves:return f"files: PDF vector page {page}/{page_count} fitted=768x768"
+                if a.vector or a.curves or a.strokes:return f"files: PDF vector page {page}/{page_count} fitted=768x768"
                 return (f"files: PDF JPEG page {page}/{page_count} source=1654x2339 fitted=" if a.scanned else f"files: PDF page {page}/{page_count} shown=")
             def show(label,page):
-                if a.vector or a.curves:vector_screenshot(q,out,label,page,a.tesseract,a.curves)
+                if a.strokes:stroke_screenshot(q,out,label,page,a.tesseract)
+                elif a.vector or a.curves:vector_screenshot(q,out,label,page,a.tesseract,a.curves)
                 else:screenshot(q,out,label,page,a.tesseract,words)
             def verify(page,label):
                 event=event_for(page)

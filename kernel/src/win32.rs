@@ -196,7 +196,9 @@ struct Find {
     pattern: [u8; 128],
     pattern_len: usize,
     next: usize,
-    wide: bool,
+    basic: bool,
+    directories: bool,
+    large_fetch: bool,
 }
 
 const NO_FIND: Find = Find {
@@ -208,7 +210,9 @@ const NO_FIND: Find = Find {
     pattern: [0; 128],
     pattern_len: 0,
     next: 0,
-    wide: false,
+    basic: false,
+    directories: false,
+    large_fetch: false,
 };
 
 /// One exception dispatch in progress on one thread (win_loader.rs).
@@ -20014,6 +20018,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 916 { return get_full_path_name_w(process, state, &a); }
     if operation == 917 { return set_file_time(process, state, &a); }
     if operation == 918 { return get_file_information_by_handle(process, state, &a); }
+    if operation == 919 { return find_first_ex_w(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

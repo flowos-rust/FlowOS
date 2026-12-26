@@ -1713,6 +1713,42 @@ impl State {
         Ok(())
     }
 
+    /// Update the requested fields in one existing short entry only.
+    fn set_file_times_inner(&self, path: &[u8], changes: [Option<FatTimestamp>; 3]) -> Done {
+        guard_root_places(path, Door::Normal)?;
+        if !self.fat.writable {
+            return Err("this disk is read-only (not FLOWDATA)");
+        }
+        let (parts, count) = split_path(path)?;
+        let (parent, name) = self.parent_of(path, &parts, count)?;
+        let entry = self.scan_dir(parent, name)?.found.ok_or("that file does not exist")?;
+        if entry.attributes & !SETTABLE_FILE_ATTRIBUTES != 0
+            || protected(name, Some(&entry.short))
+            || protected(&entry.name[..entry.name_len], None)
+            || (count == 1 && account_short(&entry.short))
+        {
+            return Err("protected: that file's times cannot be changed here");
+        }
+        if changes.iter().all(Option::is_none) { return Ok(()); }
+        let mut sector = self.read_sector(entry.slot.lba)?;
+        let e = &mut sector[entry.slot.offset..entry.slot.offset + 32];
+        if let Some(t) = changes[0] {
+            e[13] = t.ten_milliseconds;
+            e[14..16].copy_from_slice(&t.time.to_le_bytes());
+            e[16..18].copy_from_slice(&t.date.to_le_bytes());
+        }
+        if let Some(t) = changes[1] {
+            e[18..20].copy_from_slice(&t.date.to_le_bytes());
+        }
+        if let Some(t) = changes[2] {
+            e[22..24].copy_from_slice(&t.time.to_le_bytes());
+            e[24..26].copy_from_slice(&t.date.to_le_bytes());
+        }
+        self.write_checked(entry.slot.lba, 1, &sector)?;
+        if !self.disk.flush() { return Err("disk flush failed"); }
+        Ok(())
+    }
+
     fn delete_file_inner(&self, path: &[u8], door: Door) -> Done {
         if is_trash_path(path) != (door == Door::Trash) {
             return Err("protected: the trash is only reached through the trash itself");
@@ -2251,6 +2287,21 @@ pub fn create_dir(path: &[u8]) -> Done {
 pub fn set_file_attributes(path: &[u8], attributes: u8) -> Done {
     let result = state()?.set_file_attributes_inner(path, attributes);
     if result.is_ok() {
+        super::note_change(path);
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+pub struct FatTimestamp {
+    pub date: u16,
+    pub time: u16,
+    pub ten_milliseconds: u8,
+}
+
+pub fn set_file_times(path: &[u8], changes: [Option<FatTimestamp>; 3]) -> Done {
+    let result = state()?.set_file_times_inner(path, changes);
+    if result.is_ok() && changes.iter().any(Option::is_some) {
         super::note_change(path);
     }
     result

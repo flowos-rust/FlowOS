@@ -2453,6 +2453,12 @@ impl Desktop {
         }
     }
 
+    pub fn accept_child_launch(&mut self, parent: usize, child: usize) {
+        self.exe_pending[child] = true;
+        self.gui_desktop[child] = self.gui_desktop[parent];
+        self.gui_order = [parent, child];
+    }
+
     fn finish_exe_if_done(&mut self) -> bool {
         let mut any = false;
         for slot in 0..procs::PE_SLOTS {

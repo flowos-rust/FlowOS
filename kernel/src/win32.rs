@@ -264,6 +264,8 @@ struct State {
     main_running: bool,
     next_thread_id: u32,
     threads: [Thread; PE_THREADS],
+    children: [Child; CHILD_RECORDS],
+    spawns: [Spawn; PE_THREADS + 1],
     /// Index 0 is the main thread, 1.. the extra-thread slots.
     last_errors: [u32; PE_THREADS + 1],
     waits: [WaitState; PE_THREADS + 1],
@@ -355,6 +357,8 @@ const EMPTY: State = State {
     main_running: false,
     next_thread_id: 104,
     threads: [NO_THREAD; PE_THREADS],
+    children: [NO_CHILD; CHILD_RECORDS],
+    spawns: [NO_SPAWN; PE_THREADS + 1],
     last_errors: [0; PE_THREADS + 1],
     waits: [NO_WAIT; PE_THREADS + 1],
     apcs: [NO_APCS; PE_THREADS + 1],
@@ -452,6 +456,8 @@ pub fn reset(slot: usize) {
     s.main_running = false;
     s.next_thread_id = main_thread_id() + 4;
     s.threads = [NO_THREAD; PE_THREADS];
+    s.children = [NO_CHILD; CHILD_RECORDS];
+    s.spawns = [NO_SPAWN; PE_THREADS + 1];
     s.last_errors = [0; PE_THREADS + 1];
     s.waits = [NO_WAIT; PE_THREADS + 1];
     s.apcs = [NO_APCS; PE_THREADS + 1];
@@ -1739,11 +1745,14 @@ fn get_exit_code_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64
     if a[1] == 0 {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(slot) = find_thread(state, a[0]) else {
+    let code = if let Some(slot) = find_thread(state, a[0]) {
+        let thread = state.threads[slot];
+        if thread.running { STILL_ACTIVE } else { thread.exit_code }
+    } else if let Some(record) = find_child(state, a[0], true) {
+        state.children[record].thread_exit.unwrap_or(STILL_ACTIVE)
+    } else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
     };
-    let thread = state.threads[slot];
-    let code = if thread.running { STILL_ACTIVE } else { thread.exit_code };
     if !copy_to_user(process, a[1], &code.to_le_bytes()) {
         return fail(state, ERROR_NOACCESS, 0);
     }
@@ -1787,6 +1796,7 @@ pub fn thread_exited(process: usize, code: u32) -> Option<u32> {
     sync_thread_exited(caller());
     cancel_overlapped_on_thread_exit(process, state, caller());
     state.apcs[caller()] = NO_APCS;
+    discard_spawn(state, caller());
     match tasks::current_thread() {
         Some(slot) => {
             let id = state.threads[slot].id;
@@ -19873,7 +19883,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 state.last_error = 0;
                 return 1;
             }
-            if sync_close_handle(state, a[0]) {
+            if close_child(state, a[0]) || sync_close_handle(state, a[0]) {
                 state.last_error = 0;
                 return 1;
             }
@@ -20097,17 +20107,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         56 => free_library(process, state, a[0]),
         57 => pe_pid(active_slot()) as u64,
         58 => CURRENT_PROCESS_HANDLE, // GetCurrentProcess: the -1 pseudo-handle
-        475 => { // GetProcessId: current-process pseudohandle only
-            if a[0] != CURRENT_PROCESS_HANDLE { return fail(state, ERROR_INVALID_HANDLE, 0); }
-            pe_pid(active_slot()) as u64
-        }
-        476 => { // GetExitCodeProcess: the current caller is still executing
-            if a[0] != CURRENT_PROCESS_HANDLE { return fail(state, ERROR_INVALID_HANDLE, 0); }
-            if !copy_to_user(process, a[1], &STILL_ACTIVE.to_le_bytes()) {
-                return fail(state, ERROR_NOACCESS, 0);
-            }
-            1
-        }
+        475 => query_process_id(state, a[0]),
+        476 => query_process_exit(process, state, a[0], a[1]),
         59 => u64::MAX - 1, // GetCurrentThread: the -2 pseudo-handle
         60 => 0, // IsDebuggerPresent: PEB.BeingDebugged is 0, and so is this
         61 => get_module_file_name_a(process, state, &a),
@@ -20252,6 +20253,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         495 => global_memory_status_ex(process, state, a[0]),
         496 => thread_priority_boost(process, state, &a, true),
         497 => thread_priority_boost(process, state, &a, false),
+        498 => create_process_w(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);
@@ -20296,6 +20298,7 @@ include!("win_storage.rs");
 include!("win_geometry.rs");
 include!("win_loader.rs");
 include!("win_sync.rs");
+include!("win_process.rs");
 include!("win_overlapped.rs");
 include!("win_apc.rs");
 include!("win_drag.rs");

@@ -22,11 +22,11 @@
 //! the loop wrap -- and every wait has a deadline on the tick.
 //!
 //! On top: a generated sine tone and small PCM16 WAV files from
-//! FLOWDATA (mono or stereo, the sample rates HDA can name and the
+//! FLOWDATA (plus bounded MPEG Layer III files; mono or stereo, the sample rates HDA can name and the
 //! DAC advertises, converted to stereo).  What is NOT here, plainly:
 //! recording, HDMI/DisplayPort audio, more than one codec or stream,
 //! mixing, volume UI (amplifiers are unmuted at their 0 dB step),
-//! resampling, compressed audio, interrupts, hot-plug, and any
+//! resampling, other compressed formats, interrupts, hot-plug, and any
 //! claim about real hardware: this is proven on QEMU's
 //! ich9-intel-hda with hda-output, recorded through its wav
 //! audiodev and measured, and nowhere else yet.
@@ -41,6 +41,13 @@ use super::{io, ptr, serial, storage, Frames, PAGE, TICKS};
 use core::arch::asm;
 use core::sync::atomic::{fence, Ordering};
 
+#[path = "audio_preview.rs"]
+mod preview;
+pub(crate) use preview::{call as preview_call, close as preview_close,
+    poll as preview_poll, timer as preview_timer};
+#[path = "mp3.rs"]
+mod mp3;
+
 const BUFFER_PAGES: u64 = 64; // 256 KiB of DMA, silence tail included
 /// Streaming (the video player's sound): the same DMA buffer as a
 /// ring of eight 8192-frame segments the desktop refills behind the
@@ -51,6 +58,8 @@ const STREAM_SEGMENT_FRAMES: u64 = 8192;
 const STREAM_BUFFER_FRAMES: u64 = STREAM_SEGMENTS as u64 * STREAM_SEGMENT_FRAMES;
 const FILE_PAGES: u64 = 64; // a WAV file of at most 256 KiB
 const STREAM_TAG: u32 = 1;
+const MP3_PAGES: u64 = mp3::MAX_BYTES as u64 / PAGE;
+const MP3_PCM_RESERVE_PAGES: u64 = 16 * 1024 * 1024 / PAGE;
 
 // ---- PCI --------------------------------------------------------------------
 //
@@ -264,6 +273,10 @@ struct State {
     bdl: u64,
     buffer: u64,
     file: u64,
+    // Optional larger input cache: failure leaves WAV and small MP3 intact.
+    mp3_file: Option<u64>,
+    // Optional finite PCM staging, never reused while DMA is running.
+    mp3_pcm: Option<(u64, usize)>,
     codec: u8,
     codec_vendor: u32,
     afg: u8,
@@ -291,6 +304,7 @@ struct State {
 
 static mut FOUND: Option<Device> = None;
 static mut STATE: Option<State> = None;
+static mut MP3_PLAYBACK: mp3::Playback = mp3::Playback::new();
 
 #[derive(Clone, Copy)]
 pub struct Status {
@@ -692,6 +706,14 @@ impl State {
     fn reset_stream(&self) -> bool {
         self.set_sd_ctl(0);
         self.set_sd_ctl(1); // SRST
+        // QEMU 6.2's emulated stream performs the reset in the write
+        // handler, then clears SRST immediately. Do not waive the latch
+        // check on physical codecs. FIFORDY is set by the emulator's reset.
+        if self.codec_vendor >> 16 == 0x1af4
+            && self.sd_ctl() & 3 == 0 && self.r8(self.stream + 3) & (1 << 5) != 0
+        {
+            return true;
+        }
         let deadline = ticks() + 50;
         while self.sd_ctl() & 1 == 0 {
             if ticks() >= deadline {
@@ -717,43 +739,22 @@ impl State {
     /// the stream is stopped inside the silence instead of wrapping
     /// round to the start again.
     fn play_dma(&mut self, data: usize, rate: u32, format: u16) -> Result<u64, &'static str> {
-        // One output stream: a one-shot sound ends any video stream
-        // rather than fighting it for the descriptor.
-        self.stop_stream();
-        let padded = data.div_ceil(128) * 128;
-        let silence = ((rate as usize) * 4 / 10).div_ceil(128) * 128;
-        if padded + silence > (BUFFER_PAGES * PAGE) as usize {
-            return Err("sound: longer than the DMA buffer");
-        }
-        if !self.reset_stream() {
-            return Err("sound: the stream would not reset");
-        }
-        self.w8(self.stream + 3, 0x1c); // clear BCIS/FIFOE/DESE
-        for (i, (offset, len, ioc)) in [(0usize, padded, 1u32), (padded, silence, 0)]
-            .iter()
-            .enumerate()
-        {
-            let at = self.bdl + (i as u64) * 16;
-            unsafe {
-                (at as *mut u64).write_volatile(self.buffer + *offset as u64);
-                ((at + 8) as *mut u32).write_volatile(*len as u32);
-                ((at + 12) as *mut u32).write_volatile(*ioc);
-            }
-        }
-        self.w32(self.stream + 0x08, (padded + silence) as u32); // CBL
-        self.w16(self.stream + 0x0c, 1); // LVI: two entries
-        self.w16(self.stream + 0x12, format);
-        self.w32(self.stream + 0x18, self.bdl as u32);
-        self.w32(self.stream + 0x1c, (self.bdl >> 32) as u32);
-        self.set_sd_ctl(STREAM_TAG << 20);
-        self.configure(format)
-            .ok_or("sound: the codec stopped answering")?;
+        self.play_dma_at(self.buffer, (BUFFER_PAGES * PAGE) as usize, data, rate, format, false)
+    }
+
+    /// Finite DMA over one checked contiguous PCM region. MP3 uses an
+    /// optional larger cache and one second of silent tail to ensure
+    /// even a slow virtual machine can stop before the loop wraps.
+    fn play_dma_at(
+        &mut self, address: u64, capacity: usize, data: usize, rate: u32,
+        format: u16, mp3: bool,
+    ) -> Result<u64, &'static str> {
+        let padded = self.prepare_finite_dma(address, capacity, data, rate, format, mp3)?;
         fence(Ordering::SeqCst);
         let started = ticks();
         self.set_sd_ctl(STREAM_TAG << 20 | 1 << 1); // RUN
-                                                    // The sound's own length, plus two seconds of grace.
         let expected = (padded as u64) * 100 / ((rate as u64) * 4);
-        let deadline = started + expected + 200;
+        let deadline = started + if mp3 { expected.saturating_mul(4) + 1000 } else { expected + 200 };
         let mut done = false;
         while ticks() < deadline {
             if self.r8(self.stream + 3) & (1 << 2) != 0 {
@@ -782,6 +783,50 @@ impl State {
         serial::num(lpib as u64);
         serial::write(b"\n");
         Ok(ticks() - started)
+    }
+
+    /// Install a finite buffer and silence tail, but leave RUN off.
+    fn prepare_finite_dma(
+        &mut self, address: u64, capacity: usize, data: usize, rate: u32,
+        format: u16, long_tail: bool,
+    ) -> Result<usize, &'static str> {
+        // One output stream: a one-shot sound ends any video stream
+        // rather than fighting it for the descriptor.
+        self.stop_stream();
+        let padded = data.div_ceil(128) * 128;
+        let silence = ((rate as usize) * 4 / if long_tail { 1 } else { 10 }).div_ceil(128) * 128;
+        if data == 0 || padded.checked_add(silence).is_none_or(|total| total > capacity) {
+            return Err("sound: longer than the DMA buffer");
+        }
+        // Only the real decoded samples were written. Pad the first BDL
+        // entry and clear the entire terminal silence entry.
+        unsafe {
+            ptr::write_bytes((address as *mut u8).add(data), 0, padded + silence - data);
+        }
+        if !self.reset_stream() {
+            return Err("sound: the stream would not reset");
+        }
+        self.w8(self.stream + 3, 0x1c); // clear BCIS/FIFOE/DESE
+        for (i, (offset, len, ioc)) in [(0usize, padded, 1u32), (padded, silence, 0)]
+            .iter()
+            .enumerate()
+        {
+            let at = self.bdl + (i as u64) * 16;
+            unsafe {
+                (at as *mut u64).write_volatile(address + *offset as u64);
+                ((at + 8) as *mut u32).write_volatile(*len as u32);
+                ((at + 12) as *mut u32).write_volatile(*ioc);
+            }
+        }
+        self.w32(self.stream + 0x08, (padded + silence) as u32); // CBL
+        self.w16(self.stream + 0x0c, 1); // LVI: two entries
+        self.w16(self.stream + 0x12, format);
+        self.w32(self.stream + 0x18, self.bdl as u32);
+        self.w32(self.stream + 0x1c, (self.bdl >> 32) as u32);
+        self.set_sd_ctl(STREAM_TAG << 20);
+        self.configure(format)
+            .ok_or("sound: the codec stopped answering")?;
+        Ok(padded)
     }
 
     fn buffer_bytes(&mut self) -> &'static mut [u8] {
@@ -957,6 +1002,8 @@ pub fn init(device: Option<Device>, frames: &mut Frames) {
         bdl,
         buffer,
         file,
+        mp3_file: None,
+        mp3_pcm: None,
         codec: 0,
         codec_vendor: 0,
         afg: 0,
@@ -1070,6 +1117,36 @@ pub fn init(device: Option<Device>, frames: &mut Frames) {
             serial::write(b" output streams=");
             serial::num(oss);
             serial::write(b"\n");
+            // Keep at least 16 MiB of the reported RAM unallocated.
+            // A failed optional reservation cannot prevent WAV/audio init.
+            if frames.usable_pages.saturating_sub(frames.handed_out)
+                >= MP3_PAGES + MP3_PCM_RESERVE_PAGES
+            {
+                state.mp3_file = frames.alloc(MP3_PAGES);
+            }
+            for bytes in [32 * 1024 * 1024usize, 8 * 1024 * 1024] {
+                let pages = bytes as u64 / PAGE;
+                if frames.usable_pages.saturating_sub(frames.handed_out)
+                    < pages + MP3_PCM_RESERVE_PAGES {
+                    continue;
+                }
+                // Frames::alloc uses the first suitable region. Don't
+                // consume a region unreachable by a 32-bit-only HDA.
+                let Some(region) = frames.regions[..frames.count].iter()
+                    .find(|r| r.next.checked_add(pages * PAGE).is_some_and(|end| end <= r.end))
+                else { continue };
+                if gcap & 1 == 0 && region.next + pages * PAGE > (1u64 << 32) {
+                    continue;
+                }
+                state.mp3_pcm = frames.alloc(pages).map(|at| (at, bytes));
+                if state.mp3_pcm.is_some() { break; }
+            }
+            serial::write(b"AUDIO MP3 compressed cache bytes=");
+            serial::num(if state.mp3_file.is_some() { mp3::MAX_BYTES as u64 } else { FILE_PAGES * PAGE });
+            serial::write(b" PCM cache bytes=");
+            serial::num(state.mp3_pcm.map_or(BUFFER_PAGES * PAGE, |(_, len)| len as u64));
+            serial::write(b"\n");
+            preview::init(frames, gcap);
             unsafe { *ptr::addr_of_mut!(STATE) = Some(state) };
             return;
         }
@@ -1083,11 +1160,12 @@ pub fn init(device: Option<Device>, frames: &mut Frames) {
 /// name, with the DAC's PCM capability bit for it.
 fn format_for(rate: u32) -> Option<(u16, u32)> {
     // (rate, base 44.1k, multiple-1, divisor-1, PCM bit)
-    let table: [(u32, bool, u16, u16, u32); 10] = [
+    let table: [(u32, bool, u16, u16, u32); 11] = [
         (8000, false, 0, 5, 0),
         (11025, true, 0, 3, 1),
         (16000, false, 0, 2, 2),
         (22050, true, 0, 1, 3),
+        (32000, false, 1, 2, 4),
         (44100, true, 0, 0, 5),
         (48000, false, 0, 0, 6),
         (88200, true, 1, 0, 7),
@@ -1100,7 +1178,8 @@ fn format_for(rate: u32) -> Option<(u16, u32)> {
         .find(|t| t.0 == rate)
         .map(|&(_, base, mul, div, bit)| {
             (
-                if base { 1 << 15 } else { 0 } | mul << 11 | div << 8 | 1 << 4 | 1,
+                // HDA SDFMT bit 15 is TYPE (0=PCM); bit 14 is BASE.
+                if base { 1 << 14 } else { 0 } | mul << 11 | div << 8 | 1 << 4 | 1,
                 bit,
             )
         })
@@ -1148,6 +1227,7 @@ pub fn beep(freq: u32, ms: u32) -> Result<Played, &'static str> {
     if !(100..=4000).contains(&freq) || !(50..=1200).contains(&ms) {
         return Err("beep [100-4000 Hz] [50-1200 ms]");
     }
+    preview::preempt();
     with_state(|state| {
         let frames = (48000 * ms / 1000) as usize;
         let buffer = state.buffer_bytes();
@@ -1178,6 +1258,10 @@ pub fn beep(freq: u32, ms: u32) -> Result<Played, &'static str> {
 /// extensible, compressed and oversized files are refused by name
 /// rather than played as noise.
 pub fn play_file(path: &[u8]) -> Result<Played, &'static str> {
+    preview::preempt();
+    if path.len() >= 4 && path[path.len()-4..].eq_ignore_ascii_case(b".MP3") {
+        return play_mp3(path);
+    }
     with_state(|state| {
         let file = unsafe {
             core::slice::from_raw_parts_mut(state.file as *mut u8, (FILE_PAGES * PAGE) as usize)
@@ -1276,6 +1360,83 @@ pub fn play_file(path: &[u8]) -> Result<Played, &'static str> {
     })
 }
 
+/// Decode MP3 to a finite PCM buffer before the HDA starts. This is
+/// deliberate: the experimental cyclic ring can repeat audio if a slow
+/// VM misses position wraps. Here the same finite BDL completion used by
+/// WAV stops the sound. Oversized files refuse rather than looping.
+/// Like WAV, v1 plays synchronously in the desktop task, without Stop.
+fn play_mp3(path: &[u8]) -> Result<Played, &'static str> {
+    if !super::tasks::FPU_ENABLED.load(Ordering::Relaxed) {
+        return Err("MP3: CPU floating-point context not available");
+    }
+    with_state(|state| {
+        let (file_addr, capacity) = match state.mp3_file {
+            Some(at) => (at, mp3::MAX_BYTES),
+            None => (state.file, (FILE_PAGES * PAGE) as usize),
+        };
+        let info = unsafe {
+            asm!("cli", options(nomem, nostack));
+            let info = storage::path_info(path);
+            asm!("sti", options(nomem, nostack));
+            info
+        };
+        let size = match info {
+            None => return Err("MP3: file not found"),
+            Some((true, _)) => return Err("MP3: that is a folder"),
+            Some((false, n)) => n as usize,
+        };
+        if size == 0 || size > capacity {
+            return Err("MP3: empty file or larger than available input cache");
+        }
+        let input = unsafe { core::slice::from_raw_parts_mut(file_addr as *mut u8, size) };
+        // Keep interrupts-off intervals bounded just as in other disk users.
+        // The compressed file stays private in RAM throughout playback.
+        for (i, chunk) in input.chunks_mut(64 * 1024).enumerate() {
+            let read = unsafe {
+                asm!("cli", options(nomem, nostack));
+                let n = storage::read_file_at(path, i * 64 * 1024, chunk);
+                asm!("sti", options(nomem, nostack));
+                n
+            };
+            if read != Some(chunk.len()) {
+                return Err("MP3: short disk read");
+            }
+        }
+        let info = mp3::inspect(input)?;
+        let (format, bit) = format_for(info.rate).ok_or("MP3: unsupported sample rate for HDA")?;
+        if state.pcm != 0 && state.pcm & (1 << bit) == 0 {
+            return Err("MP3: this DAC does not advertise the sample rate");
+        }
+        let (pcm_addr, pcm_capacity) = state.mp3_pcm.unwrap_or((state.buffer, (BUFFER_PAGES * PAGE) as usize));
+        let bytes = usize::try_from(info.frames.checked_mul(4).ok_or("MP3: PCM length overflow")?)
+            .map_err(|_| "MP3: PCM length overflow")?;
+        let padded = bytes.div_ceil(128) * 128;
+        let silence = (info.rate as usize * 4).div_ceil(128) * 128;
+        if padded.checked_add(silence).is_none_or(|total| total > pcm_capacity) {
+            return Err("MP3: too long for available decoded PCM cache");
+        }
+        // The previous video stream must stop before we write any DMA
+        // memory (including the small-buffer fallback).
+        state.stop_stream();
+        let pcm = unsafe { core::slice::from_raw_parts_mut(pcm_addr as *mut u8, bytes) };
+        // Static scratch belongs only to this audio desktop task, and
+        // input and PCM memory are disjoint and bounded.
+        let decoder = unsafe { &mut *ptr::addr_of_mut!(MP3_PLAYBACK) };
+        decoder.reset(info);
+        // Decode every sample before RUN. A malformed frame therefore
+        // cannot start or partially play an incorrect track.
+        decoder.fill(input, info, pcm, 0)?;
+        let ticks = state.play_dma_at(pcm_addr, pcm_capacity, bytes, info.rate, format, true)?;
+        state.last_frames = info.frames;
+        serial::write(b"AUDIO MP3 played frames=");
+        serial::num(info.frames);
+        serial::write(b" rate=");
+        serial::num(info.rate as u64);
+        serial::write(b"\n");
+        Ok(Played { frames: info.frames, rate: info.rate, ticks, channels: info.channels })
+    })
+}
+
 // ---- streaming sound (the video player) -----------------------------------
 // The desktop owns the timeline: it starts the ring at the picture's
 // position, refills it from its update loop, and restarts it if the
@@ -1287,6 +1448,7 @@ pub fn stream_start(
     start_frame: u64,
     fill: &mut dyn FnMut(&mut [u8], u64),
 ) -> Result<(), &'static str> {
+    preview::preempt();
     with_state(|state| state.start_stream(rate, start_frame, fill))
 }
 

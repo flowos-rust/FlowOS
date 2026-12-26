@@ -62,6 +62,9 @@ use super::*;
 #[path = "desktop_files.rs"]
 mod files;
 
+/// The actual Win32 frame resizing interaction width, in native 96 DPI pixels.
+pub const WIN32_RESIZE_EDGE: i64 = 8;
+
 const WHITE: Color = Color::hex(0xffffff);
 const INK: Color = Color::hex(0xe2ebfc);
 const MUTED: Color = Color::hex(0x9db1d4);
@@ -857,7 +860,7 @@ const COLS: usize = 92;
 /// tab is shown, so no tab can present a folder as it used to be.
 #[derive(Clone, Copy)]
 struct PaneMeta {
-    /// 0 = C: (FLOWDATA, writable), 1 = D: (NTFS, read-only).
+    /// 0 = C: (FLOWDATA), 1 = D: (NTFS, read-only), 2 = USB FAT (read-only).
     drive: u8,
     /// Folder under the drive root, no drive letter: empty is the
     /// root.  192 bytes hold a real NTFS path of Arabic folders;
@@ -1151,9 +1154,14 @@ pub struct Desktop {
     fx_preview_name_len: usize,
     fx_preview_size: u64,
     fx_preview_dir: bool,
-    /// Drive the previewed row lives on (0 C:, 1 D: read-only).
+    /// Drive the previewed row lives on (0 C:, 1 D:, 2 USB; D:/USB read-only).
     fx_preview_drive: u8,
     fx_preview_note: &'static str,
+    /// Verified PDF page count; zero means the preview is not navigable.
+    fx_pdf_count: usize,
+    fx_pdf_at: usize,
+    fx_pdf_image_dims: (usize, usize),
+    fx_pdf_fit_width: bool,
     /// (pane, entry, tick) of the last row click, for a real
     /// double click; a single click only selects.
     fx_last_click: Option<(usize, usize, u64)>,
@@ -1415,6 +1423,9 @@ pub struct Desktop {
     video_anchor_ms: u64,
     video_frame: usize,
     video_decoded: Option<usize>,
+    video_avc: bool,
+    video_worker: bool,
+    video_worker_tick: u64,
     video_dims: (u32, u32),
     video_full: bool,
     video_audio_on: bool,
@@ -1474,6 +1485,13 @@ pub struct Desktop {
     snip_active: bool,
     snip_start: Option<(i32, i32)>,
     screenshot_region: Option<(i32, i32, i32, i32)>,
+    /// Bounded, explicit desktop-only recording. Pixels live in one
+    /// supervisor-owned static buffer, never on the desktop stack.
+    record_active: bool,
+    record_started_tick: u64,
+    record_next_tick: u64,
+    record_frames: usize,
+    record_limit: usize,
     /// The open delete confirmation is Shift+Delete's permanent
     /// one, and says so in as many words.
     permanent_delete: bool,
@@ -1485,6 +1503,11 @@ pub struct Desktop {
 }
 
 const NO_FILE: storage::FileInfo = storage::NO_FILE;
+
+// Only the desktop task can access this buffer. Captured data is
+// cleared after saving or cancelling, including a privacy cancellation.
+// Neither a Win32 syscall nor any media playback worker can reach it.
+static mut RECORD_BUFFER: [u8; screen_record::CAPACITY] = [0; screen_record::CAPACITY];
 
 impl Desktop {
     pub fn new(width: i32, height: i32) -> Self {
@@ -1720,6 +1743,10 @@ impl Desktop {
             fx_preview_dir: false,
             fx_preview_drive: 0,
             fx_preview_note: "",
+            fx_pdf_count: 0,
+            fx_pdf_at: 0,
+            fx_pdf_image_dims: (0, 0),
+            fx_pdf_fit_width: false,
             fx_last_click: None,
             preview: [0; 4096],
             preview_len: 0,
@@ -1870,6 +1897,9 @@ impl Desktop {
             video_anchor_ms: 0,
             video_frame: 0,
             video_decoded: None,
+            video_avc: false,
+            video_worker: false,
+            video_worker_tick: 0,
             video_dims: (0, 0),
             video_full: false,
             video_audio_on: false,
@@ -1903,6 +1933,11 @@ impl Desktop {
             snip_active: false,
             snip_start: None,
             screenshot_region: None,
+            record_active: false,
+            record_started_tick: 0,
+            record_next_tick: 0,
+            record_frames: 0,
+            record_limit: screen_record::QUICK_FRAMES,
             permanent_delete: false,
             notifications: [NO_NOTIFICATION; 8],
             notification_count: 0,
@@ -2418,6 +2453,12 @@ impl Desktop {
         }
     }
 
+    pub fn accept_child_launch(&mut self, parent: usize, child: usize) {
+        self.exe_pending[child] = true;
+        self.gui_desktop[child] = self.gui_desktop[parent];
+        self.gui_order = [parent, child];
+    }
+
     fn finish_exe_if_done(&mut self) -> bool {
         let mut any = false;
         for slot in 0..procs::PE_SLOTS {
@@ -2737,7 +2778,7 @@ impl Desktop {
             .s(", plays ")
             .n(s.plays);
         self.push_line(b.as_str().as_bytes());
-        self.push_line(b"beep [Hz] [ms]   play <file.WAV>  (PCM16, 256 KiB at most)");
+        self.push_line(b"beep [Hz] [ms]   play <file.WAV/MP3>");
     }
 
     fn played_line(&mut self, what: &str, result: Result<audio::Played, &'static str>) {
@@ -3117,14 +3158,15 @@ impl Desktop {
             self.push_line(b"net  ping <ip>  dns <name>  http <host> [port] [path]  tls");
             self.push_line(b"certcheck <host> <leaf.DER> <anchor.DER> [inter.DER]  (offline)");
             self.push_line(b"disks  usb  gpu  date  ticks  about  clear");
+            self.push_line(b"usb ls  |  usb cat DIR/NAME.TXT   (read-only USB)");
             self.push_line(b"lang ar|en  (system)   kbd ar|en  (keyboard only, like F2)");
-            self.push_line(b"power  sound  beep [Hz] [ms]  play <WAV>  shutdown  reboot");
+            self.push_line(b"power  sound  beep [Hz] [ms]  play <WAV/MP3>  shutdown  reboot");
             self.push_line(b"install [ahciN]  (QEMU only: blank AHCI, language, two phrases)");
             self.push_line(b"lock  (the account lock screen; make the account in Settings)");
             self.push_line(b"scan [file]  (Flow Shield: bounded EICAR + structure check)");
             self.push_line(b"tasks  taskmgr  kill exe  (scheduler table; EXE only)");
             self.push_line(b"notify <text>  notifications [clear]");
-            self.push_line(b"photos  music  video [file]  calendar  (picture viewer, WAV, Motion JPEG video, RTC)");
+            self.push_line(b"photos  music  video [file]  calendar  (picture viewer, WAV/MP3, Motion JPEG video, RTC)");
             self.push_line(b"store [list|install X|remove X confirm]  (local FLOWPKG, SHA-256)");
             self.push_line(b"backup [status|create|verify|restore [confirm]]  (same disk)");
             self.push_line(b"keys: Alt+Tab  Win  Win+D/E/I/L/R/S/V  Win+Tab  Ctrl+Shift+Esc  Alt+F4");
@@ -3135,9 +3177,12 @@ impl Desktop {
             self.push_line(
                 b"PrintScreen / Win+Shift+S: BMP saved + picture copied, paste it anywhere",
             );
+            self.push_line(b"record [start|long|stop|cancel|status]: silent 320x200 AVI, 5s or 20s");
             self.push_line(
                 b"shell: $n = 42  Get-ChildItem | Where-Object Size -gt 1000  (help shell)",
             );
+        } else if is(b"record") {
+            self.record_command(arg);
         } else if is(b"clear") {
             self.line_count = 0;
             self.term_back = 0;
@@ -3297,6 +3342,47 @@ impl Desktop {
         } else if is(b"install") {
             self.install_command(arg);
         } else if is(b"usb") {
+            if arg.eq_ignore_ascii_case(b"ls") || (arg.len()>3 && arg[..3].eq_ignore_ascii_case(b"ls ")) {
+                let path = if arg.len()==2 { &[][..] } else { arg[3..].trim_ascii() };
+                match usb::list_storage_path(path) {
+                    Ok(listing) => {
+                        self.push_line(match listing.kind {
+                            usb::fat::Kind::Fat16 => b"USB FAT16 directory (read only):",
+                            usb::fat::Kind::Fat32 => b"USB FAT32 directory (read only):",
+                        });
+                        for item in &listing.entries[..listing.count] {
+                            let mut b = Buf::new();
+                            b.s(core::str::from_utf8(&item.name[..item.name_len]).unwrap_or("?"));
+                            if item.directory {
+                                b.s("/");
+                            } else {
+                                b.s("  ").n(u64::from(item.size)).s(" bytes");
+                            }
+                            self.push_line(b.as_str().as_bytes());
+                        }
+                        if listing.count == 0 { self.push_line(b"(no supported entries)"); }
+                        if listing.truncated { self.push_line(b"(listing limit reached)"); }
+                    }
+                    Err(why) => self.push_line(why.as_bytes()),
+                }
+                return;
+            }
+            if arg.len() > 4 && arg[..4].eq_ignore_ascii_case(b"cat ") {
+                match usb::preview_storage(arg[4..].trim_ascii()) {
+                    Ok(data) => {
+                        let mut b = Buf::new();
+                        b.s("USB read only; ").n(data.count as u64).s(" bytes (ASCII preview):");
+                        self.push_line(b.as_str().as_bytes());
+                        self.push_text(&data.bytes[..data.count]);
+                    }
+                    Err(why) => self.push_line(why.as_bytes()),
+                }
+                return;
+            }
+            if !arg.is_empty() {
+                self.push_line(b"Use: usb, usb ls [DIR], usb cat DIR/NAME.TXT");
+                return;
+            }
             let u = usb::status();
             if !u.present {
                 self.push_line(b"usb: no xHCI controller, PS/2 only");
@@ -3311,6 +3397,19 @@ impl Desktop {
                     .s("  mouse reports ")
                     .n(u.mouse_reports);
                 self.push_line(b.as_str().as_bytes());
+                let mut b = Buf::new();
+                b.s("USB BOT storage: ")
+                    .n(u.storage_detected as u64)
+                    .s(" detected; ")
+                    .n(u.storage_readable as u64)
+                    .s(" read probe passed (not mounted)");
+                self.push_line(b.as_str().as_bytes());
+                if u.storage_available {
+                    self.push_line(b"Read only: usb ls [DIR] | usb cat DIR/NAME.TXT");
+                } else {
+                    self.push_line(b"No readable USB disk available; reconnect and reboot.");
+                }
+                return;
             }
         } else if is(b"gpu") {
             let g = gpu::status();
@@ -3707,7 +3806,7 @@ impl Desktop {
             }
         } else if is(b"play") {
             if arg.is_empty() {
-                self.push_line(b"play <file.WAV>  (PCM16, 256 KiB at most, try TONE.WAV)");
+                self.push_line(b"play <file.WAV/MP3>  (try TONE.WAV)");
             } else {
                 let result = audio::play_file(arg);
                 self.played_line("played", result);
@@ -4626,6 +4725,9 @@ impl Desktop {
                 append_bytes(&mut status, &mut n, b" (more plain)");
             }
         }
+        if page.scripts.count > 0 {
+            append_bytes(&mut status, &mut n, b"  -  Scripts not run");
+        }
         if page.css_rules > 0 {
             append_bytes(&mut status, &mut n, b"  -  CSS ");
             append_num(&mut status, &mut n, page.css_rules as u64);
@@ -4703,6 +4805,28 @@ impl Desktop {
         serial::num(pictures_skipped as u64);
         serial::write(b" css-rules=");
         serial::num(page.css_rules as u64);
+        serial::write(b" scripts-skipped=");
+        serial::num(page.scripts.count as u64);
+        if page.scripts.count > 0 {
+            serial::write(b" scripts-with-src=");
+            serial::num(page.scripts.with_src as u64);
+            serial::write(b" scripts-with-type=");
+            serial::num(page.scripts.with_type as u64);
+            serial::write(b" script-body-bytes=");
+            serial::num(page.scripts.body_bytes as u64);
+            serial::write(b" scripts-unclosed=");
+            serial::num(page.scripts.unclosed as u64);
+            serial::write(b" scripts-classic=");
+            serial::num(page.scripts.classic as u64);
+            serial::write(b" scripts-module=");
+            serial::num(page.scripts.module as u64);
+            serial::write(b" scripts-import-map=");
+            serial::num(page.scripts.import_map as u64);
+            serial::write(b" scripts-speculation-rules=");
+            serial::num(page.scripts.speculation_rules as u64);
+            serial::write(b" scripts-data-or-unknown=");
+            serial::num(page.scripts.data_or_unknown as u64);
+        }
         serial::write(b" css-spans=");
         serial::num(self.br_tabs[self.br_tab].style_count as u64);
         serial::write(b" sheets=");
@@ -6885,6 +7009,185 @@ impl Desktop {
         true
     }
 
+    /// Account setup/change must not be captured either, even though
+    /// its password fields are masked. The lock also clears all prior
+    /// unsaved frames immediately; no partial private recording escapes.
+    fn screen_record_forbidden(&self) -> bool {
+        let settings = self.windows[SETTINGS];
+        self.locked_screen
+            || (self.settings_page == 6 && settings.open && !settings.minimized
+                && settings.desktop == self.vdesk_current)
+            || gpu::program_owns_scanout()
+    }
+
+    fn record_command(&mut self, arg: &[u8]) {
+        if arg.eq_ignore_ascii_case(b"status") {
+            let mut b = Buf::new();
+            b.s(if self.record_active { "record: active, captured " } else { "record: idle, captured " })
+                .n(self.record_frames as u64).s("/").n(self.record_limit as u64).s(" frames");
+            self.push_line(b.as_str().as_bytes());
+        } else if arg.eq_ignore_ascii_case(b"cancel") {
+            if self.record_active {
+                self.cancel_screen_record(b"user cancelled");
+            } else {
+                self.push_line(b"record: idle");
+            }
+        } else if arg.eq_ignore_ascii_case(b"stop") {
+            if self.record_active {
+                if self.screen_record_forbidden() {
+                    self.cancel_screen_record(b"protected or unavailable screen");
+                } else {
+                    self.finish_screen_record();
+                }
+            } else {
+                self.push_line(b"record: idle");
+            }
+        } else if arg.is_empty() || arg.eq_ignore_ascii_case(b"start") || arg.eq_ignore_ascii_case(b"long") {
+            if self.record_active {
+                self.push_line(b"record: already active; record stop or record cancel");
+            } else if self.screen_record_forbidden() {
+                self.push_line(b"record refused: locked, account settings or exclusive scanout");
+            } else if !disk(storage::writable) {
+                self.push_line(b"record refused: FLOWDATA is not writable");
+            } else {
+                let now = TICKS.load(Ordering::SeqCst);
+                self.record_active = true;
+                self.record_started_tick = now;
+                self.record_next_tick = now;
+                self.record_frames = 0;
+                let long = arg.eq_ignore_ascii_case(b"long");
+                self.record_limit = if long { screen_record::MAX_FRAMES } else { screen_record::QUICK_FRAMES };
+                if long {
+                    self.push_line(b"Recording desktop only, silent AVI; up to 40 frames (20s)");
+                    self.notify(0, b"Recording: silent 320x200 AVI, up to 20s playback");
+                } else {
+                    self.push_line(b"Recording desktop only, silent AVI; up to 10 frames (5s)");
+                    self.notify(0, b"Recording: silent 320x200 AVI, up to 5s playback");
+                }
+                serial::write(b"record: started desktop-only video, nominal 2 fps, frame limit=");
+                serial::num(self.record_limit as u64);
+                serial::write(b"\n");
+            }
+        } else {
+            self.push_line(b"usage: record [start|long|stop|cancel|status]");
+        }
+    }
+
+    fn cancel_screen_record(&mut self, why: &[u8]) {
+        if !self.record_active {
+            return;
+        }
+        self.record_active = false;
+        self.record_frames = 0;
+        unsafe { (&mut *ptr::addr_of_mut!(RECORD_BUFFER)).fill(0) };
+        let mut line = [0u8; 96];
+        let mut n = 0;
+        append_bytes(&mut line, &mut n, b"record: discarded, ");
+        append_bytes(&mut line, &mut n, why);
+        serial::write(&line[..n]);
+        serial::write(b"\n");
+        self.push_line(&line[..n]);
+    }
+
+    fn finish_screen_record(&mut self) {
+        self.record_active = false;
+        let frames = core::mem::take(&mut self.record_frames);
+        // One desktop task owns this static. The disk door copies bytes
+        // synchronously and never modifies the buffer; no other caller
+        // can interleave or retain a reference after the write.
+        let buffer = unsafe { &mut *ptr::addr_of_mut!(RECORD_BUFFER) };
+        let result = screen_record::finish(buffer, frames).ok_or("record: no valid frames")
+            .and_then(|length| {
+                disk(|| storage::write_recording(&buffer[..length]).map(|name| (name, length)))
+            });
+        buffer.fill(0);
+        match result {
+            Ok((name, length)) => {
+                serial::write(b"record: saved ");
+                serial::write(&name);
+                serial::write(b" frames=");
+                serial::num(frames as u64);
+                serial::write(b" bytes=");
+                serial::num(length as u64);
+                serial::write(b"\n");
+                let mut line = [0u8; 96];
+                let mut n = 0;
+                append_bytes(&mut line, &mut n, b"Saved silent AVI: ");
+                append_bytes(&mut line, &mut n, &name);
+                append_bytes(&mut line, &mut n, b" (");
+                append_num(&mut line, &mut n, frames as u64);
+                append_bytes(&mut line, &mut n, b" frames)");
+                self.push_line(&line[..n]);
+                self.refresh_files();
+                self.notify(1, &line[..n]);
+            }
+            Err(why) => {
+                self.push_line(why.as_bytes());
+                self.notify(2, why.as_bytes());
+                serial::write(b"record: save refused: ");
+                serial::write(why.as_bytes());
+                serial::write(b"\n");
+            }
+        }
+    }
+
+    /// Requests repaint on the native main loop even if nothing
+    /// moved. Slow drawing may miss nominal 2-fps intervals; do not
+    /// fabricate frames, and stop after twice the requested playback duration.
+    pub fn screen_record_due(&mut self) -> bool {
+        if !self.record_active {
+            return false;
+        }
+        if self.screen_record_forbidden() {
+            self.cancel_screen_record(b"protected or unavailable screen");
+            return true;
+        }
+        let now = TICKS.load(Ordering::SeqCst);
+        if now.wrapping_sub(self.record_started_tick) >= screen_record::SAMPLE_TICKS * self.record_limit as u64 * 2 {
+            self.finish_screen_record();
+            return true;
+        }
+        now >= self.record_next_tick
+    }
+
+    /// Called immediately after the frame is presented, never from a
+    /// host screenshot or synthetic mock desktop. At most one sample
+    /// per interval and only while the native canvas owns the display.
+    pub fn take_screen_record_frame(&mut self, canvas: &Canvas) -> bool {
+        if !self.record_active {
+            return false;
+        }
+        if self.screen_record_forbidden() {
+            self.cancel_screen_record(b"protected or unavailable screen");
+            return true;
+        }
+        let now = TICKS.load(Ordering::SeqCst);
+        if now < self.record_next_tick {
+            return false;
+        }
+        let (w, h) = (canvas.width.max(0) as usize, canvas.height.max(0) as usize);
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            self.cancel_screen_record(b"screen geometry refused");
+            return true;
+        }
+        let pixels = unsafe { core::slice::from_raw_parts(canvas.pixels, w * h) };
+        let buffer = unsafe { &mut *ptr::addr_of_mut!(RECORD_BUFFER) };
+        if !screen_record::capture(buffer, self.record_frames, w, h, pixels) {
+            self.cancel_screen_record(b"frame geometry or buffer refused");
+            return true;
+        }
+        self.record_frames += 1;
+        self.record_next_tick = now.saturating_add(screen_record::SAMPLE_TICKS);
+        serial::write(b"record: captured presented frame ");
+        serial::num(self.record_frames as u64);
+        serial::write(b"\n");
+        if self.record_frames == self.record_limit {
+            self.finish_screen_record();
+            return true;
+        }
+        false
+    }
+
     fn clip_rect(&self) -> (i32, i32, i32, i32) {
         let n = self.clip_match_count.max(1);
         (self.width - 444, 52, 420, 122 + n as i32 * 54)
@@ -7596,10 +7899,11 @@ impl Desktop {
                         locked(|| procs::gui_click(slot, x - g.x, y - g.y - TITLE_H, self.click_modifiers));
                     }
                 } else if g.sizable && !g.zoomed && {
-                    let edges = (x < g.x + 8) as u8
-                        | ((x >= g.x + g.w - 8) as u8) << 1
-                        | ((y < g.y + 8) as u8) << 2
-                        | ((y >= g.y + g.h - 8) as u8) << 3;
+                    let edge = WIN32_RESIZE_EDGE as i32;
+                    let edges = (x < g.x + edge) as u8
+                        | ((x >= g.x + g.w - edge) as u8) << 1
+                        | ((y < g.y + edge) as u8) << 2
+                        | ((y >= g.y + g.h - edge) as u8) << 3;
                     if edges != 0 {
                         self.gui_resize = Some((slot, edges, x, y, g.x, g.y, g.w, g.h));
                     }
@@ -8310,6 +8614,17 @@ impl Desktop {
         self.draw_snap(c);
         self.draw_toast(c);
         self.draw_snip(c);
+        // The recording indicator is intentionally above every native
+        // panel and the cached backdrop; it also works in native Video
+        // fullscreen. Foreign exclusive scanout is never recorded.
+        if self.record_active {
+            let x = (self.width - 152).max(0);
+            c.rounded_rect(x, 42, 140, 30, 10, Color::hex(0x7e1728), 255);
+            c.circle(x + 14, 57, 6, Color::hex(0xff6767), 255);
+            let mut progress = Buf::new();
+            progress.s("REC  ").n(self.record_frames as u64).s("/").n(self.record_limit as u64).s(" frames");
+            draw_text(c, Style::SmallBold, x + 27, 49, progress.as_str(), WHITE, false);
+        }
         // A queued region is captured from this very frame, so the
         // pointer does not ride into the picture's corner.
         if self.screenshot_region.is_none() {
@@ -14082,6 +14397,13 @@ impl Desktop {
                 .n(u.mice as u64)
                 .s(" mice");
             row(self, "USB HID", "أجهزة USB HID", b.as_str(), &mut y);
+            let mut b = Buf::new();
+            b.n(u.storage_detected as u64)
+                .s(" BOT detected; ")
+                .n(u.storage_readable as u64)
+                .s(" passed; ")
+                .s(if u.storage_available { "Files/Terminal RO" } else { "unavailable" });
+            row(self, "USB storage", "تخزين USB", b.as_str(), &mut y);
         } else {
             row(self, "USB", "USB", "no xHCI controller found", &mut y);
         }
@@ -14935,6 +15257,7 @@ impl Desktop {
         if self.account.is_none() && !self.account_invalid {
             return;
         }
+        self.cancel_screen_record(b"screen locked");
         self.wipe_account_fields();
         self.wipe_lock_password();
         self.menu_open = None;
@@ -16499,10 +16822,6 @@ fn has_extension(name: &[u8], extension: &[u8]) -> bool {
 /// The second value says something was left out -- a root past the
 /// listing's 128 entries, or a seventeenth file of this kind --
 /// so the window can say its list is the first of them, not all.
-fn media_root(extension: &[u8], out: &mut [storage::FileInfo; 16]) -> (usize, bool) {
-    media_root_any(&[extension], out)
-}
-
 fn media_root_any(extensions: &[&[u8]], out: &mut [storage::FileInfo; 16]) -> (usize, bool) {
     let mut entries = [NO_FILE; storage::MAX_LISTED];
     let (count, mut more) = disk(|| storage::list_dir_limited(b"", &mut entries));
@@ -17032,17 +17351,17 @@ impl Desktop {
     // ---- Music ----------------------------------------------------------------
 
     fn refresh_music(&mut self) {
-        let (count, more) = media_root(b".WAV", &mut self.music_entries);
+        let (count, more) = media_root_any(&[b".WAV", b".MP3"], &mut self.music_entries);
         self.music_count = count;
         self.music_at = self.music_at.min(count.saturating_sub(1));
         self.music_status = if count == 0 {
-            "No WAV in the FLOWDATA root. PCM16 WAV only, 256 KiB at most."
+            "No WAV/MP3 in the FLOWDATA root."
         } else if more {
-            "First 16 WAVs of the FLOWDATA root; folders are not searched."
+            "First 16 audio files of the FLOWDATA root; folders are not searched."
         } else {
             ""
         };
-        serial::write(b"music: WAVs in the FLOWDATA root=");
+        serial::write(b"music: WAV/MP3 files in the FLOWDATA root=");
         serial::num(count as u64);
         serial::write(b"\n");
     }
@@ -17135,8 +17454,8 @@ impl Desktop {
                 Style::Ui,
                 lx + 18,
                 ly + 20,
-                "No WAV files in the FLOWDATA root.",
-                "ما في ملفات WAV في جذر FLOWDATA.",
+                "No WAV or MP3 files in the FLOWDATA root.",
+                "ما في ملفات WAV أو MP3 في جذر FLOWDATA.",
                 MUTED,
             );
         }
@@ -17205,8 +17524,8 @@ impl Desktop {
             Style::Small,
             w.x + 356,
             w.y + w.h - 58,
-            "PCM16 WAV, 256 KiB; no MP3 or streaming",
-            "WAV PCM16 لحد 256KiB؛ بلا MP3 ولا بث",
+            "WAV 256 KiB; bounded MP3 PCM",
+            "WAV لحد 256KiB؛ MP3 بذاكرة محدودة",
             MUTED,
         );
         if let Some((frames, rate, channels, ticks)) = self.music_played {
@@ -17256,12 +17575,11 @@ impl Desktop {
     // the author asked for photos, music and video in the original Flow
     // OS agreement; the video viewer was delayed behind other
     // blockers and he called that out (2026-12-17).  This is the
-    // real thing as far as it honestly goes today: Motion JPEG in
+    // built-in window: Motion JPEG in
     // AVI or MP4, decoded frame by frame through the same checked
     // JPEG decoder as Photos, with PCM sound streamed beside the
-    // picture through audio.rs's ring.  H.264 MP4 is inspected
-    // (avcC/SPS/NALs, video.rs) and refused in words, never shown
-    // as a still or a pretend film.
+    // picture through audio.rs's ring. The optional ring-3 FLOWAVC.EXE
+    // worker supplies RGB frames and plays AAC for supported AVC MP4.
 
     fn refresh_video(&mut self) {
         let (count, more) = media_root_any(
@@ -17305,6 +17623,8 @@ impl Desktop {
     /// Terminal.  The bytes decide the format, never the name.
     pub(super) fn open_video_path(&mut self, path: &[u8]) {
         self.pause_video(b"open");
+        self.stop_avc_worker();
+        self.video_avc = false;
         self.video_full = false;
         let n = path.len().min(self.video_path.len());
         self.video_path = [0; 96];
@@ -17351,6 +17671,15 @@ impl Desktop {
             return;
         }
         let parsed = video::parse(&video_bytes()[..size], video_index());
+        self.video_avc = &parsed.codec == b"avc1" && video_index().avc_config.len != 0
+            && video_index().avc_simple_timing && parsed.h264_profile == 66
+            && parsed.h264_idr != 0 && parsed.width == parsed.h264_width
+            && parsed.height == parsed.h264_height && (16..=640).contains(&parsed.width)
+            && (16..=480).contains(&parsed.height) && parsed.width % 2 == 0
+            && parsed.height % 2 == 0 && parsed.fps_num as u64 <= parsed.fps_den as u64 * 30;
+        if self.video_avc {
+            self.video_status = "H.264 preview. Play uses the Flow AVC helper.";
+        }
         self.video_len = size;
         self.video_info = Some(parsed);
         self.set_video_note();
@@ -17377,8 +17706,8 @@ impl Desktop {
         serial::write(b" rate=");
         serial::num(parsed.audio_rate as u64);
         serial::write(b" playable=");
-        serial::num(parsed.playable as u64);
-        if !parsed.refusal.is_empty() {
+        serial::num((parsed.playable || self.video_avc) as u64);
+        if !self.video_avc && !parsed.refusal.is_empty() {
             serial::write(b" refusal=");
             serial::write(parsed.refusal.as_bytes());
         }
@@ -17455,7 +17784,11 @@ impl Desktop {
                     2 => {
                         append_bytes(&mut note, &mut len, b"  audio ");
                         append_bytes(&mut note, &mut len, &info.audio_codec);
-                        append_bytes(&mut note, &mut len, b" not PCM, silent");
+                        if self.video_avc && video_index().aac.is_some() {
+                            append_bytes(&mut note, &mut len, b" AAC preview");
+                        } else {
+                            append_bytes(&mut note, &mut len, b" unsupported, silent");
+                        }
                     }
                     _ => append_bytes(&mut note, &mut len, b"  no audio"),
                 }
@@ -17472,7 +17805,7 @@ impl Desktop {
                     append_num(&mut note, &mut len, info.h264_nals as u64);
                     append_bytes(&mut note, &mut len, b" NALs");
                 }
-                if !info.playable && !info.refusal.is_empty() {
+                if !self.video_avc && !info.playable && !info.refusal.is_empty() {
                     append_bytes(&mut note, &mut len, b"  -- ");
                     append_bytes(&mut note, &mut len, info.refusal.as_bytes());
                 }
@@ -17494,8 +17827,13 @@ impl Desktop {
         let span = video_index().frames[frame];
         let bytes = video_bytes();
         let body = &mut bytes[span.offset as usize..(span.offset + span.len) as usize];
-        let scratch = unsafe { &mut *ptr::addr_of_mut!(BR_PNG) };
-        match browser::decode_picture_fit(body, scratch, video_pixels(), 640, 480, 1) {
+        let decoded = if info.kind == 1 && &info.codec == b"DIB " {
+            video::decode_dib24(body, video_pixels(), info.width, info.height)
+        } else {
+            let scratch = unsafe { &mut *ptr::addr_of_mut!(BR_PNG) };
+            browser::decode_picture_fit(body, scratch, video_pixels(), 640, 480, 1)
+        };
+        match decoded {
             Ok((w, h, dw, dh)) => {
                 debug_assert_eq!((w, h), (dw, dh));
                 self.video_dims = (dw as u32, dh as u32);
@@ -17520,6 +17858,7 @@ impl Desktop {
 
     fn video_position_ms(&self) -> u64 {
         let Some(info) = self.video_info else { return 0 };
+        if self.video_avc { return self.video_pos_ms.min(info.duration_ms); }
         if self.video_playing {
             // Sound is the master clock when it is on: the picture
             // follows the frame actually sounding, so the two
@@ -17568,6 +17907,11 @@ impl Desktop {
     }
 
     fn pause_video(&mut self, why: &[u8]) {
+        if self.video_avc {
+            locked(|| super::native_video::play(false));
+            self.video_playing = false;
+            return;
+        }
         if !self.video_playing {
             if self.video_audio_on {
                 audio::stream_stop();
@@ -17590,6 +17934,32 @@ impl Desktop {
 
     fn toggle_video(&mut self) {
         let Some(info) = self.video_info else { return };
+        if self.video_avc {
+            if self.video_worker {
+                self.video_playing = !self.video_playing;
+                if self.video_playing {
+                    self.video_worker_tick = TICKS.load(Ordering::SeqCst);
+                }
+                locked(|| super::native_video::play(self.video_playing));
+            } else {
+                self.finish_exe_if_done(); // drain prior slot's notices
+                self.video_pos_ms = 0;
+                self.video_frame = 0;
+                self.video_decoded = None;
+                let path = self.video_path;
+                match procs::run_video(&path[..self.video_path_len], info) {
+                    Ok(()) => {
+                        self.video_worker = true;
+                        self.video_playing = true;
+                        self.video_status = "Starting the Flow AVC helper...";
+                        self.video_worker_tick = TICKS.load(Ordering::SeqCst);
+                        serial::write(b"video: started native AVC worker\n");
+                    }
+                    Err(_) => self.video_status = "Could not start FLOWAVC.EXE from FLOWDATA (file or slot unavailable).",
+                }
+            }
+            return;
+        }
         if !info.playable {
             self.video_status = info.refusal;
             return;
@@ -17648,7 +18018,63 @@ impl Desktop {
     /// must repaint: a new frame, the progress bar moving, or the
     /// end.  A hidden, minimised or other-desktop player pauses --
     /// sound never plays from a window nobody can see.
+    fn stop_avc_worker(&mut self) {
+        if !self.video_worker { return; }
+        let owner = locked(super::native_video::detach);
+        if let Some(slot) = owner.and_then(procs::pe_slot) { procs::end_pe(slot); }
+        self.video_worker = false;
+        self.video_playing = false;
+    }
+
+    fn update_avc_worker(&mut self) -> bool {
+        if !self.video_worker { return false; }
+        let win = self.windows[VIDEO];
+        if !win.open && !win.minimized {
+            self.stop_avc_worker();
+            self.video_full = false;
+            return true;
+        }
+        if self.video_playing && (win.minimized || win.desktop != self.vdesk_current) {
+            self.pause_video(b"hidden");
+            self.video_full = false;
+            return true;
+        }
+        let Some(info) = self.video_info else { self.stop_avc_worker(); return true; };
+        let Some(state) = locked(|| super::native_video::snapshot(video_pixels())) else {
+            self.stop_avc_worker(); return true;
+        };
+        let now = TICKS.load(Ordering::SeqCst);
+        let updated = state.frame.is_some();
+        if let Some(frame) = state.frame {
+            self.video_dims = (info.width, info.height);
+            self.video_frame = frame;
+            self.video_decoded = Some(frame);
+            self.video_pos_ms = frame as u64 * 1000 * info.fps_den as u64 / info.fps_num as u64;
+            self.video_worker_tick = now;
+            if frame == 0 { serial::write(b"video: displaying native AVC frame 0\n"); }
+        }
+        if state.result != 0 || (self.video_playing && now.saturating_sub(self.video_worker_tick) > 1000) {
+            self.stop_avc_worker();
+            if state.result == 1 {
+                self.video_pos_ms = info.duration_ms;
+                self.video_status = "Ended. Play starts it again.";
+                serial::write(b"video: native AVC ended\n");
+            } else {
+                self.video_status = "H.264 playback stopped. Use the matching FLOWAVC.EXE and a supported clip.";
+                serial::write(b"video: native AVC worker failed or timed out\n");
+            }
+            return true;
+        }
+        if state.silent {
+            self.video_status = "Audio unavailable. Playing the picture only.";
+        } else if self.video_decoded.is_some() {
+            self.video_status = "H.264 preview. Seeking is not available.";
+        }
+        updated
+    }
+
     fn update_video(&mut self) -> bool {
+        if self.video_avc { return self.update_avc_worker(); }
         if !self.video_playing {
             return false;
         }
@@ -17874,7 +18300,7 @@ impl Desktop {
         c.rounded_rect(vx, vy, vw, vh, if full { 0 } else { 16 }, Color::hex(0x03030c), 235);
         let info = self.video_info;
         match (info, self.video_decoded) {
-            (Some(info), Some(_)) if info.playable && self.video_dims.0 > 0 => {
+            (Some(info), Some(_)) if (info.playable || self.video_avc) && self.video_dims.0 > 0 => {
                 let (pw, ph) = self.video_dims;
                 let percent = ((vw * 100 / pw as i32).min(vh * 100 / ph as i32)).max(1);
                 let dw = (pw as i32 * percent / 100).max(1);
@@ -17919,8 +18345,8 @@ impl Desktop {
                     Style::Small,
                     vx + 24,
                     vy + 60,
-                    "Motion JPEG AVI or MP4 plays, up to 640x480 and 30 fps.",
-                    "بيشتغل Motion JPEG بصيغة AVI أو MP4، لحد 640x480 و30 إطار.",
+                    "Motion JPEG AVI/MP4 and raw DIB AVI, up to 640x480 and 30 fps.",
+                    "بيشتغل Motion JPEG وAVI DIB، لحد 640x480 و30 إطار.",
                     MUTED,
                 );
                 label(
@@ -17929,8 +18355,8 @@ impl Desktop {
                     Style::Small,
                     vx + 24,
                     vy + 84,
-                    "H.264 MP4 is inspected and named, not decoded yet.",
-                    "MP4 بـH.264 بينفحص وبينسمّى، بس لسا ما بينفك.",
+                    "Baseline H.264 MP4 uses the Flow AVC helper.",
+                    "يمكن تشغيل H.264 Baseline بمساعد Flow AVC.",
                     MUTED,
                 );
                 if self.video_note_len > 0 {
@@ -18009,6 +18435,7 @@ impl Desktop {
             ("Refresh", "تحديث"),
         ];
         for (i, ((bx, by, bw), (en, ar))) in buttons.iter().zip(labels).enumerate() {
+            if self.video_avc && matches!(i, 0 | 2) { continue; }
             self.chip(c, *bx, *by, *bw, en, ar, i == 1);
         }
         if full {

@@ -495,11 +495,29 @@ pub struct Page {
     pub style_count: usize,
     pub page_bg: u32,
     pub css_rules: usize,
+    /// Counts only. Script contents and attributes do not leave the parser.
+    pub scripts: ScriptSummary,
     /// Linked stylesheets the caller may fetch (same scheme rules
     /// as pictures) and render the page again with.
     pub sheets: [[u8; MAX_URL]; MAX_STYLESHEETS],
     pub sheet_lens: [usize; MAX_STYLESHEETS],
     pub sheet_count: usize,
+}
+
+/// Read-only metadata about script elements encountered by the static parser.
+/// These are observations, not an execution or fetch list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScriptSummary {
+    pub count: usize,
+    pub with_src: usize,
+    pub with_type: usize,
+    pub body_bytes: usize,
+    pub unclosed: usize,
+    pub classic: usize,
+    pub module: usize,
+    pub import_map: usize,
+    pub speculation_rules: usize,
+    pub data_or_unknown: usize,
 }
 
 struct Text<'a> {
@@ -805,6 +823,216 @@ fn tag_end(body: &[u8], at: usize) -> Option<usize> {
         }
     }
     None
+}
+
+// Both the renderer and stylesheet prepass distinguish markup from a
+// literal '<', as in "2 < 3". A comment or declaration isn't an element.
+enum Markup {
+    Literal,
+    Skip(usize),
+    Element { start: usize, end: usize, closing: bool },
+    Incomplete,
+}
+
+fn markup(body: &[u8], at: usize) -> Markup {
+    if body[at..].starts_with(b"<!--") {
+        return body[at + 4..].windows(3).position(|w| w == b"-->")
+            .map_or(Markup::Incomplete, |n| Markup::Skip(at + 7 + n));
+    }
+    let next = body.get(at + 1);
+    if matches!(next, Some(b'!' | b'?')) {
+        return tag_end(body, at).map_or(Markup::Incomplete, |end| Markup::Skip(end + 1));
+    }
+    let closing = next == Some(&b'/');
+    let start = at + if closing { 2 } else { 1 };
+    if !body.get(start).is_some_and(u8::is_ascii_alphabetic) {
+        return Markup::Literal;
+    }
+    tag_end(body, at).map_or(Markup::Incomplete, |end| Markup::Element { start, end, closing })
+}
+
+// Names end at markup boundaries, not at punctuation inside a custom tag.
+fn tag_name_len(inside: &[u8]) -> usize {
+    inside.iter().position(|b| b.is_ascii_whitespace() || *b == b'/')
+        .unwrap_or(inside.len())
+}
+
+// A closing tag needs a name boundary. A string like </script-data>
+// inside a script cannot expose its remaining contents as page markup.
+fn raw_close(body: &[u8], mut at: usize, name: &[u8]) -> Option<(usize, usize)> {
+    while let Some(n) = find_ignore_case(&body[at..], b"</") {
+        let start = at + n;
+        let after = start + 2 + name.len();
+        if starts_with_ignore_case(&body[start + 2..], name)
+            && body.get(after).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            return tag_end(body, start).map(|end| (start, end + 1));
+        }
+        at = start + 2;
+    }
+    None
+}
+
+// Borrow from the decoded HTML only while the parser holds the reply.
+// Attribute values are raw bytes, and a missing src differs from an
+// empty one. No decoding, URL resolution, evaluation or fetch happens here.
+struct ScriptElement<'a> {
+    src: Option<&'a [u8]>,
+    kind: Option<&'a [u8]>,
+    language: Option<&'a [u8]>,
+    body: &'a [u8],
+    next: Option<usize>,
+}
+
+fn script_element<'a>(html: &'a [u8], start: usize, tag: &'a [u8]) -> ScriptElement<'a> {
+    let close = raw_close(html, start, b"script");
+    ScriptElement {
+        src: attribute(tag, b"script".len(), b"src"),
+        kind: attribute(tag, b"script".len(), b"type"),
+        language: attribute(tag, b"script".len(), b"language"),
+        body: &html[start..close.map_or(html.len(), |(end, _)| end)],
+        next: close.map(|(_, next)| next),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScriptKind { Classic, Module, ImportMap, SpeculationRules, DataOrUnknown }
+
+fn javascript_essence(value: &[u8]) -> bool {
+    // The MIME Sniffing Standard's whole-string matches. Parameters must
+    // not turn a data block into JavaScript.
+    const TYPES: &[&[u8]] = &[
+        b"application/ecmascript", b"application/javascript", b"application/x-ecmascript",
+        b"application/x-javascript", b"text/ecmascript", b"text/javascript",
+        b"text/javascript1.0", b"text/javascript1.1", b"text/javascript1.2",
+        b"text/javascript1.3", b"text/javascript1.4", b"text/javascript1.5",
+        b"text/jscript", b"text/livescript", b"text/x-ecmascript", b"text/x-javascript",
+    ];
+    TYPES.iter().any(|kind| value.eq_ignore_ascii_case(kind))
+}
+
+// Classify literal attributes conservatively. The static parser does not
+// have a lossless HTML attribute decoder; escaped/unknown values remain
+// unknown instead of being guessed from the display text decoder.
+fn script_kind(kind: Option<&[u8]>, language: Option<&[u8]>) -> ScriptKind {
+    use ScriptKind::*;
+    let Some(kind) = kind else {
+        let lang = language.unwrap_or(b"");
+        if lang.is_empty() { return Classic; }
+        let mut mime = [0; 32];
+        if lang.len() > mime.len() - 5 { return DataOrUnknown; }
+        mime[..5].copy_from_slice(b"text/");
+        mime[5..5 + lang.len()].copy_from_slice(lang);
+        return if javascript_essence(&mime[..5 + lang.len()]) { Classic } else { DataOrUnknown };
+    };
+    // ASCII whitespace (TAB, LF, FF, CR, SP) is stripped for MIME types
+    // only. The three reserved keywords are exact apart from case.
+    let whitespace = |b: u8| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
+    let start = kind.iter().position(|&b| !whitespace(b)).unwrap_or(kind.len());
+    let end = kind.iter().rposition(|&b| !whitespace(b)).map_or(start, |i| i + 1);
+    if kind.is_empty() || javascript_essence(&kind[start..end]) { Classic }
+    else if kind.eq_ignore_ascii_case(b"module") { Module }
+    else if kind.eq_ignore_ascii_case(b"importmap") { ImportMap }
+    else if kind.eq_ignore_ascii_case(b"speculationrules") { SpeculationRules }
+    else { DataOrUnknown }
+}
+
+impl ScriptSummary {
+    fn observe(&mut self, script: &ScriptElement<'_>) {
+        self.count += 1;
+        self.with_src += usize::from(script.src.is_some());
+        self.with_type += usize::from(script.kind.is_some());
+        self.body_bytes += script.body.len();
+        self.unclosed += usize::from(script.next.is_none());
+        match script_kind(script.kind, script.language) {
+            ScriptKind::Classic => self.classic += 1,
+            ScriptKind::Module => self.module += 1,
+            ScriptKind::ImportMap => self.import_map += 1,
+            ScriptKind::SpeculationRules => self.speculation_rules += 1,
+            ScriptKind::DataOrUnknown => self.data_or_unknown += 1,
+        }
+    }
+}
+
+// Flow does not run scripts. Show authored noscript fallback in the page
+// body, but keep noscript in an explicit head out of the text view and out
+// of the stylesheet scan. Head metadata handling is not a full HTML DOM.
+fn track_head(in_head: &mut bool, name: &[u8], closing: bool) {
+    if name.eq_ignore_ascii_case(b"head") {
+        *in_head = !closing;
+    } else if name.eq_ignore_ascii_case(b"body") && !closing {
+        *in_head = false;
+    }
+}
+
+fn inert_body(name: &[u8], in_head: bool) -> bool {
+    (in_head && name.eq_ignore_ascii_case(b"noscript"))
+        || [b"script".as_slice(), b"svg", b"template", b"iframe", b"title",
+            b"textarea", b"xmp", b"noembed", b"noframes"]
+            .iter().any(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+// A template contains a separate tree, unlike a raw-text element. Walk
+// nested templates without recursion. Keep its stylesheet and contents
+// off the visible page, including after the nested template closes.
+fn inert_end(body: &[u8], mut at: usize, name: &[u8]) -> Option<usize> {
+    if !name.eq_ignore_ascii_case(b"template") {
+        return raw_close(body, at, name).map(|(_, next)| next);
+    }
+    let mut depth = 1usize;
+    while let Some(n) = body[at..].iter().position(|&b| b == b'<') {
+        at += n;
+        match markup(body, at) {
+            Markup::Literal => at += 1,
+            Markup::Skip(next) => at = next,
+            Markup::Incomplete => return None,
+            Markup::Element { start, end, closing } => {
+                let inside = &body[start..end];
+                let tag = &inside[..tag_name_len(inside)];
+                at = end + 1;
+                if tag.eq_ignore_ascii_case(b"template") {
+                    if closing {
+                        depth -= 1;
+                        if depth == 0 { return Some(at); }
+                    } else {
+                        depth += 1;
+                    }
+                } else if !closing && (inert_body(tag, false) || tag.eq_ignore_ascii_case(b"style")) {
+                    at = raw_close(body, at, tag)?.1;
+                }
+            }
+        }
+    }
+    None
+}
+
+// A CSS prepass must not turn apparent tags inside comments, quoted
+// attributes, or script text into stylesheet rules. Scan markup once.
+fn page_styles(body: &[u8], rules: &mut [CssRule; MAX_CSS_RULES], count: &mut usize) {
+    let mut at = 0;
+    let mut in_head = false;
+    while let Some(n) = body[at..].iter().position(|&b| b == b'<') {
+        at += n;
+        let (start, end, closing) = match markup(body, at) {
+            Markup::Literal => { at += 1; continue; }
+            Markup::Skip(next) => { at = next; continue; }
+            Markup::Element { start, end, closing } => (start, end, closing),
+            Markup::Incomplete => break,
+        };
+        let inside = &body[start..end];
+        let name = &inside[..tag_name_len(inside)];
+        at = end + 1;
+        track_head(&mut in_head, name, closing);
+        if closing { continue; }
+        let style = name.eq_ignore_ascii_case(b"style");
+        if style {
+            let Some((close, next)) = raw_close(body, at, name) else { break };
+            parse_stylesheet(&body[at..close], rules, count);
+            at = next;
+        } else if inert_body(name, in_head) {
+            let Some(next) = inert_end(body, at, name) else { break };
+            at = next;
+        }
+    }
 }
 
 fn plain_text(body: &[u8], text: &mut Text) {
@@ -1234,7 +1462,7 @@ struct HtmlOut {
     title: [u8; 96], title_len: usize,
     images: [ImageRef; MAX_IMAGE_CANDIDATES], image_count: usize,
     styles: [StyleSpan; MAX_STYLE_SPANS], style_count: usize,
-    page_bg: u32, css_rules: usize,
+    page_bg: u32, css_rules: usize, scripts: ScriptSummary,
     sheets: [[u8; MAX_URL]; MAX_STYLESHEETS], sheet_lens: [usize; MAX_STYLESHEETS],
     sheet_count: usize,
 }
@@ -1295,17 +1523,9 @@ fn html_text(
     let mut rules = [NO_RULE; MAX_CSS_RULES];
     let mut rule_count = 0usize;
     parse_stylesheet(external_css, &mut rules, &mut rule_count);
-    {
-        let mut at = 0;
-        while let Some(found) = find_ignore_case(&body[at..], b"<style") {
-            let tag = at + found;
-            let Some(end) = tag_end(body, tag) else { break };
-            let close = find_ignore_case(&body[end+1..], b"</style")
-                .map_or(body.len(), |c| end + 1 + c);
-            parse_stylesheet(&body[end+1..close], &mut rules, &mut rule_count);
-            at = close;
-        }
-    }
+    page_styles(body, &mut rules, &mut rule_count);
+    let mut scripts = ScriptSummary::default();
+    let mut in_head = false;
     let mut styles = [NO_STYLE; MAX_STYLE_SPANS];
     let mut style_count = 0usize;
     let mut page_bg = 0u32;
@@ -1332,33 +1552,28 @@ fn html_text(
             i += 1; // display:none text is not page text
             continue;
         }
-        if starts_with_ignore_case(&body[i..], b"<!--") {
-            match body[i + 4..].windows(3).position(|w| w == b"-->") {
-                Some(end) => i += 4 + end + 3,
-                None => break,
-            }
-            continue;
-        }
         match body[i] {
             b'<' => {
-                let Some(end) = tag_end(body, i) else {
-                    break; // an unterminated tag is not page text
+                let (start, end, closing) = match markup(body, i) {
+                    Markup::Literal => {
+                        if !stack[..depth_el].iter().any(|o| o.eff.hidden) { text.byte(b'<'); }
+                        i += 1;
+                        continue;
+                    }
+                    Markup::Skip(next) => { i = next; continue; }
+                    Markup::Element { start, end, closing } => (start, end, closing),
+                    Markup::Incomplete => break,
                 };
-                let inside = body[i + 1..end].trim_ascii();
+                let inside = body[start..end].trim_ascii_end();
                 i = end + 1;
-                let closing = inside.first() == Some(&b'/');
-                let inside = if closing { &inside[1..] } else { inside };
-                let name_len = inside
-                    .iter()
-                    .position(|b| !b.is_ascii_alphanumeric())
-                    .unwrap_or(inside.len());
+                let name_len = tag_name_len(inside);
                 let name = &inside[..name_len];
                 let is = |wanted: &[u8]| name.eq_ignore_ascii_case(wanted);
                 // The element stack and its CSS, before the text
                 // handling below.  Skipped elements (script, style
                 // and kin) are the chain's own business.
-                let special = [b"title".as_slice(), b"script", b"style", b"noscript",
-                    b"svg", b"template", b"iframe"].iter().any(|w| is(w));
+                track_head(&mut in_head, name, closing);
+                let special = inert_body(name, in_head) || is(b"style");
                 if !special && !name.is_empty() {
                     let was_hidden = stack[..depth_el].iter().any(|o| o.eff.hidden);
                     if closing {
@@ -1446,7 +1661,7 @@ fn html_text(
                     // The tab's name, never page text: capture the
                     // first title whole (entities and Arabic too),
                     // bounded, and skip the element either way.
-                    let end = find_ignore_case(&body[i..], b"</title").map_or(body.len(), |at| i + at);
+                    let (end, next) = raw_close(body, i, b"title").unwrap_or((body.len(), body.len()));
                     if title_len == 0 {
                         let mut t = Text { out: &mut title, len: 0, space: false, overflow: false };
                         let inner = &body[i..end];
@@ -1478,30 +1693,22 @@ fn html_text(
                             title_len -= 1;
                         }
                     }
-                    i = tag_end(body, end).map_or(body.len(), |e| e + 1);
-                } else if !closing
-                    && (is(b"script")
-                        || is(b"style")
-                        || is(b"noscript")
-                        || is(b"svg")
-                        || is(b"template")
-                        || is(b"iframe"))
-                {
-                    // Skip the element, not just its tags.  Without a
-                    // close, the rest of the reply is that element.
-                    let mut close = [0u8; 12];
-                    close[..2].copy_from_slice(b"</");
-                    close[2..2 + name.len()].copy_from_slice(name);
-                    match find_ignore_case(&body[i..], &close[..2 + name.len()]) {
-                        Some(at) => {
-                            i += at;
-                            match tag_end(body, i) {
-                                Some(end) => i = end + 1,
-                                None => break,
-                            }
-                        }
-                        None => break,
+                    i = next;
+                } else if !closing && is(b"script") {
+                    let script = script_element(body, i, inside);
+                    scripts.observe(&script);
+                    let Some(next) = script.next else { break };
+                    i = next;
+                } else if !closing && special {
+                    // Even though its contents stay out of the text view, a
+                    // textarea still makes this form unsupported. Do not offer
+                    // to submit only the fields that fit the simple form UI.
+                    if is(b"textarea") {
+                        if let Some((_, bad)) = &mut current_form { *bad = true; }
                     }
+                    // An unclosed skipped element stays inert to the end of the reply.
+                    let Some(next) = inert_end(body, i, name) else { break };
+                    i = next;
                 } else if is(b"a") {
                     if closing {
                         close_anchor(
@@ -1634,7 +1841,7 @@ fn html_text(
                     } else if current_form.is_none() {
                         current_form = Some(start_form(inside, name_len, base));
                     }
-                } else if (is(b"select") || is(b"textarea")) && !closing {
+                } else if is(b"select") && !closing {
                     if let Some((_, bad)) = &mut current_form {
                         *bad = true;
                     }
@@ -1789,7 +1996,7 @@ fn html_text(
         emit_style!(o, text.len);
     }
     HtmlOut { link_count, links_omitted, form: found_form, title, title_len,
-        images, image_count, styles, style_count, page_bg, css_rules: rule_count,
+        images, image_count, styles, style_count, page_bg, css_rules: rule_count, scripts,
         sheets, sheet_lens, sheet_count }
 }
 
@@ -2773,7 +2980,8 @@ impl JpegBits<'_> {
         for len in 0..16 {
             code = code * 2 + self.bit()? as i32;
             let count = t.counts[len] as i32;
-            if code - first < count { return Ok(t.symbols[index + (code-first) as usize]); }
+            let delta = code - first;
+            if delta >= 0 && delta < count { return t.symbols.get(index + delta as usize).copied().ok_or(JPEG_BAD); }
             index += count as usize;
             first = (first + count) * 2;
         }
@@ -2803,12 +3011,32 @@ pub fn decode_jpeg(body: &[u8], scratch: &mut [u8], pixels: &mut [u8])
 fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                    max_w: usize, max_h: usize, min_side: usize, rgba: bool)
     -> Result<(usize, usize, usize, usize), &'static str> {
+    decode_jpeg_impl(body, scratch, pixels, max_w, max_h, min_side, rgba, false)
+}
+
+/// A document-only fitted baseline decoder. Source <=2048x2600, compressed
+/// stream <=512 KiB, output <=1024x1024 packed RGB, scratch <=208896 bytes.
+/// Keeps only one MCU stripe and one row of sums, never a full source raster.
+/// Render only on success. Browser, Photos and MJPEG source limits stay intact.
+pub fn decode_document_jpeg(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
+                            max_w: usize, max_h: usize)
+    -> Result<(usize, usize, usize, usize), &'static str> {
+    if body.len() > 512*1024 || !(1..=1024).contains(&max_w) || !(1..=1024).contains(&max_h) {
+        return Err(PNG_BIG);
+    }
+    decode_jpeg_impl(body, scratch, pixels, max_w, max_h, 1, false, true)
+}
+
+fn decode_jpeg_impl(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
+                    max_w: usize, max_h: usize, min_side: usize, rgba: bool, document: bool)
+    -> Result<(usize, usize, usize, usize), &'static str> {
     if body.len() < 4 || body[..2] != [0xff, 0xd8] { return Err(JPEG_BAD); }
     let mut quant = [[0u16; 64]; 4];
     let mut dc_tables = [NO_JHUFF; 4];
     let mut ac_tables = [NO_JHUFF; 4];
     let (mut w, mut h, mut ncomp, mut restart_every) = (0usize, 0usize, 0usize, 0usize);
     let mut comps = [JpegComp { id:0,h:1,v:1,tq:0,dc:0,ac:0,pred:0 }; 3];
+    let mut scan_order = [0usize;3];
     let mut at = 2usize;
     let entropy = loop {
         while body.get(at) == Some(&0xff) && body.get(at+1) == Some(&0xff) { at += 1; }
@@ -2822,7 +3050,7 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
         let d = &body[at+2..at+len];
         match marker {
             0xc0 => { // baseline SOF0
-                if d.len() < 6 || d[0] != 8 { return Err("the JPEG is not 8-bit baseline"); }
+                if ncomp != 0 || d.len() < 6 || d[0] != 8 { return Err("the JPEG is not 8-bit baseline"); }
                 h = u16::from_be_bytes([d[1],d[2]]) as usize;
                 w = u16::from_be_bytes([d[3],d[4]]) as usize;
                 ncomp = d[5] as usize;
@@ -2830,9 +3058,12 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                     return Err("the JPEG colour model is not grey or YCbCr");
                 }
                 if w < min_side || h < min_side { return Err("the picture is a tracking pixel or tiny icon; skipped"); }
-                if w > 1280 || h > 960 || w*h*3 > scratch.len() { return Err(PNG_BIG); }
+                if document {
+                    if w > 2048 || h > 2600 { return Err(PNG_BIG); }
+                } else if w > 1280 || h > 960 || w*h*3 > scratch.len() { return Err(PNG_BIG); }
                 for i in 0..ncomp {
                     comps[i].id = d[6+i*3];
+                    if comps[..i].iter().any(|c| c.id == comps[i].id) { return Err(JPEG_BAD); }
                     comps[i].h = (d[7+i*3] >> 4) as usize;
                     comps[i].v = (d[7+i*3] & 15) as usize;
                     comps[i].tq = d[8+i*3] as usize;
@@ -2868,17 +3099,26 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                     let mut total = 0usize;
                     for k in 0..16 { t.counts[k] = d[i+k] as u16; total += d[i+k] as usize; }
                     i += 16;
-                    if total > 256 || i + total > d.len() { return Err(JPEG_BAD); }
+                    if total == 0 || total > 256 || i + total > d.len() { return Err(JPEG_BAD); }
+                    let mut available = 1i32;
+                    for count in t.counts {
+                        available = available * 2 - count as i32;
+                        if available < 0 { return Err(JPEG_BAD); }
+                    }
                     t.symbols[..total].copy_from_slice(&d[i..i+total]); i += total;
                     if class == 0 { dc_tables[id] = t; } else { ac_tables[id] = t; }
                 }
             }
             0xdd => { if d.len() >= 2 { restart_every = u16::from_be_bytes([d[0],d[1]]) as usize; } }
             0xda => { // SOS: entropy data follows this segment
-                if ncomp == 0 || d.is_empty() || d[0] as usize != ncomp || d.len() < 1 + ncomp*2 { return Err(JPEG_BAD); }
+                if ncomp == 0 || d.is_empty() || d[0] as usize != ncomp || d.len() != 4 + ncomp*2 { return Err(JPEG_BAD); }
+                if d[1+ncomp*2..] != [0,63,0] { return Err(JPEG_BAD); }
                 for i in 0..ncomp {
                     let id = d[1+i*2];
-                    let c = comps[..ncomp].iter_mut().find(|c| c.id == id).ok_or(JPEG_BAD)?;
+                    let ci = comps[..ncomp].iter().position(|c| c.id == id).ok_or(JPEG_BAD)?;
+                    if scan_order[..i].contains(&ci) { return Err(JPEG_BAD); }
+                    scan_order[i] = ci;
+                    let c = &mut comps[ci];
                     c.dc = (d[2+i*2] >> 4) as usize; c.ac = (d[2+i*2] & 15) as usize;
                     if c.dc > 3 || c.ac > 3 { return Err(JPEG_BAD); }
                 }
@@ -2891,6 +3131,24 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
     let hmax = comps[..ncomp].iter().map(|c| c.h).max().unwrap_or(1);
     let vmax = comps[..ncomp].iter().map(|c| c.v).max().unwrap_or(1);
     let (mcus_x, mcus_y) = (w.div_ceil(hmax*8), h.div_ceil(vmax*8));
+    if comps[..ncomp].iter().any(|c| quant[c.tq].iter().any(|&v| v == 0)) { return Err(JPEG_BAD); }
+    if document && (comps[..ncomp].iter().map(|c| c.h*c.v).sum::<usize>() > 10
+        || comps[..ncomp].iter().any(|c| hmax % c.h != 0 || vmax % c.v != 0)) { return Err(JPEG_BAD); }
+    let mut dw = w.min(max_w.max(1));
+    let mut dh = (h*dw/w).max(1);
+    if dh > max_h.max(1) { dh = max_h.max(1); dw = (w*dh/h).max(1); }
+    let stride = if rgba { 4 } else { 3 };
+    if dw*dh*stride > pixels.len() { return Err(PNG_BIG); }
+    let stripe_bytes = w*vmax*8*3;
+    let sums_bytes = dw*3*4;
+    let (raster, sums) = if document {
+        if stripe_bytes+sums_bytes > scratch.len() { return Err(PNG_BIG); }
+        let (r, rest) = scratch.split_at_mut(stripe_bytes);
+        let sums = &mut rest[..sums_bytes];
+        sums.fill(0);
+        (r, sums)
+    } else { (&mut scratch[..w*h*3], &mut [][..]) };
+    let mut out_y = 0usize;
     let rgb_named = ncomp == 3 && [comps[0].id,comps[1].id,comps[2].id] == [b'R',b'G',b'B'];
     let mut bits = JpegBits { bytes: &body[entropy..], at: 0, buf: 0, count: 0 };
     let mut done = 0usize;
@@ -2900,28 +3158,30 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
             for c in &mut comps[..ncomp] { c.pred = 0; }
         }
         let mut blocks = [[[0u8; 64]; 16]; 3];
-        for ci in 0..ncomp {
+        for &ci in &scan_order[..ncomp] {
             for by in 0..comps[ci].v { for bx in 0..comps[ci].h {
                 let mut coef = [0i32; 64];
                 let n = bits.symbol(&dc_tables[comps[ci].dc])? as u32;
-                if n > 15 { return Err(JPEG_BAD); }
-                comps[ci].pred += bits.receive(n)?;
+                if n > 11 { return Err(JPEG_BAD); }
+                comps[ci].pred = comps[ci].pred.checked_add(bits.receive(n)?).ok_or(JPEG_BAD)?;
+                if !(-32768..=32767).contains(&comps[ci].pred) { return Err(JPEG_BAD); }
                 coef[0] = comps[ci].pred;
                 let mut k = 1usize;
                 while k < 64 {
                     let s = bits.symbol(&ac_tables[comps[ci].ac])?;
                     let (run, size) = ((s >> 4) as usize, (s & 15) as u32);
                     if size == 0 {
-                        if run != 15 { break; }
+                        if run == 0 { break; }
+                        if run != 15 || k+16 > 64 { return Err(JPEG_BAD); }
                         k += 16;
                     } else {
                         k += run;
-                        if k >= 64 || size > 15 { return Err(JPEG_BAD); }
+                        if k >= 64 || size > 10 { return Err(JPEG_BAD); }
                         coef[ZIGZAG[k]] = bits.receive(size)?;
                         k += 1;
                     }
                 }
-                for i in 0..64 { coef[i] *= quant[comps[ci].tq][i] as i32; }
+                for i in 0..64 { coef[i] = coef[i].checked_mul(quant[comps[ci].tq][i] as i32).ok_or(JPEG_BAD)?; }
                 // Separable fixed-point IDCT, rows then columns.
                 let mut tmp = [0i64; 64];
                 for y in 0..8 { for x in 0..8 {
@@ -2949,21 +3209,54 @@ fn decode_jpeg_fit(body: &[u8], scratch: &mut [u8], pixels: &mut [u8],
                  s[0] - 22553*cb/65536 - 46802*cr/65536,
                  s[0] + 116130*cb/65536]
             };
-            for i in 0..3 { scratch[(y*w+x)*3+i] = rgb[i].clamp(0,255) as u8; }
+            let row = if document { py } else { y };
+            for i in 0..3 { raster[(row*w+x)*3+i] = rgb[i].clamp(0,255) as u8; }
         }}
         done += 1;
-    }}
-    let mut dw = w.min(max_w.max(1));
-    let mut dh = (h * dw / w).max(1);
-    if dh > max_h.max(1) { dh = max_h.max(1); dw = (w * dh / h).max(1); }
-    let stride = if rgba { 4 } else { 3 };
-    if dw * dh * stride > pixels.len() { return Err(PNG_BIG); }
+    }
+        // All MCUs in this source stripe are now present. Box-average
+        // source columns into one output row, carrying partial vertical
+        // sums over stripe boundaries until all source rows are decoded.
+        if document {
+            let stripe_y = my*vmax*8;
+            for sy in 0..(h-stripe_y).min(vmax*8) {
+                if out_y >= dh { return Err(JPEG_BAD); }
+                let end_y = (out_y+1)*h/dh;
+                let flush = stripe_y+sy+1 == end_y;
+                for x in 0..dw {
+                    let (x0,x1) = (x*w/dw,(x+1)*w/dw);
+                    let mut sum = [0u32;3];
+                    for sx in x0..x1 { for c in 0..3 {
+                        sum[c] += raster[(sy*w+sx)*3+c] as u32;
+                    }}
+                    for c in 0..3 {
+                        let offset = (x*3+c)*4;
+                        let old = u32::from_le_bytes(sums[offset..offset+4].try_into().map_err(|_| JPEG_BAD)?);
+                        let total = old + sum[c];
+                        if flush {
+                            let area = (x1-x0)*(end_y-out_y*h/dh);
+                            pixels[(out_y*dw+x)*3+c] = (total / area as u32) as u8;
+                            sums[offset..offset+4].fill(0);
+                        } else { sums[offset..offset+4].copy_from_slice(&total.to_le_bytes()); }
+                    }
+                }
+                if flush { out_y += 1; }
+            }
+        }
+    }
+    if document {
+        if out_y != dh { return Err(JPEG_BAD); }
+        while bits.bytes.get(bits.at) == Some(&0xff)
+            && bits.bytes.get(bits.at+1) == Some(&0xff) { bits.at += 1; }
+        if bits.bytes.get(bits.at..bits.at+2) != Some(&[0xff,0xd9]) { return Err(JPEG_BAD); }
+        return Ok((w,h,dw,dh));
+    }
     for y in 0..dh { for x in 0..dw {
         let (x0,x1) = (x*w/dw, ((x+1)*w/dw).max(x*w/dw+1));
         let (y0,y1) = (y*h/dh, ((y+1)*h/dh).max(y*h/dh+1));
         let (mut sum, mut n) = ([0u32;3],0u32);
         for sy in y0..y1.min(h) { for sx in x0..x1.min(w) {
-            for i in 0..3 { sum[i] += scratch[(sy*w+sx)*3+i] as u32; } n += 1;
+            for i in 0..3 { sum[i] += raster[(sy*w+sx)*3+i] as u32; } n += 1;
         }}
         for i in 0..3 { pixels[(y*dw+x)*stride+i] = (sum[i]/n.max(1)) as u8; }
         if rgba { pixels[(y*dw+x)*4+3] = 255; }
@@ -3272,7 +3565,7 @@ pub fn render_response_css(
         images: [NO_IMAGE; MAX_IMAGE_CANDIDATES],
         image_count: 0,
         styles: [NO_STYLE; MAX_STYLE_SPANS], style_count: 0,
-        page_bg: 0, css_rules: 0,
+        page_bg: 0, css_rules: 0, scripts: ScriptSummary::default(),
         sheets: [[0; MAX_URL]; MAX_STYLESHEETS],
         sheet_lens: [0; MAX_STYLESHEETS], sheet_count: 0,
     };
@@ -3388,6 +3681,7 @@ pub fn render_response_css(
             page.style_count = h.style_count;
             page.page_bg = h.page_bg;
             page.css_rules = h.css_rules;
+            page.scripts = h.scripts;
             page.sheets = h.sheets;
             page.sheet_lens = h.sheet_lens;
             page.sheet_count = h.sheet_count;
@@ -3719,4 +4013,156 @@ pub fn apply_extensions(
         *style_count = kept_styles;
     }
     stats
+}
+
+#[cfg(test)]
+mod inert_script_tests {
+    use super::*;
+
+    #[test]
+    fn raw_script_text_is_neither_page_markup_nor_css() {
+        let html = br#"<!-- <style>p {display:none}</style> --><style>p {color:blue}</style>
+            <p>Before</p><SCRIPT src='/not-fetched.js'>
+            </script-data><a href='/not-a-link'>Hidden link</a><style>p {display:none}</style>
+            </ScRiPt ><p>After</p><script-data>Custom tag text</script-data>
+            <script>Never visible"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"Before\n\nAfter\n\nCustom tag text");
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (2, 1, 0));
+    }
+
+    #[test]
+    fn comparisons_and_comments_preserve_visible_text() {
+        let html = br#"<!doctype html><style>p {color:blue}</style>
+            <p title="a > b">2 < 3 and 4 > 1</p>
+            <!-- note > still a comment --> <p>Footer: &lt;ended&gt; and <</p>
+            <p hidden>4 < 5</p><!-- no visible tail"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"2 < 3 and 4 > 1\n\nFooter: <ended> and <");
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (0, 1, 0));
+    }
+
+    #[test]
+    fn forms_with_a_textarea_are_not_offered_for_partial_submission() {
+        let mut text_buf = [0; 256];
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        for (html, usable) in [
+            (&br#"<form action='/query'><input name='q'></form>"#[..], true),
+            (&br#"<form action='/query'><input name='q'>
+                <textarea name='notes'>Plain notes</textarea></form>"#[..], false),
+        ] {
+            let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+            let doc = html_text(html, &url, b"", &mut text, &mut links);
+            assert_eq!(doc.form.is_some(), usable);
+        }
+    }
+
+    #[test]
+    fn body_noscript_is_readable_when_scripts_do_not_run() {
+        let html = br#"<head><title>Fallback</title>
+            <noscript><style>p { display:none }</style></noscript></head>
+            <body><p>Page</p><script>ignored</script>
+            <noscript><style>p { color:blue }</style>
+            <p>Use the <a href='/guide'>static guide</a>.</p></noscript></body>"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"Page\n\nUse the static guide.");
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (1, 1, 1));
+        assert_eq!(&links[0].url[..links[0].url_len], b"http://example.invalid/guide");
+        assert_eq!(&text_buf[links[0].start..links[0].end], b"static guide");
+    }
+
+    #[test]
+    fn nested_templates_stay_outside_the_rendered_page() {
+        let html = br#"<p>Before</p><template>
+            <template><p>Inner content</p></template>
+            <style>p {color:red}</style><p>Outer content</p>
+            <script>const markup = '</template>';</script>
+            </template><style>p {color:blue}</style><p>After</p>"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        let (n, truncated) = text.finish();
+        assert!(!truncated);
+        assert_eq!(&text_buf[..n], b"Before\n\nAfter");
+        assert_eq!((doc.scripts.count, doc.css_rules, doc.link_count), (0, 1, 0));
+    }
+
+    #[test]
+    fn script_metadata_borrows_raw_attributes_and_bounded_body() {
+        let tag = br#"ScRiPt TYPE="text/example" SRC="/a&amp;b" src="/duplicate""#;
+        let body = b"raw </script-data>&amp;</SCRIPT >tail";
+        let script = script_element(body, 0, tag);
+        assert_eq!(script.src, Some(b"/a&amp;b".as_slice()));
+        assert_eq!(script.kind, Some(b"text/example".as_slice()));
+        assert_eq!(script.body, b"raw </script-data>&amp;");
+        assert_eq!(&body[script.next.unwrap()..], b"tail");
+        let unclosed = script_element(b"remaining", 0, b"script src");
+        assert_eq!(unclosed.src, Some(b"".as_slice()));
+        assert_eq!(unclosed.kind, None);
+        assert_eq!(unclosed.body, b"remaining");
+        assert_eq!(unclosed.next, None);
+    }
+
+    #[test]
+    fn script_kind_distinguishes_metadata_from_executable_mime_types() {
+        use ScriptKind::*;
+        for (kind, language, expected) in [
+            (None, None, Classic),
+            (Some(b"".as_slice()), Some(b"vbscript".as_slice()), Classic),
+            (None, Some(b"JavaScript1.5".as_slice()), Classic),
+            (None, Some(b" javascript".as_slice()), DataOrUnknown),
+            (Some(b" \tText/JaVaScRiPt\r".as_slice()), None, Classic),
+            (Some(b"text/javascript; charset=utf-8".as_slice()), None, DataOrUnknown),
+            (Some(b"application/ld+json".as_slice()), None, DataOrUnknown),
+            (Some(b"text&#47;javascript".as_slice()), None, DataOrUnknown),
+            (Some(b" ".as_slice()), None, DataOrUnknown),
+            (Some(b"MoDuLe".as_slice()), None, Module),
+            (Some(b" module ".as_slice()), None, DataOrUnknown),
+            (Some(b"IMPORTMAP".as_slice()), None, ImportMap),
+            (Some(b"speculationrules".as_slice()), None, SpeculationRules),
+        ] {
+            assert_eq!(script_kind(kind, language), expected, "{kind:?} {language:?}");
+        }
+    }
+
+    #[test]
+    fn script_summary_is_not_a_fetch_list() {
+        let html = br#"<script src="/asset.js">fallback</script>
+            <template><script src="/template.js"></script></template>
+            <!-- <script src="/comment.js"></script> -->
+            <script type="application/json">{}</script><script>unfinished"#;
+        let mut text_buf = [0; 256];
+        let mut text = Text { out: &mut text_buf, len: 0, space: false, overflow: false };
+        let mut links = [NO_LINK; MAX_LINKS];
+        let url = parse_url(b"http://example.invalid/").unwrap();
+        let doc = html_text(html, &url, b"", &mut text, &mut links);
+        assert_eq!(text.finish(), (0, false));
+        assert_eq!(doc.link_count, 0);
+        assert_eq!(doc.scripts, ScriptSummary {
+            count: 3, with_src: 1, with_type: 1, body_bytes: 20, unclosed: 1,
+            classic: 2, data_or_unknown: 1, ..ScriptSummary::default()
+        });
+    }
+
 }

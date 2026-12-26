@@ -9,6 +9,8 @@
 //!     frame is an independent baseline JPEG, decoded by the same
 //!     checked decoder Photos and the browser already use -- with an
 //!     optional PCM16 audio stream.
+//!   * AVI with a bottom-up, uncompressed 24-bit BI_RGB DIB stream
+//!     (including the native desktop recorder's actual saved files).
 //!   * MP4 (ISO-BMFF) whose video sample entry is `jpeg`/`mjpa`/`mjpb`,
 //!     again Motion JPEG samples, with optional PCM16 audio
 //!     (`sowt`/`twos`).  The sample tables (`stts`/`stsc`/`stsz`/
@@ -20,9 +22,9 @@
 //! declares, Exp-Golomb parsed from the de-emulated RBSP) and the
 //! length-prefixed NAL units of every sample are checked and
 //! counted, so the player can say precisely what the file is.  No
-//! H.264 picture is decoded anywhere in Flow yet, and nothing here
-//! pretends otherwise: an `avc1` file comes back `playable: false`
-//! with that refusal in words.
+//! H.264 picture is decoded by this module: `avc1` still comes back
+//! `playable: false` for the built-in Motion JPEG player. The ring-3
+//! preview uses the indexed AVC and AAC packet ranges.
 //!
 //! Bounds are part of the format claim: at most 640x480, at most
 //! 30 fps, at most 3600 frames and 4096 audio chunks in one file,
@@ -50,6 +52,12 @@ pub const NO_SPAN: Span = Span { offset: 0, len: 0 };
 pub struct Index {
     pub frames: [Span; MAX_FRAMES],
     pub audio: [Span; MAX_AUDIO_CHUNKS],
+    /// Bounds-checked avcC data, present only after validating every AVC sample.
+    pub avc_config: Span,
+    /// Single-description, constant-rate video without composition offsets or nonidentity edits.
+    pub avc_simple_timing: bool,
+    /// Optional AAC-LC AudioSpecificConfig and a bounded linear timeline.
+    pub aac: Option<AacTrack>,
 }
 
 impl Index {
@@ -57,8 +65,22 @@ impl Index {
         Index {
             frames: [NO_SPAN; MAX_FRAMES],
             audio: [NO_SPAN; MAX_AUDIO_CHUNKS],
+            avc_config: NO_SPAN,
+            avc_simple_timing: false,
+            aac: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct AacTrack {
+    pub config: Span,
+    pub samples: usize,
+    pub rate: u32,
+    /// Decoded PCM frames before the presentation start.
+    pub skip: usize,
+    /// Frames in the presentation, after trimming encoder priming and padding.
+    pub frames: usize,
 }
 
 /// What one file turned out to be.  `codec`/`audio_codec` are the
@@ -189,6 +211,9 @@ fn eq_ci(a: &[u8; 4], b: &[u8; 4]) -> bool {
 /// returned Info is filled as far as the file honestly allows even
 /// when it refuses, so the player can show what it found.
 pub fn parse(bytes: &[u8], index: &mut Index) -> Info {
+    index.avc_config = NO_SPAN;
+    index.avc_simple_timing = false;
+    index.aac = None;
     if bytes.len() > MAX_FILE {
         let mut info = Info::blank(0);
         info.refusal = "video file over 16 MiB; no streaming yet";
@@ -218,7 +243,7 @@ fn check_picture(info: &mut Info) -> bool {
         info.refusal = "the video stream declares no frame rate";
         return false;
     }
-    if info.fps_num > MAX_FPS * info.fps_den {
+    if info.fps_num as u64 > MAX_FPS as u64 * info.fps_den as u64 {
         info.refusal = "faster than 30 frames a second; Flow plays video up to 30 fps yet";
         return false;
     }
@@ -252,6 +277,7 @@ struct AviStream {
     width: u32,
     height: u32,
     compression: [u8; 4],
+    dib24: bool,
     format_tag: u16,
     channels: u16,
     sample_rate: u32,
@@ -266,6 +292,7 @@ const NO_STREAM: AviStream = AviStream {
     width: 0,
     height: 0,
     compression: *b"????",
+    dib24: false,
     format_tag: 0,
     channels: 0,
     sample_rate: 0,
@@ -351,6 +378,14 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
                         s.width = u32le(b, body + 4).unwrap_or(0);
                         s.height = (u32le(b, body + 8).unwrap_or(0) as i32).unsigned_abs();
                         s.compression = fourcc(b, body + 16).unwrap_or(*b"????");
+                        let header_size = u32le(b, body).unwrap_or(0) as usize;
+                        s.dib24 = header_size >= 40 && header_size <= len
+                            && (u32le(b, body + 4).unwrap_or(0) as i32) > 0
+                            && (u32le(b, body + 8).unwrap_or(0) as i32) > 0
+                            && u16le(b, body + 12) == Some(1)
+                            && u16le(b, body + 14) == Some(24)
+                            && s.compression == [0; 4]
+                            && (eq_ci(&s.handler, b"DIB ") || s.handler == [0; 4]);
                     } else if &s.kind == b"auds" && len >= 16 {
                         s.format_tag = u16le(b, body).unwrap_or(0);
                         s.channels = u16le(b, body + 2).unwrap_or(0);
@@ -435,7 +470,11 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
         audio_at: Option<usize>,
         info: &mut Info,
         index: &mut Index,
+        depth: usize,
     ) -> Result<(), &'static str> {
+        if depth > 8 {
+            return Err("AVI frame-list nesting exceeds eight levels");
+        }
         while at + 8 <= end {
             let id = fourcc(b, at).ok_or("damaged AVI frame chunk")?;
             let len = u32le(b, at + 4).ok_or("damaged AVI frame chunk")? as usize;
@@ -444,7 +483,7 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
                 return Err("an AVI frame claims bytes past the file");
             }
             if &id == b"LIST" && len >= 4 && fourcc(b, body) == Some(*b"rec ") {
-                index_movi(b, body + 4, body + len, video_at, audio_at, info, index)?;
+                index_movi(b, body + 4, body + len, video_at, audio_at, info, index, depth + 1)?;
             } else if id[0].is_ascii_digit() && id[1].is_ascii_digit() {
                 let stream = ((id[0] - b'0') * 10 + (id[1] - b'0')) as usize;
                 if stream == video_at && (&id[2..] == b"dc" || &id[2..] == b"db") && len > 0 {
@@ -472,7 +511,7 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
         }
         Ok(())
     }
-    if let Err(why) = index_movi(b, movi_start, movi_end, video_at, audio_at, &mut info, index) {
+    if let Err(why) = index_movi(b, movi_start, movi_end, video_at, audio_at, &mut info, index, 0) {
         info.refusal = why;
         return info;
     }
@@ -485,8 +524,25 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
             info.audio_kind = 2;
         }
     }
+    if vs.dib24 {
+        info.codec = *b"DIB ";
+        if u32le(b, 4).is_none_or(|n| n as usize + 8 != b.len()) {
+            info.refusal = "DIB AVI RIFF size does not match the file";
+            return info;
+        }
+        if check_picture(&mut info) {
+            let size = dib24_size(info.width, info.height);
+            if size.is_some() && index.frames[..info.frame_count].iter().all(|f| Some(f.len as usize) == size) {
+                info.playable = true;
+            } else {
+                info.refusal = "an AVI DIB frame does not match its 24-bit picture size";
+            }
+        }
+        finish_duration(&mut info);
+        return info;
+    }
     if !eq_ci(&info.codec, b"MJPG") && !eq_ci(&info.codec, b"JPEG") {
-        info.refusal = "AVI video codec is not Motion JPEG; Flow plays MJPG AVI yet";
+        info.refusal = "AVI codec not supported; Flow plays MJPG or bottom-up 24-bit DIB AVI";
         finish_duration(&mut info);
         return info;
     }
@@ -505,6 +561,36 @@ fn parse_avi(b: &[u8], index: &mut Index) -> Info {
     finish_duration(&mut info);
     info.playable = true;
     info
+}
+
+fn dib24_size(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
+        return None;
+    }
+    Some(((width as usize * 3 + 3) & !3) * height as usize)
+}
+
+/// Convert one validated 24-bit BI_RGB bottom-up padded DIB to the
+/// player's top-down packed RGB buffer; never reads or writes outside.
+pub fn decode_dib24(body: &[u8], pixels: &mut [u8], width: u32, height: u32)
+    -> Result<(usize, usize, usize, usize), &'static str>
+{
+    if dib24_size(width, height) != Some(body.len()) {
+        return Err("DIB frame geometry or size refused");
+    }
+    let (w, h) = (width as usize, height as usize);
+    if pixels.len() < w * h * 3 {
+        return Err("DIB output buffer too small");
+    }
+    let row = (w * 3 + 3) & !3;
+    for y in 0..h {
+        let source = &body[(h - 1 - y) * row..(h - 1 - y) * row + w * 3];
+        let target = &mut pixels[y * w * 3..(y + 1) * w * 3];
+        for (bgr, rgb) in source.chunks_exact(3).zip(target.chunks_exact_mut(3)) {
+            rgb.copy_from_slice(&[bgr[2], bgr[1], bgr[0]]);
+        }
+    }
+    Ok((w, h, w, h))
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -542,6 +628,10 @@ struct Mp4Track {
     stco: (usize, usize),
     co64: bool,
     avcc: (usize, usize),
+    esds: (usize, usize),
+    elst: (usize, usize),
+    has_ctts: bool,
+    sample_descriptions: u32,
 }
 
 const NO_TRACK: Mp4Track = Mp4Track {
@@ -560,6 +650,10 @@ const NO_TRACK: Mp4Track = Mp4Track {
     stco: (0, 0),
     co64: false,
     avcc: (0, 0),
+    esds: (0, 0),
+    elst: (0, 0),
+    has_ctts: false,
+    sample_descriptions: 0,
 };
 
 /// One box header at `at`: (type, body start, body end).  Size 1 is
@@ -577,10 +671,92 @@ fn mp4_box(b: &[u8], at: usize, end: usize) -> Option<([u8; 4], usize, usize)> {
     } else {
         (8, size32)
     };
-    if size < header || at + size > end || at + size > b.len() {
+    let box_end = at.checked_add(size)?;
+    if size < header || box_end > end || box_end > b.len() {
         return None;
     }
-    Some((kind, at + header, at + size))
+    Some((kind, at + header, box_end))
+}
+
+/// Bounded expandable descriptor length (at most four seven-bit groups).
+fn descriptor(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, mut tail) = bytes.split_first()?;
+    let mut len = 0usize;
+    for _ in 0..4 {
+        let (&next, rest) = tail.split_first()?;
+        tail = rest;
+        len = len * 128 + usize::from(next & 127);
+        if next & 128 == 0 {
+            return Some((tag, tail.get(..len)?, tail.get(len..)?));
+        }
+    }
+    None
+}
+
+fn aac_config(b: &[u8], t: &Mp4Track) -> Option<Span> {
+    if t.esds.0 == 0 || t.esds.1 - t.esds.0 > 256 {
+        return None;
+    }
+    let body = b.get(t.esds.0..t.esds.1)?;
+    if body.get(..4)? != [0; 4] { return None; }
+    let (3, es, _) = descriptor(body.get(4..)?)? else { return None; };
+    // ES_ID and flags. Reject dependency, URL and OCR fields in the preview.
+    if *es.get(2)? & 0xe0 != 0 { return None; }
+    let (4, dc, _) = descriptor(es.get(3..)?)? else { return None; };
+    if dc.get(..2)? != [0x40, 0x15] { return None; }
+    let (5, config, _) = descriptor(dc.get(13..)?)? else { return None; };
+    if !(2..=16).contains(&config.len()) { return None; }
+    Some(Span { offset: (config.as_ptr() as usize - b.as_ptr() as usize) as u32,
+        len: config.len() as u32 })
+}
+
+/// No delay edits or speed changes. One non-negative media start and rate 1.0.
+/// Returns (segment duration in movie ticks, start in media ticks).
+fn simple_edit(b: &[u8], t: &Mp4Track) -> Option<(u64, u64)> {
+    let bytes = b.get(t.elst.0..t.elst.1)?;
+    if bytes.get(1..4)? != [0; 3] || u32be(bytes, 4)? != 1 { return None; }
+    let (duration, start, rate) = match (bytes[0], bytes.len()) {
+        (0, 20) => (u32be(bytes, 8)? as u64,
+            u64::try_from(u32be(bytes, 12)? as i32).ok()?, u32be(bytes, 16)?),
+        (1, 28) => (u64be(bytes, 8)?,
+            u64::try_from(u64be(bytes, 16)? as i64).ok()?, u32be(bytes, 24)?),
+        _ => return None,
+    };
+    (duration > 0 && rate == 0x10000).then_some((duration, start))
+}
+
+fn inspect_aac(b: &[u8], t: &Mp4Track, movie_rate: u32, samples: usize) -> Option<AacTrack> {
+    let config = aac_config(b, t)?;
+    if samples == 0 || t.timescale != t.sample_rate || t.has_ctts || t.sample_descriptions != 1
+        || !matches!(t.sample_rate, 44100 | 48000)
+    { return None; }
+    let time = b.get(t.stts.0..t.stts.1)?;
+    let duration = match (u32be(time, 4)?, time.len()) {
+        (1, 16) if u32be(time, 8)? as usize == samples && u32be(time, 12)? == 1024 =>
+            samples * 1024,
+        (2, 24) if samples >= 2 && u32be(time, 8)? as usize == samples - 1
+            && u32be(time, 12)? == 1024 && u32be(time, 16)? == 1 => {
+            let last = u32be(time, 20)? as usize;
+            if !(1..1024).contains(&last) { return None; }
+            (samples - 1) * 1024 + last
+        }
+        _ => return None,
+    };
+    if t.duration != duration as u64 { return None; }
+    let (skip, frames) = if t.elst.0 == 0 {
+        (0, duration)
+    } else {
+        let (movie_len, start) = simple_edit(b, t)?;
+        if movie_rate == 0 || start > 4096 { return None; }
+        let frames = movie_len.checked_mul(u64::from(t.sample_rate))? / u64::from(movie_rate);
+        let available = duration.checked_sub(start as usize)?;
+        // Movie timescale may round the duration by one movie tick.
+        if frames > (available as u64) + u64::from(t.sample_rate).div_ceil(u64::from(movie_rate)) {
+            return None;
+        }
+        (start as usize, (frames as usize).min(available))
+    };
+    (frames > 0).then_some(AacTrack { config, samples, rate: t.sample_rate, skip, frames })
 }
 
 fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
@@ -588,6 +764,7 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
     let mut tracks = [NO_TRACK; 4];
     let mut track_count = 0usize;
     let mut saw_moov = false;
+    let mut movie_rate = 0;
 
     fn walk(
         b: &[u8],
@@ -598,7 +775,9 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
         track_count: &mut usize,
         current: Option<usize>,
         saw_moov: &mut bool,
+        movie_rate: &mut u32,
     ) -> Result<(), &'static str> {
+        if depth > 8 { return Err("MP4 boxes nested too deep"); }
         while at < end {
             let Some((kind, body, box_end)) = mp4_box(b, at, end) else {
                 return Err("a damaged MP4 box");
@@ -606,7 +785,7 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
             match &kind {
                 b"moov" => {
                     *saw_moov = true;
-                    walk(b, body, box_end, depth + 1, tracks, track_count, None, saw_moov)?;
+                    walk(b, body, box_end, depth + 1, tracks, track_count, None, saw_moov, movie_rate)?;
                 }
                 b"trak" => {
                     let cur = if *track_count < tracks.len() {
@@ -615,10 +794,18 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                     } else {
                         None
                     };
-                    walk(b, body, box_end, depth + 1, tracks, track_count, cur, saw_moov)?;
+                    walk(b, body, box_end, depth + 1, tracks, track_count, cur, saw_moov, movie_rate)?;
                 }
                 b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" => {
-                    walk(b, body, box_end, depth + 1, tracks, track_count, current, saw_moov)?;
+                    walk(b, body, box_end, depth + 1, tracks, track_count, current, saw_moov, movie_rate)?;
+                }
+                b"mvhd" => {
+                    let movie = &b[body..box_end];
+                    *movie_rate = match movie.first() {
+                        Some(0) => u32be(movie, 12).unwrap_or(0),
+                        Some(1) => u32be(movie, 20).unwrap_or(0),
+                        _ => 0,
+                    };
                 }
                 b"mdhd" => {
                     if let Some(t) = current.and_then(|i| tracks.get_mut(i)) {
@@ -640,7 +827,8 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                 b"stsd" => {
                     // version/flags + entry count, then sample entries.
                     if let Some(t) = current.and_then(|i| tracks.get_mut(i)) {
-                        if u32be(b, body + 4).unwrap_or(0) >= 1 {
+                        t.sample_descriptions = u32be(&b[..box_end], body + 4).unwrap_or(0);
+                        if t.sample_descriptions >= 1 {
                             if let Some((entry_kind, entry_body, entry_end)) =
                                 mp4_box(b, body + 8, box_end)
                             {
@@ -671,13 +859,30 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                                     // +24, sample size +26, rate (16.16)
                                     // at +32, from the entry start.
                                     let entry_at = body + 8;
-                                    t.channels = u16be(b, entry_at + 24).unwrap_or(0);
-                                    t.sample_bits = u16be(b, entry_at + 26).unwrap_or(0);
-                                    t.sample_rate =
-                                        u32be(b, entry_at + 32).unwrap_or(0) >> 16;
+                                    let entry = &b[entry_at..entry_end];
+                                    if &entry_kind != b"mp4a" || u16be(entry, 16) == Some(0) {
+                                        t.channels = u16be(entry, 24).unwrap_or(0);
+                                        t.sample_bits = u16be(entry, 26).unwrap_or(0);
+                                        t.sample_rate = u32be(entry, 32).unwrap_or(0) >> 16;
+                                        if &entry_kind == b"mp4a" {
+                                            let mut child = entry_at + 36;
+                                            while child < entry_end {
+                                                let Some((ck, cb, ce)) = mp4_box(b, child, entry_end)
+                                                else { break; };
+                                                if &ck == b"esds" { t.esds = (cb, ce); }
+                                                child = ce;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+                b"ctts" | b"elst" => {
+                    if let Some(t) = current.and_then(|i| tracks.get_mut(i)) {
+                        if &kind == b"ctts" { t.has_ctts = true; }
+                        else { t.elst = (body, box_end); }
                     }
                 }
                 b"stts" | b"stsc" | b"stsz" | b"stco" | b"co64" => {
@@ -696,14 +901,11 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                 _ => {}
             }
             at = box_end;
-            if depth > 8 {
-                return Err("MP4 boxes nested too deep");
-            }
         }
         Ok(())
     }
 
-    if let Err(why) = walk(b, 0, b.len(), 0, &mut tracks, &mut track_count, None, &mut saw_moov) {
+    if let Err(why) = walk(b, 0, b.len(), 0, &mut tracks, &mut track_count, None, &mut saw_moov, &mut movie_rate) {
         info.refusal = why;
         return info;
     }
@@ -787,20 +989,24 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                 u32be(b, stsz_at + 12 + i * 4).unwrap_or(0) as usize
             }
         };
+        // stsc is sorted by first_chunk. Validate it once and walk in
+        // linear time even for a malformed file with many chunk records.
+        let mut last = 0;
+        for e in 0..stsc_count {
+            let at = stsc_at + 8 + e * 12;
+            let first = u32be(b, at).unwrap_or(0) as usize;
+            if first <= last || first > chunk_count || (e == 0 && first != 1)
+                || u32be(b, at + 4) == Some(0) || u32be(b, at + 8) != Some(1)
+            { return Err("invalid or multiple MP4 sample descriptions"); }
+            last = first;
+        }
         let mut sample = 0usize;
+        let mut entry = 0;
         for chunk in 0..chunk_count {
-            // Samples per chunk from the last stsc entry whose
-            // first_chunk is not past this chunk (chunks are 1-based).
-            let mut per_chunk = 0usize;
-            for e in 0..stsc_count {
-                let first = u32be(b, stsc_at + 8 + e * 12).unwrap_or(0) as usize;
-                if first >= 1 && first <= chunk + 1 {
-                    per_chunk = u32be(b, stsc_at + 12 + e * 12).unwrap_or(0) as usize;
-                }
-            }
-            if per_chunk == 0 {
-                return Err("the MP4 sample-to-chunk table names no samples");
-            }
+            if entry + 1 < stsc_count
+                && u32be(b, stsc_at + 8 + (entry + 1) * 12) == Some(chunk as u32 + 1)
+            { entry += 1; }
+            let per_chunk = u32be(b, stsc_at + 12 + entry * 12).unwrap_or(0) as usize;
             let mut offset = if t.co64 {
                 u64be(b, stco_at + 8 + chunk * 8).ok_or("damaged MP4 co64")? as usize
             } else {
@@ -811,7 +1017,7 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
                     break;
                 }
                 let len = sample_size(sample);
-                if len == 0 || offset + len > b.len() {
+                if len == 0 || offset.checked_add(len).is_none_or(|end| end > b.len()) {
                     return Err("an MP4 sample claims bytes past the file");
                 }
                 out[sample] = Span {
@@ -862,14 +1068,36 @@ fn parse_mp4(b: &[u8], index: &mut Index) -> Info {
             }
         }
     }
+    if &vt.codec == b"avc1" {
+        if let Some(ai) = audio_at.filter(|&i| &tracks[i].codec == b"mp4a") {
+            let a = &tracks[ai];
+            if let Ok(n) = index_track(b, a, &mut index.audio) {
+                index.aac = inspect_aac(b, a, movie_rate, n);
+            }
+        }
+    }
     finish_duration(&mut info);
     if info.duration_ms == 0 && vt.timescale > 0 && vt.duration > 0 {
-        info.duration_ms = vt.duration * 1000 / vt.timescale as u64;
+        info.duration_ms = vt.duration.saturating_mul(1000) / vt.timescale as u64;
     }
 
     if &vt.codec == b"avc1" {
-        inspect_h264(b, &vt, &mut info, index);
-        info.refusal = "MP4 H.264 inspected, not decoded yet; Flow plays Motion JPEG yet";
+        if let Err(why) = inspect_h264(b, &vt, &mut info, index) {
+            info.refusal = why;
+            return info;
+        }
+        let identity_edit = vt.elst.0 == 0 || (movie_rate != 0 && simple_edit(b, &vt)
+            .is_some_and(|(duration, start)| {
+                start == 0 && ((duration as u128) * (vt.timescale as u128))
+                    .abs_diff((vt.duration as u128) * (movie_rate as u128))
+                    <= vt.timescale as u128
+            }));
+        index.avc_simple_timing = vt.sample_descriptions == 1 && !vt.has_ctts && identity_edit
+            && vt.stts.1 >= vt.stts.0 + 16
+            && u32be(b, vt.stts.0 + 4) == Some(1)
+            && u32be(b, vt.stts.0 + 8) == Some(info.frame_count as u32)
+            && info.fps_num != 0;
+        info.refusal = "H.264 is not played by the built-in player";
         return info;
     }
     if &vt.codec != b"jpeg" && &vt.codec != b"mjpa" && &vt.codec != b"mjpb" {
@@ -924,8 +1152,8 @@ impl Bits<'_> {
         Some((1u32 << zeros) - 1 + rest)
     }
     fn se(&mut self) -> Option<i32> {
-        let v = self.ue()? as i32;
-        Some(if v % 2 == 0 { -(v / 2) } else { (v + 1) / 2 })
+        let v = self.ue()?;
+        Some(if v % 2 == 0 { -((v / 2) as i32) } else { (v / 2 + 1) as i32 })
     }
 }
 
@@ -949,50 +1177,55 @@ fn rbsp(nal: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-fn inspect_h264(b: &[u8], t: &Mp4Track, info: &mut Info, index: &Index) {
+fn inspect_h264(b: &[u8], t: &Mp4Track, info: &mut Info, index: &mut Index) -> Result<(), &'static str> {
+    const CONFIG: &str = "invalid MP4 AVC configuration";
+    const SAMPLE: &str = "invalid length-prefixed H.264 sample";
     let (at, end) = t.avcc;
-    if at == 0 || end - at < 7 {
-        return;
-    }
-    // AVCDecoderConfigurationRecord: version, profile, compat,
-    // level, 6 reserved + lengthSizeMinusOne, 3 reserved + SPS count.
-    info.h264_profile = b.get(at + 1).copied().unwrap_or(0);
-    info.h264_level = b.get(at + 3).copied().unwrap_or(0);
-    let length_size = (b.get(at + 4).copied().unwrap_or(0) & 3) as usize + 1;
-    let sps_count = (b.get(at + 5).copied().unwrap_or(0) & 0x1f) as usize;
-    let mut p = at + 6;
+    let config = b.get(at..end).ok_or(CONFIG)?;
+    if config.len() < 7 || config[0] != 1 || config.len() > 4096 { return Err(CONFIG); }
+    let length_size = (config[4] & 3) as usize + 1;
+    let sps_count = (config[5] & 0x1f) as usize;
+    if length_size == 3 || sps_count == 0 { return Err(CONFIG); }
+    info.h264_profile = config[1];
+    info.h264_level = config[3];
+    let mut p = 6;
     for i in 0..sps_count {
-        let Some(len) = u16be(b, p).map(|v| v as usize) else { return };
+        let len = u16be(config, p).ok_or(CONFIG)? as usize;
         p += 2;
-        if p + len > end {
-            return;
-        }
-        if i == 0 {
-            parse_sps(&b[p..p + len], info);
-        }
+        let sps = config.get(p..p + len).ok_or(CONFIG)?;
+        if sps.first().is_none_or(|x| x & 0x9f != 7) { return Err(CONFIG); }
+        if i == 0 { parse_sps(sps, info); }
         p += len;
     }
-    // Count NAL units across every sample, validating the framing.
+    let pps_count = *config.get(p).ok_or(CONFIG)?;
+    p += 1;
+    if pps_count == 0 || info.h264_width == 0 || info.h264_height == 0 { return Err(CONFIG); }
+    for _ in 0..pps_count {
+        let len = u16be(config, p).ok_or(CONFIG)? as usize;
+        p += 2;
+        let pps = config.get(p..p + len).ok_or(CONFIG)?;
+        if pps.first().is_none_or(|x| x & 0x9f != 8) { return Err(CONFIG); }
+        p += len;
+    }
+    let mut nals = 0u32;
+    let mut idr = 0u32;
     for frame in &index.frames[..info.frame_count] {
         let mut at = frame.offset as usize;
         let sample_end = at + frame.len as usize;
-        while at + length_size <= sample_end {
-            let mut len = 0usize;
-            for k in 0..length_size {
-                len = len << 8 | b[at + k] as usize;
-            }
+        while at < sample_end {
+            let prefix = b.get(at..at + length_size).filter(|_| at + length_size <= sample_end).ok_or(SAMPLE)?;
+            let len = prefix.iter().fold(0usize, |n, &byte| (n << 8) | byte as usize);
             at += length_size;
-            if len == 0 || at + len > sample_end {
-                return; // framing damaged: counts so far stand
-            }
-            let nal_type = b[at] & 0x1f;
-            info.h264_nals += 1;
-            if nal_type == 5 {
-                info.h264_idr += 1;
-            }
+            if len == 0 || len > sample_end - at || b[at] & 0x80 != 0 { return Err(SAMPLE); }
+            nals += 1;
+            idr += u32::from(b[at] & 0x1f == 5);
             at += len;
         }
     }
+    info.h264_nals = nals;
+    info.h264_idr = idr;
+    index.avc_config = Span { offset: at as u32, len: config.len() as u32 };
+    Ok(())
 }
 
 /// Parse the SPS fields that name the picture: profile, level,
@@ -1074,6 +1307,7 @@ fn parse_sps(nal: &[u8], info: &mut Info) {
         return; // max_num_ref_frames, gaps flag
     }
     let (Some(w_mbs), Some(h_map)) = (r.ue(), r.ue()) else { return };
+    if w_mbs >= 256 || h_map >= 256 { return; }
     let Some(frame_mbs_only) = r.bit() else { return };
     if frame_mbs_only == 0 && r.bit().is_none() {
         return; // mb_adaptive_frame_field_flag
@@ -1092,6 +1326,7 @@ fn parse_sps(nal: &[u8], info: &mut Info) {
             // 2*(2-frame_mbs_only) tall.  Other chroma formats use
             // their own units; only 4:2:0 and monochrome are sized
             // here, the rest keep the macroblock size.
+            if l > 4096 || rr > 4096 || tp > 4096 || bt > 4096 { return; }
             if chroma == 1 {
                 crop_x = (l + rr) * 2;
                 crop_y = (tp + bt) * 2 * (2 - frame_mbs_only);

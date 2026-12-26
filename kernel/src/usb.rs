@@ -21,9 +21,18 @@
 //! kernel allocated, and a controller or device that misbehaves is
 //! dropped with a serial line rather than taking the desktop with it.
 //!
+//! A read-only boot-time Mass Storage Bulk-Only Transport (USB 2.0
+//! full/high-speed, transparent SCSI, LUN 0) probe also reads INQUIRY,
+//! READ CAPACITY(10) and one real 512-byte LBA 0. The first verified
+//! disk stays open for explicit, bounded Terminal FAT root listing
+//! and short-file preview. It never enters the normal disk writer.
+//! Runtime reads and timer HID polling share one guarded event-ring
+//! consumer on Flow's single running CPU; HID completions are handled
+//! while waiting for a bulk transfer, without masking the PIT ticks.
+//!
 //! What is NOT here, plainly: hot-plug after boot (ports are scanned
-//! once), hubs, USB storage or any class but boot HID, report-protocol
-//! HID parsing, isochronous or bulk endpoints, MSI/MSI-X interrupts
+//! once), hubs, USB mount/File-manager integration, UAS, superspeed storage, report-protocol
+//! HID parsing, isochronous endpoints, MSI/MSI-X interrupts
 //! (the event ring is polled in the 100 Hz timer interrupt, because
 //! a software-glass frame can take the desktop task far longer than
 //! a keystroke should wait), suspend,
@@ -43,6 +52,10 @@ use super::{
     USB_MODIFIERS,
 };
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[path = "usb_mass.rs"]
+mod mass;
+#[path = "usb_fat.rs"]
+pub mod fat;
 
 const MAX_DEVICES: usize = 4;
 const RING_TRBS: usize = 64; // one page holds 256; 64 is plenty here
@@ -69,6 +82,25 @@ const CODE_SHORT_PACKET: u32 = 13;
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static KEYBOARDS: AtomicUsize = AtomicUsize::new(0);
 static MICE: AtomicUsize = AtomicUsize::new(0);
+/// Boot detection/read probe counts, not available mounted drives.
+static STORAGE_DETECTED: AtomicUsize = AtomicUsize::new(0);
+static STORAGE_READABLE: AtomicUsize = AtomicUsize::new(0);
+static STORAGE_AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// The UI can hold this while interrupts remain on. The timer's
+/// poll acquires the same guard, so the event consumer and controller
+/// state are never aliased. Only one CPU is running in this kernel.
+static USB_BUSY: AtomicBool = AtomicBool::new(false);
+struct Busy;
+impl Busy {
+    fn try_acquire() -> Option<Self> {
+        USB_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        USB_BUSY.store(false, Ordering::Release);
+    }
+}
 static KEY_REPORTS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_REPORTS: AtomicU64 = AtomicU64::new(0);
 static KEYS: AtomicU64 = AtomicU64::new(0);
@@ -84,6 +116,9 @@ pub struct Status {
     pub present: bool,
     pub keyboards: usize,
     pub mice: usize,
+    pub storage_detected: usize,
+    pub storage_readable: usize,
+    pub storage_available: bool,
     pub key_reports: u64,
     pub mouse_reports: u64,
     pub ports: usize,
@@ -97,6 +132,9 @@ pub fn status() -> Status {
         present: PRESENT.load(Ordering::SeqCst),
         keyboards: KEYBOARDS.load(Ordering::SeqCst),
         mice: MICE.load(Ordering::SeqCst),
+        storage_detected: STORAGE_DETECTED.load(Ordering::SeqCst),
+        storage_readable: STORAGE_READABLE.load(Ordering::SeqCst),
+        storage_available: STORAGE_AVAILABLE.load(Ordering::SeqCst),
         key_reports: KEY_REPORTS.load(Ordering::SeqCst),
         mouse_reports: MOUSE_REPORTS.load(Ordering::SeqCst),
         ports: PORTS.load(Ordering::SeqCst),
@@ -366,6 +404,7 @@ struct Xhci {
     event_cycle: bool,
     buffer: u64, // one page for control-transfer data
     devices: [Option<Hid>; MAX_DEVICES],
+    storage: Option<UsbStorage>,
 }
 
 static mut STATE: Option<Xhci> = None;
@@ -551,12 +590,188 @@ impl Xhci {
         }
     }
 
+    /// One bounded bulk TD. During runtime the synchronous consumer
+    /// also handles unrelated HID transfer events. The DMA page belongs
+    /// to this slot and is never freed or reused after a timeout.
+    /// Match bulk events exactly by TRB address, slot, and endpoint.
+    fn bulk(&mut self, slot: u8, dci: u8, ring: &mut Ring, page: u64, len: usize, input: bool, deadline: u64) -> Option<usize> {
+        if !self.dma_ok(page) || len == 0 || len > PAGE as usize || TICKS.load(Ordering::SeqCst) >= deadline {
+            return None;
+        }
+        let trb = ring.push([
+            page as u32,
+            (page >> 32) as u32,
+            len as u32,
+            (TRB_NORMAL << 10) | (1 << 5) | if input { 1 << 2 } else { 0 },
+        ]);
+        self.ring_doorbell(slot, dci as u32);
+        let end = (TICKS.load(Ordering::SeqCst) + 300).min(deadline);
+        while TICKS.load(Ordering::SeqCst) < end {
+            let Some(e) = self.next_event() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            if (e[3] >> 10) & 0x3f != EVT_TRANSFER {
+                continue;
+            }
+            if (e[3] >> 24) as u8 != slot {
+                // HID reports on OTHER slots keep arriving while the
+                // timer is unable to consume the ring. Handle the exact
+                // same path as normal polling, then continue waiting.
+                handle_hid_event(self, e);
+                continue;
+            }
+            if ((e[3] >> 16) & 0x1f) as u8 != dci
+                || (u64::from(e[0]) | (u64::from(e[1]) << 32)) != trb
+            {
+                serial::write(b"USB BOT unmatched transfer event\n");
+                return None;
+            }
+            let code = e[2] >> 24;
+            let remaining = (e[2] & 0x00ff_ffff) as usize;
+            if remaining > len || !(code == CODE_SUCCESS || (input && code == CODE_SHORT_PACKET)) {
+                serial::write(b"USB BOT bulk transfer failed, code=");
+                serial::num(code as u64);
+                serial::write(b"\n");
+                return None;
+            }
+            return Some(len - remaining);
+        }
+        serial::write(b"USB BOT transfer timed out\n");
+        None
+    }
+
+    /// A CBW OUT, the command's data IN, and the CSW IN. No write
+    /// CDB exists in mass::ReadCommand. Any inconsistent result fails
+    /// closed; no reset recovery or retries after transport errors.
+    fn bot_read(
+        &mut self, bot: &mut BotProbe, cmd: mass::ReadCommand, data: &mut [u8], deadline: u64,
+    ) -> Result<(), mass::StatusError> {
+        let len = cmd.data_len();
+        if data.len() != len {
+            return Err(mass::StatusError::Invalid);
+        }
+        let tag = bot.tag;
+        bot.tag = bot.tag.wrapping_add(1);
+        let cbw = cmd.cbw(tag);
+        unsafe {
+            ptr::copy_nonoverlapping(cbw.as_ptr(), bot.page as *mut u8, cbw.len())
+        };
+        if self.bulk(bot.slot, bot.out_dci, &mut bot.out_ring, bot.page, cbw.len(), false, deadline) != Some(cbw.len()) {
+            return Err(mass::StatusError::Invalid);
+        }
+        unsafe { ptr::write_bytes(bot.page as *mut u8, 0, len); }
+        let actual = self.bulk(bot.slot, bot.in_dci, &mut bot.in_ring, bot.page, len, true, deadline)
+            .ok_or(mass::StatusError::Invalid)?;
+        unsafe {
+            ptr::copy_nonoverlapping(bot.page as *const u8, data.as_mut_ptr(), actual);
+            ptr::write_bytes(bot.page as *mut u8, 0, mass::CSW_LEN);
+        }
+        let csw_len = self.bulk(bot.slot, bot.in_dci, &mut bot.in_ring, bot.page, mass::CSW_LEN, true, deadline)
+            .ok_or(mass::StatusError::Invalid)?;
+        let mut csw = [0; mass::CSW_LEN];
+        unsafe { ptr::copy_nonoverlapping(bot.page as *const u8, csw.as_mut_ptr(), csw_len) };
+        mass::check_csw(&csw[..csw_len], tag, len, actual)
+    }
+
     fn buffer_bytes(&self, n: usize) -> [u8; 512] {
         let mut out = [0u8; 512];
         let n = n.min(out.len());
         unsafe { ptr::copy_nonoverlapping(self.buffer as *const u8, out.as_mut_ptr(), n) };
         out
     }
+}
+
+struct BotProbe {
+    slot: u8,
+    in_dci: u8,
+    out_dci: u8,
+    in_ring: Ring,
+    out_ring: Ring,
+    page: u64,
+    tag: u32,
+}
+
+struct UsbStorage {
+    bot: BotProbe,
+    sectors: u64,
+    portsc: u64,
+}
+
+/// Configure a matching USB 2.0 device and prove the transport.
+/// Keep the verified slot only on success; no data is printed.
+fn probe_storage(
+    x: &mut Xhci, frames: &mut Frames, slot: u8, ctrl_ring: &mut Ring,
+    input_ctx: u64, device_ctx: u64, config_value: u8,
+    ep: u64, page: u64, interface: mass::BotInterface,
+) -> Option<(BotProbe, u64)> {
+    let out_ep = frames.alloc(1)?;
+    if !x.dma_ok(out_ep) {
+        return None;
+    }
+    if !x.control(slot, ctrl_ring, 0x00, 9, config_value as u16, 0, 0) {
+        return None;
+    }
+    let in_dci = interface.input.number * 2 + 1;
+    let out_dci = interface.output.number * 2;
+    let in_ring = Ring::new(ep);
+    let out_ring = Ring::new(out_ep);
+    unsafe { ptr::write_bytes(input_ctx as *mut u8, 0, PAGE as usize) };
+    let ctx = x.context;
+    put(input_ctx + 4, 1 | (1 << in_dci) | (1 << out_dci));
+    let slot_ctx = input_ctx + ctx;
+    for i in 0..8 {
+        put(slot_ctx + i * 4, word(device_ctx + i * 4));
+    }
+    let entries = u32::from(in_dci.max(out_dci));
+    put(slot_ctx, (word(slot_ctx) & !(0x1f << 27)) | (entries << 27));
+    // EP Type 6 = Bulk IN, 2 = Bulk OUT. Interval/max ESIT are zero;
+    // one USB 2.0 packet per burst. Contexts fit the allocated page.
+    for (dci, ring, packet, ty) in [
+        (in_dci, ep, interface.input.packet, 6u32),
+        (out_dci, out_ep, interface.output.packet, 2u32),
+    ] {
+        let ep_ctx = input_ctx + (1 + u64::from(dci)) * ctx;
+        put(ep_ctx + 4, (3 << 1) | (ty << 3) | (u32::from(packet) << 16));
+        put(ep_ctx + 8, ring as u32 | 1);
+        put(ep_ctx + 12, (ring >> 32) as u32);
+        put(ep_ctx + 16, u32::from(packet));
+    }
+    x.command([
+        input_ctx as u32,
+        (input_ctx >> 32) as u32,
+        0,
+        (TRB_CONFIGURE_ENDPOINT << 10) | ((slot as u32) << 24),
+    ])?;
+    let mut bot = BotProbe {
+        slot, in_dci, out_dci, in_ring, out_ring, page, tag: 1,
+    };
+    let deadline = TICKS.load(Ordering::SeqCst) + 1200;
+    let mut inquiry = [0; 36];
+    x.bot_read(&mut bot, mass::ReadCommand::Inquiry, &mut inquiry, deadline).ok()?;
+    if !mass::direct_access(&inquiry) {
+        serial::write(b"USB BOT LUN 0 is not a connected direct-access block device\n");
+        return None;
+    }
+    let mut capacity = [0; 8];
+    match x.bot_read(&mut bot, mass::ReadCommand::ReadCapacity10, &mut capacity, deadline) {
+        Ok(()) => {}
+        Err(mass::StatusError::CommandFailed) => {
+            // Consume a bounded sense response for unit attention,
+            // then retry capacity once. No retry on transport faults.
+            let mut sense = [0; 18];
+            x.bot_read(&mut bot, mass::ReadCommand::RequestSense, &mut sense, deadline).ok()?;
+            x.bot_read(&mut bot, mass::ReadCommand::ReadCapacity10, &mut capacity, deadline).ok()?;
+        }
+        _ => return None,
+    }
+    let Some(sectors) = mass::sectors_512(&capacity) else {
+        serial::write(b"USB BOT capacity unsupported (needs 512-byte sectors and RC10)\n");
+        return None;
+    };
+    let mut sector = [0; 512];
+    x.bot_read(&mut bot, mass::ReadCommand::ReadSector(0), &mut sector, deadline).ok()?;
+    Some((bot, sectors))
 }
 
 fn word(at: u64) -> u32 {
@@ -726,6 +941,31 @@ fn enumerate(x: &mut Xhci, frames: &mut Frames, port: usize) -> Option<Hid> {
         at += len;
     }
     let (Some(kind), Some((ep_num, packet, interval))) = (kind, endpoint) else {
+        if let Ok(Some(interface)) = mass::parse_bot(&config[..total], speed) {
+            STORAGE_DETECTED.fetch_add(1, Ordering::SeqCst);
+            serial::write(b"USB BOT mass storage detected, port=");
+            serial::num(port as u64 + 1);
+            serial::write(b" (probing LUN 0, read only)\n");
+            if x.storage.is_some() {
+                serial::write(b"USB BOT extra disk skipped: only one supported\n");
+                return fail(x);
+            }
+            if let Some((bot, sectors)) = probe_storage(
+                x, frames, slot, &mut ctrl_ring, input_ctx, device_ctx,
+                config_value, ep, report, interface,
+            ) {
+                STORAGE_READABLE.fetch_add(1, Ordering::SeqCst);
+                serial::write(b"USB BOT read-only probe passed: INQUIRY, READ CAPACITY(10), READ(10) LBA 0; sectors=");
+                serial::num(sectors);
+                serial::write(b" (read-only Files/Terminal access, not mounted)\n");
+                x.storage = Some(UsbStorage { bot, sectors, portsc });
+                STORAGE_AVAILABLE.store(true, Ordering::SeqCst);
+                return None; // keep storage slot, not a HID device
+            } else {
+                serial::write(b"USB BOT read-only probe did not complete; not mounted\n");
+            }
+            return fail(x);
+        }
         serial::write(b"USB device ");
         serial::num(vendor as u64);
         serial::write(b":");
@@ -887,6 +1127,7 @@ pub fn init(found: Option<Device>, frames: &mut Frames) {
         event_cycle: true,
         buffer,
         devices: [None; MAX_DEVICES],
+        storage: None,
     };
     if ![dcbaa, command, event, erst, buffer]
         .iter()
@@ -1031,6 +1272,10 @@ pub fn init(found: Option<Device>, frames: &mut Frames) {
     serial::num(KEYBOARDS.load(Ordering::SeqCst) as u64);
     serial::write(b" mice=");
     serial::num(MICE.load(Ordering::SeqCst) as u64);
+    serial::write(b" storage detected=");
+    serial::num(STORAGE_DETECTED.load(Ordering::SeqCst) as u64);
+    serial::write(b" read probe passed=");
+    serial::num(STORAGE_READABLE.load(Ordering::SeqCst) as u64);
     serial::write(b" (PS/2 still live)\n");
     unsafe { *ptr::addr_of_mut!(STATE) = Some(x) };
     LIVE.store(true, Ordering::SeqCst);
@@ -1214,20 +1459,11 @@ fn mouse_report(report: &[u8], qemu_mouse: bool) {
     );
 }
 
-/// Drain the event ring.  Called only from the timer interrupt, at
-/// 100 Hz; a device whose endpoint errors is dropped with a serial
-/// line rather than reset in a loop, and PS/2 carries on regardless.
-pub fn poll() {
-    if !LIVE.load(Ordering::SeqCst) {
-        return;
-    }
-    let Some(x) = (unsafe { &mut *ptr::addr_of_mut!(STATE) }).as_mut() else {
-        return;
-    };
-    for _ in 0..64 {
-        let Some(event) = x.next_event() else { break };
+/// Dispatch one HID event in either synchronous bulk reads or the
+/// timer. This function is never called concurrently on the same ring.
+fn handle_hid_event(x: &mut Xhci, event: [u32; 4]) {
         if (event[3] >> 10) & 0x3f != EVT_TRANSFER {
-            continue; // port status after boot: no hot-plug yet
+            return; // port status after boot: no hot-plug yet
         }
         let slot = (event[3] >> 24) as u8;
         let dci = ((event[3] >> 16) & 0x1f) as u8;
@@ -1238,7 +1474,7 @@ pub fn poll() {
             .iter()
             .position(|d| d.is_some_and(|d| d.slot == slot && d.dci == dci && d.pending))
         else {
-            continue;
+            return;
         };
         if !matches!(code, CODE_SUCCESS | CODE_SHORT_PACKET) {
             serial::write(b"USB HID endpoint error, code=");
@@ -1249,7 +1485,7 @@ pub fn poll() {
             if let Some(device) = &mut x.devices[index] {
                 device.pending = false;
             }
-            continue;
+            return;
         }
         let mut report = [0u8; 8];
         {
@@ -1263,5 +1499,123 @@ pub fn poll() {
             }
         }
         arm(x, index);
+}
+
+/// The timer acquires the guard without waiting. A runtime USB
+/// transaction leaves interrupts enabled, consumes the same ring,
+/// and dispatches HID events itself. There is no lock wait in IRQ.
+pub fn poll() {
+    if !LIVE.load(Ordering::SeqCst) {
+        return;
     }
+    let Some(_guard) = Busy::try_acquire() else { return; };
+    let Some(x) = (unsafe { &mut *ptr::addr_of_mut!(STATE) }).as_mut() else {
+        return;
+    };
+    for _ in 0..64 {
+        let Some(event) = x.next_event() else { break; };
+        handle_hid_event(x, event);
+    }
+}
+
+struct UsbReader<'a> {
+    x: &'a mut Xhci,
+    storage: &'a mut UsbStorage,
+    deadline: u64,
+    failed: bool,
+}
+impl fat::Reader for UsbReader<'_> {
+    fn sectors(&self) -> u64 { self.storage.sectors }
+    fn read_sector(&mut self, lba: u64, out: &mut [u8; fat::SECTOR]) -> Result<(), fat::Error> {
+        if self.failed || lba >= self.storage.sectors || lba > u32::MAX as u64 {
+            return Err("USB sector outside readable device");
+        }
+        // A disconnected or re-plugged port must never be treated as
+        // the old medium. The CSC bit was cleared at enumeration.
+        let port = self.x.reg(self.storage.portsc);
+        if port & 3 != 3 || port & (1 << 17) != 0 {
+            self.failed = true;
+            return Err("USB disconnected or changed; reboot to enumerate");
+        }
+        if TICKS.load(Ordering::SeqCst) >= self.deadline {
+            return Err("USB operation time limit reached");
+        }
+        if self.x.bot_read(
+            &mut self.storage.bot, mass::ReadCommand::ReadSector(lba as u32),
+            out, self.deadline,
+        ).is_err() {
+            // A command may still own its DMA page after a timeout.
+            // Quarantine this entire storage slot until reboot. No
+            // further writes to, or reuse of, its DMA page.
+            self.failed = true;
+            return Err("USB transfer failed; reboot to enumerate");
+        }
+        Ok(())
+    }
+}
+
+/// Only a runtime Terminal/Files call with IF on may enter this path. PIT
+/// ticks remain live (also while the scheduler switches tasks), so
+/// the operation deadline is real. The other disk abstraction is not
+/// involved; neither its IRQ-off lock nor write paths are entered.
+fn with_storage<T>(copy: bool, f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) -> Result<T, fat::Error>) -> Result<T, fat::Error> {
+    let flags: u64;
+    unsafe { core::arch::asm!("pushfq; pop {}", out(reg) flags, options(preserves_flags)); }
+    if flags & (1 << 9) == 0 { return Err("USB read requires interrupts on"); }
+    if !LIVE.load(Ordering::Acquire) { return Err("USB controller is not ready"); }
+    let _guard = Busy::try_acquire().ok_or("USB controller is busy")?;
+    let x = unsafe { &mut *ptr::addr_of_mut!(STATE) }.as_mut().ok_or("USB controller is not ready")?;
+    let mut storage = x.storage.take().ok_or("no read-only USB disk available")?;
+    let (result, failed) = {
+        let mut reader = UsbReader {
+            x, storage: &mut storage, deadline: TICKS.load(Ordering::SeqCst) + if copy { 6000 } else { 400 }, failed: false,
+        };
+        let result = if copy { f(&mut fat::Bounded::for_copy(&mut reader)) }
+            else { f(&mut fat::Bounded::new(&mut reader)) };
+        (result, reader.failed)
+    };
+    if failed {
+        STORAGE_AVAILABLE.store(false, Ordering::SeqCst);
+    } else {
+        x.storage = Some(storage);
+    }
+    result
+}
+
+pub fn list_storage() -> Result<fat::Listing, fat::Error> { list_storage_path(b"") }
+
+pub fn list_storage_path(path:&[u8]) -> Result<fat::Listing, fat::Error> {
+    with_storage(false, |r| {
+        let volume = fat::Volume::open(r)?;
+        let listing = volume.list_path(r,path)?;
+        serial::write(if path.is_empty() {b"USB FAT root listing passed (read only), entries="} else {b"USB FAT folder listing passed (read only), entries="});
+        serial::num(listing.count as u64);
+        serial::write(b"\n");
+        Ok(listing)
+    })
+}
+
+pub fn preview_storage(name: &[u8]) -> Result<fat::Preview, fat::Error> {
+    with_storage(false, |r| {
+        let volume = fat::Volume::open(r)?;
+        let data = volume.preview(r, name)?;
+        serial::write(b"USB FAT file preview read passed, bytes=");
+        serial::num(data.count as u64);
+        serial::write(b"\n");
+        Ok(data)
+    })
+}
+
+/// Explicit Files Copy >; unlike preview, allows one validated binary
+/// file up to 2 MiB. A failed read never reaches the destination writer.
+pub fn copy_storage(name:&[u8], expected:usize, out:&mut [u8])->Result<usize,fat::Error>{
+    if expected>fat::MAX_COPY || expected>out.len(){return Err("USB copy exceeds 2 MiB bound");}
+    with_storage(true, |r|{
+        let volume=fat::Volume::open(r)?;
+        let count=volume.copy_file(r,name,expected,out)?;
+        serial::write(b"USB FAT whole file read passed, bytes=");
+        serial::num(count as u64);
+        serial::write(b"\n");
+        Ok(count)
+    })
 }

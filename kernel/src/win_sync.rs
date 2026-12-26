@@ -273,19 +273,32 @@ fn sync_thread_exited(caller_index: usize) {
 #[derive(Clone, Copy, PartialEq)]
 enum WaitTarget {
     Thread(usize),
+    Child(usize, bool),
+    File(usize),
     Sync(usize),
     /// A change-notification watch (win_files.rs).
     Change(usize),
 }
 
-fn wait_target(state: &State, handle: u64) -> Option<WaitTarget> {
+fn wait_target(state: &State, handle: u64) -> Result<WaitTarget, u32> {
     if let Some(slot) = find_thread(state, handle) {
-        return Some(WaitTarget::Thread(slot));
+        return Ok(WaitTarget::Thread(slot));
+    }
+    for thread in [false, true] {
+        if let Some(record) = find_child(state, handle, thread) {
+            if !thread && state.children[record].process_access & PROCESS_SYNCHRONIZE == 0 {
+                return Err(ERROR_ACCESS_DENIED);
+            }
+            return Ok(WaitTarget::Child(record, thread));
+        }
     }
     if let Some(slot) = find_watch(state, handle) {
-        return Some(WaitTarget::Change(slot));
+        return Ok(WaitTarget::Change(slot));
     }
-    sync_object_of(state, handle).map(WaitTarget::Sync)
+    if let Some(slot) = find_file(state, handle).filter(|&slot| state.files[slot].overlapped) {
+        return Ok(WaitTarget::File(slot));
+    }
+    sync_object_of(state, handle).map(WaitTarget::Sync).ok_or(ERROR_INVALID_HANDLE)
 }
 
 /// Would acquiring this target succeed right now, given the
@@ -297,6 +310,12 @@ fn wait_ready(
 ) -> bool {
     match target {
         WaitTarget::Thread(slot) => !state.threads[slot].running,
+        WaitTarget::Child(record, thread) => {
+            let child = state.children[record];
+            (if thread { child.thread_exit } else { child.process_exit }).is_some()
+        }
+
+        WaitTarget::File(slot) => state.files[slot].io_signalled,
         WaitTarget::Change(slot) => {
             let watch = &state.watches[slot];
             watch.used
@@ -367,6 +386,11 @@ fn wait_acquire(target: WaitTarget) -> bool {
     }
 }
 
+fn same_object_wait(wait: WaitState, kind: u8, handles: &[u64], wait_all: bool, timeout: u32) -> bool {
+    wait.active && wait.kind == kind && wait.timeout == timeout && wait.wait_all == wait_all
+        && wait.handle_count == handles.len() && &wait.handles[..handles.len()] == handles
+}
+
 fn wait_deadline(
     state: &mut State,
     kind: u8,
@@ -384,10 +408,7 @@ fn wait_deadline(
     }
     let now = TICKS.load(Ordering::SeqCst);
     let wait = state.waits[me];
-    let same = wait.active && wait.kind == kind
-        && wait.timeout == timeout && wait.wait_all == wait_all
-        && wait.handle_count == handles.len()
-        && &wait.handles[..handles.len()] == handles;
+    let same = same_object_wait(wait, kind, handles, wait_all, timeout);
     if !same {
         let mut stored = [0u64; 16];
         stored[..handles.len()].copy_from_slice(handles);
@@ -401,6 +422,7 @@ fn wait_deadline(
             timeout,
             deadline: now + ticks_for(timeout).max(1),
             infinite: timeout == INFINITE,
+            ..NO_WAIT
         };
         return None;
     }
@@ -422,14 +444,15 @@ fn wait_for_objects(
     let mut targets = [WaitTarget::Thread(0); 16];
     for (i, &handle) in handles.iter().enumerate() {
         match wait_target(state, handle) {
-            Some(target) => targets[i] = target,
-            None => {
+            Ok(target) => targets[i] = target,
+            Err(error) => {
                 state.waits[me] = NO_WAIT;
-                return fail(state, ERROR_INVALID_HANDLE, WAIT_FAILED);
+                return fail(state, error, WAIT_FAILED);
             }
         }
     }
     let targets = &targets[..handles.len()];
+    let was_waiting = same_object_wait(state.waits[me], 3, handles, wait_all, timeout);
     if wait_all {
         let mut simulated = [(usize::MAX, 0i32, false); 16];
         let mut ready = true;
@@ -440,7 +463,7 @@ fn wait_for_objects(
             }
             simulated[i] = match target {
                 WaitTarget::Sync(object) => (object, 1, true),
-                WaitTarget::Thread(_) | WaitTarget::Change(_) => {
+                WaitTarget::Thread(_) | WaitTarget::Child(..) | WaitTarget::Change(_) | WaitTarget::File(_) => {
                     (usize::MAX, 0, false)
                 }
             };
@@ -450,6 +473,7 @@ fn wait_for_objects(
             for &target in targets {
                 abandoned |= wait_acquire(target);
             }
+            if was_waiting { tasks::object_wait_completed(); }
             state.waits[me] = NO_WAIT;
             state.last_error = 0;
             return if abandoned { WAIT_ABANDONED } else { 0 };
@@ -458,6 +482,7 @@ fn wait_for_objects(
         for (i, &target) in targets.iter().enumerate() {
             if wait_ready(state, target, &[]) {
                 let abandoned = wait_acquire(target);
+                if was_waiting { tasks::object_wait_completed(); }
                 state.waits[me] = NO_WAIT;
                 state.last_error = 0;
                 return i as u64
@@ -471,9 +496,92 @@ fn wait_for_objects(
     }
 }
 
+const WAIT_ADDRESS: u8 = 4;
+const ERROR_TIMEOUT: u32 = 1460;
+
+fn wait_on_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let me = caller();
+    let wait = state.waits[me];
+    let timeout = a[3] as u32;
+    let now = TICKS.load(Ordering::SeqCst);
+    if wait.active && wait.kind == WAIT_ADDRESS && wait.timeout == timeout
+        && wait.handles[..3] == a[..3]
+    {
+        if wait.address_signaled {
+            state.waits[me] = NO_WAIT;
+            return 1;
+        }
+        if !wait.infinite && now >= wait.deadline {
+            state.waits[me] = NO_WAIT;
+            return fail(state, ERROR_TIMEOUT, 0);
+        }
+        return RING3_WAIT;
+    }
+
+    state.waits[me] = NO_WAIT;
+    if !matches!(a[2], 1 | 2 | 4 | 8) {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let size = a[2] as usize;
+    let mut actual = [0u8; 8];
+    let mut expected = [0u8; 8];
+    if !copy_from_user(process, a[0], &mut actual[..size])
+        || !copy_from_user(process, a[1], &mut expected[..size])
+    {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if actual != expected {
+        return 1;
+    }
+    if timeout == 0 {
+        return fail(state, ERROR_TIMEOUT, 0);
+    }
+    let order = state.next_address_wait_order;
+    state.next_address_wait_order = order.wrapping_add(1);
+    let mut args = [0u64; 16];
+    args[..3].copy_from_slice(&a[..3]);
+    state.waits[me] = WaitState {
+        active: true,
+        kind: WAIT_ADDRESS,
+        handles: args,
+        timeout,
+        deadline: now.saturating_add(ticks_for(timeout)),
+        infinite: timeout == INFINITE,
+        address_wait_order: order,
+        ..NO_WAIT
+    };
+    RING3_WAIT
+}
+
+fn wake_by_address(state: &mut State, address: u64, all: bool) {
+    // This state belongs to one process. A numeric address in another
+    // process is unrelated; do not dereference the wake argument.
+    let now = TICKS.load(Ordering::SeqCst);
+    let eligible = |w: &WaitState| w.active && w.kind == WAIT_ADDRESS
+        && w.handles[0] == address && !w.address_signaled
+        && (w.infinite || now < w.deadline);
+    if all {
+        for wait in &mut state.waits {
+            if eligible(wait) { wait.address_signaled = true; }
+        }
+    } else {
+        let next = state.next_address_wait_order;
+        if let Some(wait) = state.waits.iter_mut().filter(|w| eligible(w))
+            .max_by_key(|w| next.wrapping_sub(w.address_wait_order))
+        {
+            wait.address_signaled = true;
+        }
+    }
+}
+
 fn sync_call(process: usize, state: &mut State, operation: u64,
              a: &[u64; 12]) -> u64 {
     match operation {
+        879 => wait_on_address(process, state, a),
+        880 | 881 => {
+            wake_by_address(state, a[0], operation == 881);
+            0 // Win32 void
+        }
         379 | 380 => {
             // CreateMutexA/W(security, initial owner, name)
             if a[0] != 0 {

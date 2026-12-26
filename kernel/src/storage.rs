@@ -41,6 +41,9 @@ mod write;
 pub use write::{
     copy_file, copy_folder, create_dir, delete_account, delete_file, delete_folder, file_size,
     flush_writes, folder_copy_check, folder_delete_check, folder_move_check, free_space, rename,
+    bounded_flowdata_space_geometry, flowdata_space_geometry, set_file_attributes,
+    archive_destination, archive_folder_entries, archive_target_free, ArchiveSource,
+    NO_ARCHIVE_SOURCE, read_archive_source, write_new_file, write_recording,
     store_install, store_remove, validate_new_name, trash_check, trash_delete, trash_empty, trash_file, trash_list,
     trash_restore, writable, write_account, write_at, write_file, write_screenshot, TrashItem,
     MAX_STREAM_FILE, MAX_TRASH, NO_TRASH_ITEM,
@@ -649,6 +652,9 @@ pub const MAX_LISTED: usize = 128;
 /// alias here rather than arriving truncated.
 pub const MAX_NAME: usize = 128;
 
+/// FAT HIDDEN, SYSTEM and ARCHIVE may be changed by the Win32 setter.
+pub const SETTABLE_FILE_ATTRIBUTES: u8 = 0x02 | 0x04 | 0x20;
+
 #[derive(Clone, Copy)]
 pub struct FileInfo {
     pub name: [u8; MAX_NAME],
@@ -661,6 +667,8 @@ pub struct FileInfo {
     pub short_len: usize,
     pub size: u32,
     pub directory: bool,
+    /// Raw attributes in the FAT short directory entry.
+    pub attributes: u8,
     /// FAT write date and time words, exactly as stored (0 when
     /// the disk says nothing); the Win32 layer converts a valid
     /// pair to a FILETIME and invents no date for an invalid one.
@@ -675,6 +683,7 @@ pub const NO_FILE: FileInfo = FileInfo {
     short_len: 0,
     size: 0,
     directory: false,
+    attributes: 0,
     modified_date: 0,
     modified_time: 0,
 };
@@ -775,10 +784,16 @@ pub(super) fn short_display(short: &[u8; 11], out: &mut [u8; 12]) -> usize {
     stem_len + 1 + ext_len
 }
 
+/// Identity of an open FLOWDATA entry while it remains in its directory.
+/// Long names and 8.3 aliases resolve to the same short directory entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileRangeId(u32, u32, [u8; 11]);
+
 #[derive(Clone, Copy)]
 struct Entry {
     info: FileInfo,
     cluster: u32,
+    location: (u32, u32), // directory cluster and byte offset of the short entry
     /// The short alias under any long name, so the writer's code
     /// guard cannot be talked past with a friendly display name.
     short: [u8; 11],
@@ -916,7 +931,13 @@ impl State {
     /// root entry must still be found by name (the DXRT round proved
     /// the old shape lost exactly that file).
     fn scan(&self, first: u32, visit: &mut dyn FnMut(Entry) -> bool) {
-        let mut cluster = Some(first);
+        let _ = self.scan_checked(first, visit);
+    }
+
+    /// Same directory decoder, with an explicit failure signal for
+    /// operations which promise an entire tree (not a partial listing).
+    fn scan_checked(&self, first: u32, visit: &mut dyn FnMut(Entry) -> bool) -> bool {
+        let mut cluster = first;
         // A long name in UTF-16 units, gathered last-piece-first
         // as FAT stores it and proved whole -- sequence order,
         // the last-piece flag, one checksum, the short entry's
@@ -928,10 +949,8 @@ impl State {
         let mut long_ok = false;
         // Bounded chain: a corrupt FAT must not spin the kernel.
         for _ in 0..4096 {
-            let Some(current) = cluster else { break };
-            if !self.read_cluster(current) {
-                break;
-            }
+            let current = cluster;
+            if !self.read_cluster(current) { return false; }
             let bytes = (self.fat.sectors_per_cluster * SECTOR) as usize;
             let mut ended = false;
             for at in (0..bytes).step_by(32) {
@@ -1051,21 +1070,25 @@ impl State {
                 }
                 info.size = le32(e, 28);
                 info.directory = attributes & 0x10 != 0;
+                info.attributes = attributes;
                 info.modified_time = le16(e, 22);
                 info.modified_date = le16(e, 24);
                 if !visit(Entry {
                     info,
                     cluster: ((le16(e, 20) as u32) << 16) | le16(e, 26) as u32,
+                    location: (current, at as u32),
                     short,
                 }) {
-                    return;
+                    return true; // visitor requested an early stop
                 }
             }
-            if ended {
-                break;
-            }
-            cluster = self.next_cluster(current);
+            if ended { return true; }
+            let Some(next) = self.fat_value(current) else { return false; };
+            if next >= 0x0fff_fff8 { return true; }
+            if next < 2 || next >= self.fat.clusters + 2 { return false; }
+            cluster = next;
         }
+        false // chain exceeded the directory scan bound
     }
 
     fn lookup(&self, path: &[u8]) -> Option<Entry> {
@@ -1234,11 +1257,27 @@ pub fn flowdata_mounted() -> bool {
 /// Used by the Win32 layer to return a real Windows error instead of
 /// guessing from a failed read.
 pub fn path_info(path: &[u8]) -> Option<(bool, u32)> {
+    let info = path_entry_info(path)?;
+    Some((info.directory, info.size))
+}
+
+/// The visible FAT name for a path looked up by either spelling.  This
+/// uses the same protected-root checks as every ordinary file read.
+pub fn path_entry_info(path: &[u8]) -> Option<FileInfo> {
     if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
         return None;
     }
-    let entry = unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?;
-    Some((entry.info.directory, entry.info.size))
+    Some(unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?.info)
+}
+
+pub fn file_range_id(path: &[u8]) -> Option<FileRangeId> {
+    if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
+        return None;
+    }
+    let state = unsafe { (*ptr::addr_of!(STATE)).as_ref()? };
+    let entry = state.lookup(path)?;
+    (state.fat.flowdata && !entry.info.directory)
+        .then_some(FileRangeId(entry.location.0, entry.location.1, entry.short))
 }
 
 /// List the root (empty path) or one subdirectory, straight off the
@@ -1879,6 +1918,7 @@ fn mount(disk: Disk, mut info: Info, require_flowdata: bool) -> Option<Info> {
         let mut entries = [Entry {
             info: NO_FILE,
             cluster: 0,
+            location: (0, 0),
             short: [b' '; 11],
         }; MAX_LISTED];
         let mut found = 0;

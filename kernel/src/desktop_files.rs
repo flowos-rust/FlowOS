@@ -1,6 +1,8 @@
 //! Files: tabs, two panes, instant search and a Space preview.
 //!
-//! Each pane sits on C: (FLOWDATA, writable) or D: (NTFS,
+//! USB is a separate, bounded read-only FAT browser with small text previews
+//! and an explicit single-file copy to C: (2 MiB, binary safe).
+//! Each other pane sits on C: (FLOWDATA, writable) or D: (NTFS,
 //! read-only, C:/D: chips in the pane header when an NTFS
 //! volume mounted; the D: title shows D:/... and the volume
 //! label at its root).  Nothing writes to D: -- edit, new,
@@ -34,7 +36,7 @@
 //! folder that filters on every keystroke (folders under it are not
 //! searched, and the field says so); sorting by name, size or type,
 //! either way, folders first; a Space preview for text, folder and
-//! ZIP contents and honest information for everything else;
+//! ZIP and POSIX ustar TAR/TAR.GZ contents, with honest refusal otherwise;
 //! and Copy and Move between the panes through the same guarded
 //! writer as the rest of the system.  Delete moves a file to the
 //! trash (storage_write.rs: numbered, metadata only, its old path
@@ -78,11 +80,13 @@
 //! real WM_DROPFILES when it asked with DragAcceptFiles (at most
 //! sixteen, sources proved again, protected places never), and
 //! moves no file; a program that never asked cancels in words.
-//! Preview, Edit, Rename, Run and Extract stay one-file doors and
+//! Create ZIP takes up to 16 file/folder records and writes one checked
+//! archive in the other pane; Preview, Edit, Rename, Run and Extract
+//! stay one-file doors and
 //! say so instead of quietly using the last row touched.
 //!
 //! The guards did not move for the new shape.  Writing is FLOWDATA
-//! only, inside its GPT partition, 64 KiB a file, new names
+//! only, inside its GPT partition, bounded by the guarded writer, new names
 //! plain 8.3 or long/Arabic LFN up to 128 bytes, no `.` or
 //! `..`, and EXE/EFI/DLL code and the
 //! account verifier are never copied, moved, renamed, deleted or
@@ -90,13 +94,27 @@
 //! replacing it, a folder tree holds at most 128 entries with no
 //! protected code inside (16 MiB copied), and a folder listing
 //! holds at most 128 entries.  The one
-//! archive shape is archive.rs's: stored and DEFLATE ZIP, every
+//! archive shape is archive.rs's: UTF-8 nested paths, stored and DEFLATE ZIP, now also
+//! created with bounded fixed-Huffman DEFLATE and stored fallback; every
 //! entry decompressed and CRC-checked whole before anything is
-//! written, paths and ZIP64 named as missing.
+//! written; unsafe paths, symlinks, passwords and ZIP64 are refused.
+//! External POSIX ustar .tar/.tar.gz/.tgz can also be previewed and
+//! extracted with the same path plan and guarded writer. The entire
+//! gzip member (if any) is checked into a separate bounded snapshot.
 
 use super::*;
 
 const ROW: i32 = 26;
+
+// A PDF read into the desktop's fixed snapshot is reused during navigation.
+// Only the single desktop task reads or mutates these buffers, and only
+// while opening/turning a preview. The buffer is never sent to a program.
+static mut PDF_PREVIEW_BYTES: [u8; pdf_preview::MAX_PDF] = [0; pdf_preview::MAX_PDF];
+static mut PDF_PREVIEW_CONTENT: [u8; pdf_preview::MAX_CONTENT] = [0; pdf_preview::MAX_CONTENT];
+// Fitted document pixels owned by the desktop task. Decoder scratch is
+// reused from the browser only while decoding; displayed RGB is separate.
+static mut PDF_PREVIEW_PIXELS: [u8; 1024 * 1024 * 3] = [0; 1024 * 1024 * 3];
+
 
 /// Rows one page holds, for C: and D: alike.  A folder of any
 /// size is read one sorted, searched page at a time
@@ -125,10 +143,41 @@ const FX_COPY_BIG: &str =
     "Copying off D: holds at most 32 MiB a file; that one is larger, nothing copied.";
 const FX_COPY_NAME: &str =
     "That name cannot be written on C: (long/Arabic up to 128 bytes is fine); nothing copied, nothing replaced.";
+const USB_DRIVE: u8 = 2;
+const FX_USB_RO: &str = "USB read-only: browse folders and preview small text files.";
+const FX_USB_PARTIAL: &str = "USB listing limited to 32 entries; more may exist.";
+const FX_USB_ERROR: &str = "USB folder could not be read; go Back or retry USB.";
+const FX_USB_DIR: &str = "Press Enter or double-click to browse this USB folder.";
+const FX_USB_PREVIEW: &str = "USB preview supports text files up to 2048 bytes.";
+const FX_USB_COPY: &str = "USB Copy > supports one file up to 2 MiB, into C: only.";
+const FX_USB_COPY_READ_ERROR: &str = "USB file read failed; nothing copied. Refresh USB or retry.";
+const FX_USB_COPIED: &str = "USB file copied to C: and verified; USB unchanged.";
+const FX_USB_COLLISION: &str = "USB copy destination exists or is protected; nothing replaced.";
+fn drive_name(drive: u8) -> &'static str {
+    match drive { 0 => "C:", 1 => "D:", _ => "USB" }
+}
+fn drive_visible(drive:u8) -> bool {
+    match drive { 0=>true, 1=>storage::ntfs_volume().is_some(), USB_DRIVE=>usb::status().storage_readable>0, _=>false }
+}
+fn drive_slots() -> usize {
+    usize::from(drive_visible(1)) + usize::from(drive_visible(USB_DRIVE)) + 1
+}
+fn drive_prefix(drive:u8) -> &'static [u8] {
+    match drive { 0=>b"C:/",1=>b"D:/",_=>b"USB:/" }
+}
 const FX_NO_NTFS: &str = "No NTFS volume is mounted, so there is no D: to show.";
 
 fn fx_status_ar(en: &str) -> Option<&'static str> {
     Some(match en {
+        FX_USB_RO => "USB للقراءة فقط: تصفح المجلدات ومعاينة النصوص الصغيرة.",
+        FX_USB_PARTIAL => "عرض USB محدود بـ 32 عنصراً؛ قد توجد عناصر أخرى.",
+        FX_USB_ERROR => "تعذرت قراءة مجلد USB؛ ارجع للخلف أو أعد المحاولة.",
+        FX_USB_DIR => "اضغط Enter أو انقر مرتين لتصفح مجلد USB.",
+        FX_USB_PREVIEW => "معاينة نصوص USB حتى 2048 بايت.",
+        FX_USB_COPY => "انسخ ملفاً واحداً حتى 2 ميجابايت من USB إلى C: فقط.",
+        FX_USB_COPY_READ_ERROR => "تعذرت قراءة ملف USB؛ لم يُنسخ شيء. حدّث USB أو أعد المحاولة.",
+        FX_USB_COPIED => "تم النسخ إلى C: والتحقق منه، دون تغيير USB.",
+        FX_USB_COLLISION => "وجهة النسخ موجودة أو محمية؛ لم يُستبدل شيء.",
         FX_RO => "القرص D: للقراءة فقط (NTFS): ما بينكتب ولا بيتنقل ولا بينحذف منه شي.",
         FX_RO_MOVE => "النقل من D: بيحذف المصدر وD: للقراءة فقط؛ انسخ إلى C: بدلاً من هيك.",
         FX_RO_PASTE => "ما في لصق داخل D: لأنه للقراءة فقط (NTFS). الصق بمجلد على C:.",
@@ -138,6 +187,50 @@ fn fx_status_ar(en: &str) -> Option<&'static str> {
         FX_COPY_BIG => "النسخ من D: حدّه 32 MiB للملف؛ هاد أكبر، وما اننسخ شي.",
         FX_COPY_NAME => "هالاسم ما بينكتب على C: (الطويل والعربي حتى 128 بايت تمام)؛ ما اننسخ ولا استُبدل شي.",
         FX_NO_NTFS => "ما في قرص NTFS مركّب، فما في D: ينعرض.",
+        "Select files or folders first; Create ZIP writes to the other pane." => "حدد ملفات أو مجلدات أولاً؛ الأرشيف يُحفظ في اللوحة الثانية.",
+        "ZIP refused: 1 to 16 records only" | "ZIP refused: folder exceeds the archive record limit" => "ZIP: الحد 16 ملفاً ومجلداً داخل الأرشيف.",
+        "ZIP refused: protected code, account files and folders are not archived" | "ZIP refused: protected entry or cut name" => "ZIP: كود النظام وملف الحساب والأسماء المقطوعة لا تُضاف.",
+        "ZIP refused: entry larger than 2 MiB" => "ZIP: أكبر ملف مسموح به حجمه 2 ميجابايت.",
+        "ZIP refused: unsafe, invalid or overlong UTF-8 path" => "ZIP: مسار غير آمن أو غير صالح أو طويل جداً.",
+        "ZIP refused: non-ASCII name is not marked UTF-8" => "ZIP: ترميز الاسم غير محدد UTF-8.",
+        "ZIP refused: duplicate or conflicting paths" | "ZIP refused: file and folder paths conflict" => "ZIP: مسارات الملفات مكررة أو متضاربة.",
+        "ZIP refused: more than 32 extraction paths" => "ZIP: الحد 32 مساراً لفك الضغط.",
+        "ZIP refused: links and special files are not supported" => "ZIP: الروابط والملفات الخاصة غير مدعومة.",
+        "ZIP refused: directory name, attributes or size disagree" => "ZIP: بيانات المجلد غير متطابقة.",
+        "ZIP refused: destination is protected; nothing written" => "ZIP: المجلد الهدف محمي، لم يُكتب شيء.",
+        "ZIP refused: a name already exists in the other pane; nothing written" => "ZIP: الاسم موجود مسبقاً، لم يُستبدل شيء.",
+        "ZIP refused: destination folder path is too long" => "ZIP: مسار المجلد الهدف طويل جداً.",
+        "Extraction stopped partway; the earlier entries are on the disk." => "توقف فك الضغط جزئياً؛ العناصر السابقة محفوظة على القرص.",
+        "ZIP refused: over 8 MiB decompressed together" => "ZIP: الحجم الإجمالي قبل الضغط أكثر من 8 ميجابايت.",
+        "ZIP refused: archive exceeds 512 KiB" => "ZIP: حجم الأرشيف أكثر من 512 كيلوبايت.",
+        "ZIP refused: archive names ARCHIVE through ARCHIVE9 are all taken" => "ZIP: أسماء الأرشيفات المتاحة مستخدمة، اختر مجلداً آخر.",
+        "ZIP refused: input file not found" => "ZIP: ملف المصدر غير موجود.",
+        "ZIP refused: input size changed or is out of bounds" => "ZIP: حجم ملف المصدر تغيّر أو تجاوز الحد.",
+        "ZIP refused: corrupt input cluster chain" => "ZIP: بيانات ملف المصدر تالفة.",
+        "ZIP refused: disk read failed" | "ZIP refused: short read, nothing used" => "ZIP: تعذرت قراءة ملف المصدر بالكامل.",
+        "ZIP written, but disk read-back failed; not verified" => "ZIP: تمت الكتابة لكن لم ينجح التحقق من القراءة.",
+        "ZIP created and verified in the other pane. Rename it if desired." => "تم إنشاء ZIP والتحقق منه في اللوحة الثانية. يمكنك إعادة تسميته.",
+        "ZIP extracted to the other pane and flushed." => "تم فك ضغط ZIP في اللوحة الثانية وحفظ الملفات.",
+        "Select a file first; Extract ZIP works on one file." => "حدد ملف ZIP واحداً أولاً لفك ضغطه.",
+        "Select one ZIP, TAR or TAR.GZ archive first." => "حدد أرشيف ZIP أو TAR أو TAR.GZ واحداً أولاً.",
+        "Archive refused: input larger than 512 KiB" => "الأرشيف: أكبر من 512 كيلوبايت.",
+        "Archive refused: disk read failed" | "Archive refused: short read, nothing used" => "تعذرت قراءة الأرشيف بالكامل.",
+        "Archive refused: destination is protected; nothing written" => "المجلد الهدف محمي، لم يُكتب شيء.",
+        "Archive refused: code and the account file are never extracted; nothing written" => "كود النظام وملف الحساب محميان، لم يُكتب شيء.",
+        "Archive refused: a name already exists in the other pane; nothing written" => "الاسم موجود مسبقاً، لم يُستبدل شيء.",
+        "Archive refused: more than 32 extraction paths" => "الحد 32 مساراً لفك الضغط.",
+        "Archive refused: file and folder paths conflict" => "مسارات الملفات والمجلدات متضاربة.",
+        "Archive refused: destination folder path is too long" => "مسار المجلد الهدف طويل جداً.",
+        "Archive refused: unsafe, invalid or overlong UTF-8 path" | "TAR refused: unsafe, invalid or overlong UTF-8 path" => "مسار غير آمن أو غير صالح أو طويل جداً.",
+        "TAR refused: malformed header, checksum, padding or end blocks" => "أرشيف TAR تالف أو غير صالح.",
+        "TAR refused: POSIX ustar only; extended formats unsupported" => "TAR: صيغة ustar فقط، الصيغ الممتدة غير مدعومة.",
+        "TAR refused: links, special files and extended records unsupported" => "TAR: الروابط والملفات الخاصة والصيغ الممتدة غير مدعومة.",
+        "TAR refused: duplicate or conflicting paths" => "TAR: مسارات الملفات مكررة أو متضاربة.",
+        "TAR refused: entry larger than 2 MiB" => "TAR: حد الملف 2 ميجابايت.",
+        "TAR refused: at most 16 header records" => "TAR: الحد 16 سجلاً.",
+        "TAR refused: expanded archive exceeds 2 MiB plus 32 KiB" | "TAR.GZ refused: damaged gzip or expanded archive exceeds 2 MiB plus 32 KiB" => "الأرشيف تالف أو يتجاوز حجم فك الضغط المسموح.",
+        "TAR extracted to the other pane and flushed." => "تم استخراج TAR وحفظ الملفات في اللوحة الثانية.",
+        "TAR.GZ extracted to the other pane and flushed." => "تم فك ضغط TAR.GZ وحفظ الملفات في اللوحة الثانية.",
         _ => return None,
     })
 }
@@ -229,7 +322,7 @@ fn fx_kind(name: &[u8], directory: bool) -> FxKind {
         FxKind::Text
     } else if is(&[b"EXE", b"DLL", b"EFI", b"BAT", b"CMD", b"MSI", b"COM"]) {
         FxKind::Program
-    } else if is(&[b"ZIP", b"RAR", b"7Z", b"TAR", b"GZ", b"BZ2", b"XZ"]) {
+    } else if is(&[b"ZIP", b"RAR", b"7Z", b"TAR", b"GZ", b"TGZ", b"BZ2", b"XZ"]) {
         FxKind::Archive
     } else if is(&[b"PDF"]) {
         FxKind::Pdf
@@ -393,7 +486,8 @@ fn files_visible(w: Window) -> usize {
 /// on that drive's root.
 fn drive_rect(w: Window, pane: usize, i: usize) -> (i32, i32, i32, i32) {
     let (px, py, pw, _) = pane_rect(w, pane);
-    (px + pw - 88 + i as i32 * 40, py + 9, 36, 22)
+    let slot = (0..i).filter(|&d| drive_visible(d as u8)).count() as i32;
+    (px + pw - (drive_slots() as i32 * 40 + 8) + slot * 40, py + 9, 36, 22)
 }
 
 /// Page bar buttons inside a pane's foot: 0 prev, 1 next.
@@ -426,7 +520,7 @@ fn paste_rect(w: Window) -> (i32, i32, i32, i32) {
 }
 
 /// Preview, Edit, New Folder, Rename, Delete, Copy, Move, then the
-/// one conditional place: Run program or Extract ZIP.
+/// one conditional place: Run program, Extract ZIP or Create ZIP.
 fn action_rect(w: Window, i: usize) -> (i32, i32, i32, i32) {
     const PLACES: [(i32, i32); 8] = [
         (16, 92),
@@ -451,9 +545,10 @@ fn preview_rect(w: Window) -> (i32, i32, i32, i32) {
     (w.x + (w.w - pw) / 2, w.y + 78, pw, ph)
 }
 
-fn preview_lines(w: Window) -> usize {
+fn preview_lines(w: Window, pdf_navigation: bool) -> usize {
     let (_, _, _, ph) = preview_rect(w);
-    (((ph - 128) / 20).max(1) as usize).min(24)
+    let footer = if pdf_navigation { 174 } else { 128 };
+    (((ph - footer) / 20).max(1) as usize).min(24)
 }
 
 /// The longest byte prefix that fits, without slicing a `str` a
@@ -490,26 +585,65 @@ fn archive_scratch() -> &'static mut [u8] {
     unsafe { &mut *ptr::addr_of_mut!(SCRATCH) }
 }
 
-/// Read and check one ZIP whole.  The buffers are static for the
+/// Extraction plans live off the UI stack. Like archive_scratch,
+/// callers hold the desktop's disk lock and never retain this across
+/// another archive operation.
+fn archive_plan_scratch() -> &'static mut [archive::PlanStep; archive::MAX_PLAN] {
+    static mut PLAN: [archive::PlanStep; archive::MAX_PLAN] = [archive::NO_STEP; archive::MAX_PLAN];
+    unsafe { &mut *ptr::addr_of_mut!(PLAN) }
+}
+
+/// Read and check one supported archive whole.  The buffers are static for the
 /// same reason the writer's copy buffer is: disk work runs with
 /// interrupts off in one task, and no UI stack should hold them.
 fn read_archive(
     path: &[u8],
 ) -> Result<(&'static [u8], [archive::Entry; archive::MAX_ENTRIES], usize), &'static str> {
     static mut BUFFER: [u8; archive::MAX_ARCHIVE] = [0; archive::MAX_ARCHIVE];
-    let size = storage::file_size(path).ok_or("ZIP refused: not a readable file")? as usize;
+    static mut TAR: [u8; archive::MAX_TAR_IMAGE] = [0; archive::MAX_TAR_IMAGE];
+    let kind = archive::Kind::from_name(path).ok_or("Archive refused: unsupported extension")?;
+    let size = storage::file_size(path).ok_or("Archive refused: not a readable file")? as usize;
     if size > archive::MAX_ARCHIVE {
-        return Err("ZIP refused: larger than 512 KiB");
+        return Err("Archive refused: input larger than 512 KiB");
     }
     let buffer = unsafe { &mut *ptr::addr_of_mut!(BUFFER) };
-    let read = storage::read_file(path, buffer).ok_or("ZIP refused: disk read failed")?;
+    let read = storage::read_file(path, buffer).ok_or("Archive refused: disk read failed")?;
     if read != size {
-        return Err("ZIP refused: short read, nothing used");
+        return Err("Archive refused: short read, nothing used");
     }
-    let bytes: &'static [u8] = unsafe { &(&*ptr::addr_of!(BUFFER))[..read] };
+    let input: &'static [u8] = unsafe { &(&*ptr::addr_of!(BUFFER))[..read] };
+    let bytes: &'static [u8] = if kind == archive::Kind::TarGzip {
+        let expanded = unsafe { &mut *ptr::addr_of_mut!(TAR) };
+        let len = browser::decode_gzip(input, expanded)
+            .map_err(|_| "TAR.GZ refused: damaged gzip or expanded archive exceeds 2 MiB plus 32 KiB")?;
+        &expanded[..len]
+    } else { input };
     let mut entries = [archive::NO_ENTRY; archive::MAX_ENTRIES];
-    let count = archive::parse(bytes, &mut entries, archive_scratch())?;
+    let count = if kind == archive::Kind::Zip {
+        archive::parse(bytes, &mut entries, archive_scratch())?
+    } else {
+        archive::parse_tar(bytes, &mut entries)?
+    };
+    archive::plan(&entries[..count], archive_plan_scratch())
+        .map_err(|msg| archive_error(kind, msg))?;
     Ok((bytes, entries, count))
+}
+
+/// The common extraction plan and guarded writer originally served ZIP.
+/// Preserve old ZIP diagnostics and accurately label shared refusals for TAR.
+fn archive_error(kind: archive::Kind, msg: &'static str) -> &'static str {
+    if kind == archive::Kind::Zip { return msg; }
+    match msg {
+        "ZIP refused: destination is protected; nothing written" => "Archive refused: destination is protected; nothing written",
+        "ZIP refused: code and the account file are never extracted; nothing written" =>
+            "Archive refused: code and the account file are never extracted; nothing written",
+        "ZIP refused: a name already exists in the other pane; nothing written" =>
+            "Archive refused: a name already exists in the other pane; nothing written",
+        "ZIP refused: more than 32 extraction paths" => "Archive refused: more than 32 extraction paths",
+        "ZIP refused: file and folder paths conflict" => "Archive refused: file and folder paths conflict",
+        "ZIP refused: destination folder path is too long" => "Archive refused: destination folder path is too long",
+        _ => msg,
+    }
 }
 
 impl Desktop {
@@ -620,7 +754,11 @@ impl Desktop {
     /// Refuse a write-shaped action on D: in the system language.
     /// True when refused; callers stop there, nothing half-done.
     fn fx_readonly_refused(&mut self, pane: usize) -> bool {
-        if self.fx_drive(pane) == 1 {
+        if self.fx_drive(pane) == USB_DRIVE {
+            self.files_status = FX_USB_RO;
+            serial::write(b"files: USB read-only refusal\n");
+            true
+        } else if self.fx_drive(pane) != 0 {
             self.files_status = FX_RO;
             serial::write(b"files: D: read-only refusal\n");
             true
@@ -707,7 +845,37 @@ impl Desktop {
         // on its real last page instead of an empty lie.
         loop {
             let meta = self.fx_meta(pane);
-            let (written, total) = if meta.drive == 1 {
+            let (written, total) = if meta.drive == USB_DRIVE {
+                match usb::list_storage_path(&meta.path[..meta.path_len]) {
+                    Ok(list) => {
+                        self.files_status = if list.truncated { FX_USB_PARTIAL } else { FX_USB_RO };
+                        let mut n = 0;
+                        let needle = &meta.query[..meta.query_len];
+                        for e in &list.entries[..list.count] {
+                            let name = &e.name[..e.name_len];
+                            if !needle.is_empty() && !name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle)) { continue; }
+                            let mut row = NO_FX_ENTRY;
+                            row.name[..name.len()].copy_from_slice(name);
+                            row.name_len = name.len();
+                            row.size = e.size as u64;
+                            row.directory = e.directory;
+                            self.fx_entries[pane][n] = row;
+                            n += 1;
+                        }
+                        self.fx_entries[pane][..n].sort_unstable_by(|a,b| {
+                            let an = &a.name[..a.name_len]; let bn = &b.name[..b.name_len];
+                            let order = match meta.sort {
+                                1 => a.size.cmp(&b.size),
+                                2 => extension(an).cmp(extension(bn)),
+                                _ => an.cmp(bn),
+                            }.then_with(|| an.cmp(bn));
+                            b.directory.cmp(&a.directory).then(if meta.desc { order.reverse() } else { order })
+                        });
+                        (n,n)
+                    }
+                    Err(_) => { self.files_status = FX_USB_ERROR; (0,0) }
+                }
+            } else if meta.drive == 1 {
                 let mut page = [storage::NO_NTFS_ENTRY; FX_PAGE];
                 let got = disk(|| {
                     storage::ntfs_list_dir_sorted_page(
@@ -851,7 +1019,7 @@ impl Desktop {
         serial::write(b"files: page pane=");
         serial::num(pane as u64);
         serial::write(b" drive=");
-        serial::write(if meta.drive == 1 { b"D" } else { b"C" });
+        serial::write(match meta.drive { 0 => b"C", 1 => b"D", _ => b"USB" });
         serial::write(b" page=");
         serial::num((next + 1) as u64);
         serial::write(b"/");
@@ -864,8 +1032,8 @@ impl Desktop {
     /// Switch the focused pane to a drive's root: C: FLOWDATA or
     /// D: NTFS (read-only, volume label in the pane title).
     fn fx_go_drive(&mut self, pane: usize, drive: u8) {
-        if drive == 1 && storage::ntfs_volume().is_none() {
-            self.files_status = FX_NO_NTFS;
+        if !drive_visible(drive) {
+            self.files_status = if drive == USB_DRIVE { FX_USB_ERROR } else { FX_NO_NTFS };
             return;
         }
         let meta = &mut self.fx_tabs[self.fx_tab].panes[pane];
@@ -880,7 +1048,9 @@ impl Desktop {
         self.rename_open = false;
         self.fx_preview_open = false;
         self.fx_last_click = None;
-        self.files_status = if drive == 1 { FX_RO } else { "" };
+        if drive != USB_DRIVE {
+            self.files_status = if drive == 1 { FX_RO } else { "" };
+        }
         self.fx_log_panes(b"drive switched;");
     }
 
@@ -910,7 +1080,7 @@ impl Desktop {
         for pane in 0..2 {
             let meta = self.fx_meta(pane);
             serial::write(if pane == 0 { b" left=" } else { b" right=" });
-            serial::write(if meta.drive == 1 { b"D:/" } else { b"C:/" });
+            serial::write(drive_prefix(meta.drive));
             serial::write(&meta.path[..meta.path_len]);
             serial::write(b" (");
             serial::num(self.fx_counts[pane] as u64);
@@ -978,6 +1148,8 @@ impl Desktop {
                 return;
             }
             self.fx_go(pane, &out[..n]);
+        } else if self.fx_drive(pane) == USB_DRIVE {
+            self.fx_open_preview();
         } else if self.fx_drive(pane) == 1 {
             // D: files open as a preview (text/picture information
             // read off NTFS); programs never run off D:, and
@@ -1095,18 +1267,18 @@ impl Desktop {
             .is_some_and(|e| !e.directory && has_extension(&e.name[..e.name_len], b"EXE"))
     }
 
-    fn fx_selected_is_zip(&self) -> bool {
+    fn fx_selected_is_archive(&self) -> bool {
         self.fx_drive(self.fx_active()) == 0
-            && self.fx_marked_count(self.fx_active()) <= 1
+            && self.fx_marked_count(self.fx_active()) == 1
             && self.fx_selected(self.fx_active())
-            .is_some_and(|e| !e.directory && has_extension(&e.name[..e.name_len], b"ZIP"))
+            .is_some_and(|e| !e.directory && archive::Kind::from_name(&e.name[..e.name_len]).is_some())
     }
 
     /// The focused selection as a FLOWDATA path, for the EXE
     /// loader.  A D: row never reaches the loader.
     pub(super) fn fx_selected_path(&self, out: &mut [u8; 96]) -> Option<usize> {
         let pane = self.fx_active();
-        if self.fx_drive(pane) == 1 {
+        if self.fx_drive(pane) != 0 {
             return None;
         }
         let entry = self.fx_selected(pane)?;
@@ -1128,6 +1300,126 @@ impl Desktop {
         let mut len = 0;
         append_bytes(&mut self.preview, &mut len, bytes);
         self.preview_len = len;
+    }
+
+    /// Render a requested page from the snapshot, not a changing disk.
+    /// The document tree and count are independently validated each time.
+    fn fx_pdf_render(&mut self, page:usize) {
+        self.preview_scroll = 0;
+        self.preview_len = 0;
+        self.fx_pdf_image_dims = (0, 0);
+        self.fx_preview_note = "Text only; general PDF rendering and editing unavailable.";
+        let data = unsafe { &*core::ptr::addr_of!(PDF_PREVIEW_BYTES) };
+        let content = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_CONTENT) };
+        let Some(data) = data.get(..self.fx_preview_size as usize) else {
+            self.fx_pdf_count = 0;
+            self.fx_preview_text(b"PDF preview: file size invalid.\n");
+            return;
+        };
+        // Strict scanned-page path: only a validated, single full-page
+        // JPEG with no competing drawing or annotations. Never display
+        // partly decoded or mismatched pixels on decoder refusal.
+        if let Ok(result) = pdf_preview::page_jpeg(data, page, content) {
+            if let Ok(image) = result.image {
+                self.fx_pdf_count = result.count;
+                self.fx_pdf_at = page;
+                let scratch = unsafe { &mut *core::ptr::addr_of_mut!(BR_PNG) };
+                let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_PIXELS) };
+                match browser::decode_document_jpeg(image.bytes, scratch, pixels, 1024, 1024) {
+                    Ok((sw, sh, dw, dh)) if (sw, sh) == (image.width, image.height) => {
+                        self.fx_pdf_image_dims = (dw, dh);
+                        self.fx_preview_note = "JPEG page (read-only). F: fit page / width; scroll to read.";
+                        serial::write(b"files: PDF JPEG page ");
+                        serial::num((page + 1) as u64);
+                        serial::write(b"/");
+                        serial::num(result.count as u64);
+                        serial::write(b" source="); serial::num(sw as u64);
+                        serial::write(b"x"); serial::num(sh as u64);
+                        serial::write(b" fitted="); serial::num(dw as u64);
+                        serial::write(b"x"); serial::num(dh as u64);
+                        serial::write(b"\n");
+                    }
+                    Ok(_) => self.fx_preview_text(b"PDF JPEG dimensions did not match. Image refused.\n"),
+                    Err(why) => self.fx_preview_text(why.as_bytes()),
+                }
+                return;
+            }
+        }
+        // Strict vector-only rendering. All content operators must be
+        // understood before presenting pixels; unsupported pages fall back
+        // to the existing labelled text extraction mode.
+        let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_PIXELS) };
+        if let Ok(result) = pdf_preview::page_vector(data,page,content,pixels) {
+            if let Ok((dw,dh)) = result.dimensions {
+                self.fx_pdf_image_dims=(dw,dh);
+                self.fx_pdf_count=result.count;
+                self.fx_pdf_at=page;
+                self.fx_preview_note="Vector page (filled and stroked paths, read-only). F: fit page / width.";
+                serial::write(b"files: PDF vector page ");
+                serial::num((page+1) as u64); serial::write(b"/");
+                serial::num(result.count as u64); serial::write(b" fitted=");
+                serial::num(dw as u64);serial::write(b"x"); serial::num(dh as u64);
+                serial::write(b"\n");
+                return;
+            }
+        }
+        let heading = b"PDF text operators (ASCII only)\n\n";
+        self.preview[..heading.len()].copy_from_slice(heading);
+        match pdf_preview::page_text(data,page,content,&mut self.preview[heading.len()..]) {
+            Ok(result) => {
+                self.fx_pdf_count = result.count;
+                self.fx_pdf_at = page;
+                match result.text_len {
+                    Ok(0) => self.fx_preview_text(b"No supported text operators on this page.\nScanned or non-ASCII PDFs need a full PDF renderer.\n"),
+                    Ok(len) => self.preview_len = heading.len() + len,
+                    Err(why) => self.fx_preview_text(why.as_bytes()),
+                }
+                serial::write(b"files: PDF page ");
+                serial::num((page+1) as u64);
+                serial::write(b"/");
+                serial::num(result.count as u64);
+                serial::write(b" shown=");
+                serial::num(self.preview_len as u64);
+                serial::write(b"\n");
+            }
+            Err(why) => {
+                self.fx_pdf_count = 0;
+                self.fx_pdf_at = 0;
+                self.fx_preview_text(why.as_bytes());
+            }
+        }
+    }
+
+    fn fx_pdf_image_layout(&self, w: Window) -> Option<(i32,i32,i32,i32,i32,i32)> {
+        let (sw,sh) = self.fx_pdf_image_dims;
+        if sw == 0 || sh == 0 { return None; }
+        let (x,y,pw,ph) = preview_rect(w);
+        let (vw,vh) = ((pw-76).max(1),(ph-174).max(1));
+        let mut dw = (sw as i32).min(vw).max(1);
+        let mut dh = ((sh * dw as usize / sw).max(1)) as i32;
+        if !self.fx_pdf_fit_width && dh > vh {
+            dh = vh; dw = (sw * dh as usize / sh).max(1) as i32;
+        }
+        Some((x+24,y+92,vw,vh,dw,dh))
+    }
+
+    fn fx_pdf_image_toggle(&mut self) {
+        if self.fx_pdf_image_dims.0 > 0 {
+            self.fx_pdf_fit_width = !self.fx_pdf_fit_width;
+            self.preview_scroll = 0;
+        }
+    }
+
+    fn fx_pdf_step(&mut self, direction: i32) {
+        if self.fx_pdf_count == 0 { return }
+        let next = if direction < 0 {
+            self.fx_pdf_at.saturating_sub(1)
+        } else {
+            self.fx_pdf_at.saturating_add(1).min(self.fx_pdf_count - 1)
+        };
+        if next != self.fx_pdf_at {
+            self.fx_pdf_render(next);
+        }
     }
 
     /// One preview, read off the disk at the moment Space is pressed:
@@ -1154,12 +1446,41 @@ impl Desktop {
         self.fx_preview_dir = entry.directory;
         self.fx_preview_drive = self.fx_drive(pane);
         self.fx_preview_note = "";
+        self.fx_pdf_at = 0;
+        self.fx_pdf_count = 0;
+        self.fx_pdf_image_dims = (0, 0);
+        self.fx_pdf_fit_width = false;
         self.preview_scroll = 0;
         self.preview_len = 0;
         let mut out = [0u8; 384];
         let n = self.fx_path(pane, &entry.name[..entry.name_len], &mut out);
         let name = &entry.name[..entry.name_len];
 
+        if self.fx_preview_drive == USB_DRIVE {
+            self.fx_preview_note = FX_USB_PREVIEW;
+            if entry.directory {
+                self.fx_preview_text(FX_USB_DIR.as_bytes());
+            } else if matches!(fx_kind(name, false), FxKind::Text) && entry.size <= 2048 {
+                match usb::preview_storage(&out[..n]) {
+                    Ok(data) if data.count as u64 == entry.size => {
+                        // USB contents are untrusted: never execute or parse rich formats.
+                        // Keep only printable ASCII, tabs and line endings.
+                        for &b in &data.bytes[..data.count] {
+                            self.preview[self.preview_len] = match b {
+                                0x20..=0x7e | b'\n' | b'\r' | b'\t' => b,
+                                _ => b'.',
+                            };
+                            self.preview_len += 1;
+                        }
+                        if self.preview_len == 0 { self.fx_preview_text(b"(empty file)"); }
+                        serial::write(b"files: USB preview passed\n");
+                    }
+                    _ => self.fx_preview_text(FX_USB_ERROR.as_bytes()),
+                }
+            } else { self.fx_preview_text(FX_USB_PREVIEW.as_bytes()); }
+            self.fx_preview_open = true;
+            return;
+        }
         if entry.directory {
             // One page of the folder, either drive, with the
             // exact total named when the page is not the whole.
@@ -1218,21 +1539,35 @@ impl Desktop {
             }
             self.fx_preview_text(&text[..len]);
             self.fx_preview_note = "Enter or a double click opens it.";
-        } else if has_extension(name, b"ZIP") && self.fx_preview_drive == 1 {
+        } else if archive::Kind::from_name(name).is_some() && self.fx_preview_drive == 1 {
             self.fx_preview_text(
-                b"A ZIP on D:. Previewing or extracting it here is not\nclaimed; copy it to C: first (long/Arabic name, up to 32 MiB),\nthen Extract ZIP works there. Nothing was read as a ZIP.\n",
+                b"An archive on D:. Copy it to C: first to preview or extract.\nNo archive data was read.\n",
             );
             self.fx_preview_note = "D: is read-only; Copy goes to the other pane.";
-        } else if has_extension(name, b"ZIP") {
+        } else if let Some(kind) = archive::Kind::from_name(name) {
             match disk(|| read_archive(&out[..n])) {
                 Ok((_, entries, count)) => {
-                    let mut text = [0u8; 1024];
+                    let mut text = [0u8; 4096];
                     let mut len = 0;
-                    append_bytes(&mut text, &mut len, b"ZIP, checked whole: ");
+                    append_bytes(&mut text, &mut len, kind.label());
+                    append_bytes(&mut text, &mut len, b", checked whole: ");
                     append_num(&mut text, &mut len, count as u64);
-                    append_bytes(&mut text, &mut len, b" files, every CRC-32 matching\n\n");
-                    for e in &entries[..count] {
+                    append_bytes(&mut text, &mut len, match kind {
+                        archive::Kind::Zip => b" records, every CRC-32 matching\n\n".as_slice(),
+                        archive::Kind::Tar => b" records, header checksums match (no data CRC)\n\n".as_slice(),
+                        archive::Kind::TarGzip => b" records, gzip CRC and TAR headers match\n\n".as_slice(),
+                    });
+                    for (i, e) in entries[..count].iter().enumerate() {
+                        // Never cut a UTF-8 name or silently omit a row.
+                        if len + e.name_len + 80 > text.len() {
+                            append_bytes(&mut text, &mut len, b"... remaining records: ");
+                            append_num(&mut text, &mut len, (count - i) as u64);
+                            append_bytes(&mut text, &mut len, b"\n");
+                            break;
+                        }
+                        if e.directory { append_bytes(&mut text, &mut len, b"[folder] "); }
                         append_bytes(&mut text, &mut len, &e.name[..e.name_len]);
+                        if e.directory { append_bytes(&mut text, &mut len, b"\n"); continue; }
                         append_bytes(&mut text, &mut len, b"  ");
                         append_num(&mut text, &mut len, e.size as u64);
                         append_bytes(&mut text, &mut len,
@@ -1244,13 +1579,34 @@ impl Desktop {
                     }
                     self.fx_preview_text(&text[..len]);
                     self.fx_preview_note =
-                        "Extract ZIP writes these to the other pane, never over a name.";
+                        if kind == archive::Kind::Zip { "Extract ZIP writes these to the other pane, never over a name." }
+                        else { "Extract TAR writes these to the other pane, never over a name." };
                 }
                 Err(why) => {
                     self.fx_preview_text(why.as_bytes());
                     self.fx_preview_note = "Nothing was extracted.";
                 }
             }
+        } else if has_extension(name, b"PDF") {
+            // Snapshot exactly the named bounded file; navigation never
+            // reads a different row or silently follows changes on disk.
+            if entry.size > pdf_preview::MAX_PDF as u64 {
+                self.fx_preview_text(b"PDF preview: files up to 2 MiB only.\n");
+            } else {
+                let file = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_BYTES) };
+                let data = &mut file[..entry.size as usize];
+                let got = if self.fx_preview_drive == 1 {
+                    disk(|| storage::ntfs_read_at(&out[..n], 0, data))
+                } else {
+                    disk(|| storage::read_file(&out[..n], data))
+                };
+                if got != Some(data.len()) {
+                    self.fx_preview_text(b"PDF preview: disk read incomplete; no text claimed.\n");
+                } else {
+                    self.fx_pdf_render(0);
+                }
+            }
+            if self.fx_pdf_image_dims.0 == 0 { self.fx_preview_note = "Text only; general PDF rendering and editing unavailable."; }
         } else if has_extension(name, b"EXE")
             || has_extension(name, b"EFI")
             || has_extension(name, b"DLL")
@@ -1436,6 +1792,16 @@ impl Desktop {
             return;
         }
         let (a, b) = (self.fx_meta(pane), self.fx_meta(other));
+        if a.drive == USB_DRIVE && b.drive == 0 && !moving && count == 1 {
+            let entry=self.fx_entries[pane][rows[0]];
+            self.fx_copy_usb(a,b,entry);
+            return;
+        }
+        if a.drive == USB_DRIVE || b.drive == USB_DRIVE {
+            self.files_status = FX_USB_COPY;
+            serial::write(b"files: USB transfer refused\n");
+            return;
+        }
         if b.drive == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: transfer into D: refused, read-only\n");
@@ -1481,6 +1847,68 @@ impl Desktop {
             moving,
             0,
         );
+    }
+
+    /// Explicit Copy > only, one file up to 2 MiB. Re-resolve the
+    /// source path on USB with IRQs enabled, fully read before the
+    /// guarded FLOWDATA writer is entered. Never pass the USB path
+    /// to the C: writer. Its NewFile door rejects aliases and any
+    /// existing filename under the same lock as the write.
+    fn fx_copy_usb(&mut self, source:PaneMeta, dest:PaneMeta, entry:FxEntry) {
+        if source.drive!=USB_DRIVE || dest.drive!=0 || entry.directory || entry.truncated
+            || entry.size>usb::fat::MAX_COPY as u64 || Self::fx_protected(&entry) {
+            self.files_status=FX_USB_COPY;
+            serial::write(b"files: USB copy limited to one unprotected file up to 2 MiB\n");
+            return;
+        }
+        let name=&entry.name[..entry.name_len];
+        let mut src=[0u8;384]; let mut dst=[0u8;384];
+        let ns=Self::fx_join(&source.path[..source.path_len],name,&mut src);
+        let nd=Self::fx_join(&dest.path[..dest.path_len],name,&mut dst);
+        if ns==usize::MAX || nd==usize::MAX {self.files_status=FX_PATH_LONG; return;}
+        if disk(||storage::archive_destination(&dest.path[..dest.path_len])
+            .and_then(|()|storage::archive_target_free(&dst[..nd]))).is_err() {
+            self.files_status=FX_USB_COLLISION;
+            serial::write(b"files: USB copy destination refused\n");
+            return;
+        }
+        // Only the desktop task owns these buffers. Fully validate the
+        // source with interrupts enabled before entering the disk lock.
+        static mut DATA:[u8;usb::fat::MAX_COPY]=[0;usb::fat::MAX_COPY];
+        static mut CHECK:[u8;64*1024]=[0;64*1024];
+        let data=unsafe{&mut *ptr::addr_of_mut!(DATA)};
+        let count=match usb::copy_storage(&src[..ns],entry.size as usize,data) {
+            Ok(n) if n as u64==entry.size=>n,
+            _=>{self.files_status=FX_USB_COPY_READ_ERROR;serial::write(b"files: USB copy read refused\n");return;}
+        };
+        let result=disk(||->Result<(),&'static str>{
+            storage::archive_destination(&dest.path[..dest.path_len])?;
+            storage::archive_target_free(&dst[..nd])?;
+            storage::write_new_file(&dst[..nd],&data[..count])?;
+            let check=unsafe{&mut *ptr::addr_of_mut!(CHECK)};
+            // Zero-length files still need an existing entry.
+            if storage::path_info(&dst[..nd])!=Some((false,count as u32)) {
+                return Err("USB copy written but read-back was not verified.");
+            }
+            // Keep the whole source snapshot for the guarded new-file
+            // writer, but verify the destination in bounded 64 KiB
+            // windows rather than allocating a second 2 MiB buffer.
+            let mut at=0usize;
+            while at<count {
+                let n=(count-at).min(check.len());
+                if storage::read_file_at(&dst[..nd],at,&mut check[..n])!=Some(n)
+                    || check[..n]!=data[at..at+n] {
+                    return Err("USB copy written but read-back was not verified.");
+                }
+                at+=n;
+            }
+            Ok(())
+        });
+        self.refresh_files();
+        self.files_status=match result{
+            Ok(())=>{serial::write(b"files: USB copied to C and verified, bytes=");serial::num(count as u64);serial::write(b"\n");FX_USB_COPIED}
+            Err(why)=>why,
+        };
     }
 
     /// Copy files and whole folders off D: (NTFS, read-only)
@@ -2072,6 +2500,7 @@ impl Desktop {
             return;
         }
         let meta = self.fx_meta(pane);
+        if meta.drive == USB_DRIVE { self.files_status = FX_USB_RO; serial::write(b"files: USB clipboard refused\n"); return; }
         if meta.drive == 1 && cut {
             self.files_status = FX_RO_MOVE;
             serial::write(b"files: cut off D: refused, read-only\n");
@@ -2177,6 +2606,7 @@ impl Desktop {
     /// the file clipboard since they were copied -- the program's
     /// own CF_HDROP list is what pastes, below.
     pub(super) fn fx_paste(&mut self) {
+        if self.fx_drive(self.fx_active()) == USB_DRIVE { self.files_status = FX_USB_RO; serial::write(b"files: USB paste refused\n"); return; }
         if self.fx_drive(self.fx_active()) == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: paste into D: refused, read-only\n");
@@ -2211,6 +2641,7 @@ impl Desktop {
         let waiting = self.fx_clip;
         let count = self.fx_clip_count;
         let cut = self.fx_clip_cut;
+        if self.fx_clip_drive == USB_DRIVE { self.files_status=FX_USB_RO; return; }
         if self.fx_clip_drive == 1 {
             // A D: copy pastes into this C: folder through the
             // same checked NTFS copy as the Copy button; it
@@ -2282,6 +2713,7 @@ impl Desktop {
             return false;
         }
         let meta = self.fx_meta(self.fx_active());
+        if meta.drive == USB_DRIVE { self.files_status = FX_USB_RO; return true; }
         if meta.drive == 1 {
             self.files_status = FX_RO_PASTE;
             return true;
@@ -2407,6 +2839,12 @@ impl Desktop {
         let Some((pane, entry, sx, sy, active, held, marked)) = self.fx_drag else {
             return;
         };
+        if self.fx_drive(pane) == USB_DRIVE && ((x-sx).abs()>=6 || (y-sy).abs()>=6) {
+            self.fx_drag=None;
+            self.fx_last_click=None;
+            self.files_status=FX_USB_RO;
+            return;
+        }
         if !active && ((x - sx).abs() >= 6 || (y - sy).abs() >= 6) {
             self.fx_drag = Some((pane, entry, sx, sy, true, held, marked));
             self.ole_begin_failed = false;
@@ -2446,6 +2884,7 @@ impl Desktop {
             return None;
         }
         let meta = self.fx_meta(pane);
+        if meta.drive == USB_DRIVE { self.files_status=FX_USB_RO; return None; }
         if meta.drive == 1 {
             self.files_status =
                 "A program drop names FLOWDATA paths; D: rows copy to C: first, nothing was sent.";
@@ -3020,6 +3459,7 @@ impl Desktop {
         if count == 0 {
             return;
         }
+        if self.fx_drive(pane)==USB_DRIVE { self.files_status=FX_USB_RO; return; }
         if self.fx_drop_on_program(pane, &rows[..count], x, y) {
             return;
         }
@@ -3043,6 +3483,7 @@ impl Desktop {
             serial::write(b"files: drop D: rows on trash refused, read-only\n");
             return;
         }
+        if !trash && self.fx_drive(dest_pane) == USB_DRIVE { self.files_status=FX_USB_RO; return; }
         if !trash && self.fx_drive(dest_pane) == 1 {
             self.files_status = FX_RO_PASTE;
             serial::write(b"files: drop into D: refused, read-only\n");
@@ -3222,92 +3663,260 @@ impl Desktop {
         );
     }
 
-    /// Extract one checked ZIP into the other pane.  The
-    /// archive is checked whole first (archive.rs), then every
-    /// target name is checked free and writable before the first
-    /// byte moves, so a refusal writes nothing.  There is no
-    /// journal under FAT32: a disk failure halfway through the
-    /// writes themselves can leave the earlier files, and the
-    /// status says that instead of claiming all-or-nothing.
-    fn fx_extract(&mut self) {
+    /// Build one interoperable ZIP in RAM, validate it with our own
+    /// reader (including every CRC), then create a fresh file in the
+    /// other pane. No disk name is touched until all input is read and
+    /// checked. The entire disk operation holds the existing lock, so
+    /// the UI listing, scratch buffers and no-replacement door cannot
+    /// interleave with other file operations.
+    fn fx_create_archive(&mut self) {
         let pane = self.fx_active();
         let other = 1 - pane;
+        if self.fx_drive(pane) == USB_DRIVE || self.fx_drive(other) == USB_DRIVE {
+            self.files_status=FX_USB_RO;
+            serial::write(b"files: USB archive refused\n");
+            return;
+        }
+        if self.fx_drive(pane) == 1 || self.fx_drive(other) == 1 {
+            self.files_status = FX_RO;
+            return;
+        }
+        let mut rows = [0; storage::MAX_LISTED];
+        let count = self.fx_marked_rows(pane, &mut rows);
+        if count == 0 {
+            self.files_status = "Select files or folders first; Create ZIP writes to the other pane.";
+            return;
+        }
+        if count > archive::MAX_ENTRIES {
+            self.files_status = "ZIP refused: 1 to 16 records only";
+            return;
+        }
+        let result = disk(|| -> Result<(), &'static str> {
+            static mut ZIP: [u8; archive::MAX_ARCHIVE] = [0; archive::MAX_ARCHIVE];
+            static mut HASH: [u32; archive::ZIP_HASH_SLOTS] = [0; archive::ZIP_HASH_SLOTS];
+            let zip = unsafe { &mut *ptr::addr_of_mut!(ZIP) };
+            let hash = unsafe { &mut *ptr::addr_of_mut!(HASH) };
+            let input = archive_scratch();
+            let base = self.fx_meta(other);
+            storage::archive_destination(&base.path[..base.path_len])?;
+            let mut target = [0u8; 384];
+            let mut target_len = 0;
+            // The output can live in the input folder too. Never
+            // replace even an existing folder or another ZIP; choose
+            // the first free name and check again inside the writer.
+            for i in 0..=9 {
+                let mut name = *b"ARCHIVE0.ZIP";
+                let name = if i == 0 { b"ARCHIVE.ZIP".as_slice() } else {
+                    name[7] = b'0' + i;
+                    &name[..]
+                };
+                let n = self.fx_path(other, name, &mut target);
+                if n == usize::MAX { return Err("ZIP refused: destination folder path is too long"); }
+                match storage::archive_target_free(&target[..n]) {
+                    Ok(()) => { target_len = n; break; }
+                    Err("ZIP refused: a name already exists in the other pane; nothing written") => {}
+                    Err(why) => return Err(why),
+                }
+            }
+            if target_len == 0 {
+                return Err("ZIP refused: archive names ARCHIVE through ARCHIVE9 are all taken");
+            }
+            let target = &target[..target_len];
+            let mut builder = archive::ZipBuilder::new(zip);
+            let mut record_count = 0;
+            for &row in &rows[..count] {
+                let entry = self.fx_entries[pane][row];
+                if entry.truncated || Self::fx_protected(&entry) {
+                    return Err("ZIP refused: protected entry or cut name");
+                }
+                let name = &entry.name[..entry.name_len];
+                let mut path = [0u8; 384];
+                let n = self.fx_path(pane, name, &mut path);
+                if n == usize::MAX { return Err("ZIP refused: unsafe, invalid or overlong UTF-8 path"); }
+                if entry.directory {
+                    // Whole checked tree (no symlinks, protected code,
+                    // cycles or silent truncation). Its root is an empty
+                    // relative path; add explicit slash-terminated
+                    // directory records so even empty folders survive.
+                    let mut children = [storage::NO_ARCHIVE_SOURCE; archive::MAX_ENTRIES];
+                    let num = storage::archive_folder_entries(&path[..n],
+                        &mut children[..archive::MAX_ENTRIES - record_count])?;
+                    for child in &children[..num] {
+                        let rel = &child.rel[..child.rel_len];
+                        let mut zip_name = [0u8; 384];
+                        let zn = if rel.is_empty() {
+                            zip_name[..name.len()].copy_from_slice(name);
+                            name.len()
+                        } else { Self::fx_join(name, rel, &mut zip_name) };
+                        if zn == usize::MAX { return Err("ZIP refused: unsafe, invalid or overlong UTF-8 path"); }
+                        if child.directory {
+                            if zn == zip_name.len() { return Err("ZIP refused: unsafe, invalid or overlong UTF-8 path"); }
+                            zip_name[zn] = b'/';
+                            builder.add_directory(&zip_name[..zn + 1], hash)?;
+                        } else {
+                            let mut source = [0u8; 384];
+                            let sl = Self::fx_join(&path[..n], rel, &mut source);
+                            if sl == usize::MAX { return Err("ZIP refused: unsafe, invalid or overlong UTF-8 path"); }
+                            let read = storage::read_archive_source(&source[..sl], child.size as usize, input)?;
+                            builder.add_file(&zip_name[..zn], &input[..read], hash)?;
+                        }
+                        record_count += 1;
+                    }
+                } else {
+                    if entry.size > archive::MAX_ENTRY as u64 {
+                        return Err("ZIP refused: entry larger than 2 MiB");
+                    }
+                    let read = storage::read_archive_source(&path[..n], entry.size as usize, input)?;
+                    builder.add_file(name, &input[..read], hash)?;
+                    record_count += 1;
+                }
+            }
+            let zip_len = builder.finish()?;
+            let bytes = &zip[..zip_len];
+            let mut checked = [archive::NO_ENTRY; archive::MAX_ENTRIES];
+            if archive::parse(bytes, &mut checked, input)? != record_count {
+                return Err("ZIP refused: generated file count did not match");
+            }
+            archive::plan(&checked[..record_count], archive_plan_scratch())?;
+            // write_new_file refuses collisions itself; the original
+            // source files remain untouched (even if output fails).
+            storage::write_new_file(target, bytes)?;
+            if storage::file_size(target) != Some(zip_len as u32)
+                || storage::read_file(target, &mut input[..zip_len]) != Some(zip_len)
+                || &input[..zip_len] != bytes
+            {
+                return Err("ZIP written, but disk read-back failed; not verified");
+            }
+            serial::write(b"files: created ZIP ");
+            serial::write(target);
+            serial::write(b" records=");
+            serial::num(record_count as u64);
+            serial::write(b" bytes=");
+            serial::num(zip_len as u64);
+            serial::write(b", parsed and read back\n");
+            Ok(())
+        });
+        self.files_status = match result {
+            Ok(()) => "ZIP created and verified in the other pane. Rename it if desired.",
+            Err(why) => {
+                serial::write(b"files: ");
+                serial::write(why.as_bytes());
+                serial::write(b"\n");
+                why
+            }
+        };
+        self.refresh_files();
+    }
+
+    /// A checked tree extraction. Every real directory and file
+    /// (including implicit parents) is checked free before writing.
+    /// All work stays under the existing disk lock. The guarded
+    /// writer rechecks aliases/protected paths at execution. FAT has
+    /// no transaction journal: I/O or an alias collision among newly
+    /// created names can leave earlier entries, explicitly reported.
+    fn fx_extract(&mut self) {
+        if !self.fx_selected_is_archive() {
+            self.files_status = "Select one ZIP, TAR or TAR.GZ archive first.";
+            return;
+        }
+        let pane = self.fx_active();
+        let other = 1 - pane;
+        if self.fx_drive(pane) == USB_DRIVE || self.fx_drive(other) == USB_DRIVE {
+            self.files_status=FX_USB_RO;
+            serial::write(b"files: USB archive refused\n");
+            return;
+        }
         if self.fx_drive(pane) == 1 || self.fx_drive(other) == 1 {
             self.files_status = FX_RO;
             serial::write(b"files: extract with D: refused, read-only\n");
             return;
         }
-        let Some(entry) = self.fx_selected(pane) else {
-            return;
-        };
+        let Some(entry) = self.fx_selected(pane) else { return; };
+        let Some(kind) = archive::Kind::from_name(&entry.name[..entry.name_len]) else { return; };
         let mut out = [0u8; 384];
         let n = self.fx_path(pane, &entry.name[..entry.name_len], &mut out);
-        let (bytes, entries, count) = match disk(|| read_archive(&out[..n])) {
-            Ok(checked) => checked,
+        if n == usize::MAX {
+            self.files_status = "Archive refused: unsafe, invalid or overlong UTF-8 path";
+            return;
+        }
+        let result = disk(|| -> Result<(), &'static str> {
+            let base = self.fx_meta(other);
+            storage::archive_destination(&base.path[..base.path_len])?;
+            let (bytes, entries, count) = read_archive(&out[..n])?;
+            let plan = archive_plan_scratch();
+            let planned = archive::plan(&entries[..count], plan).map_err(|msg| archive_error(kind, msg))?;
+            // Full preflight: no path alias may already exist, no
+            // existing folders are merged, and no path is cut.
+            for step in &plan[..planned] {
+                let mut target = [0u8; 384];
+                let t = self.fx_path(other, &step.name[..step.name_len], &mut target);
+                if t == usize::MAX || (step.entry.is_none() && t > 192) {
+                    return Err(archive_error(kind, "ZIP refused: destination folder path is too long"));
+                }
+                if let Err(why) = storage::archive_target_free(&target[..t]) {
+                    serial::write(b"files: ");
+                    serial::write(kind.label());
+                    serial::write(b" preflight refused target ");
+                    serial::write(&target[..t]);
+                    serial::write(b"\n");
+                    return Err(archive_error(kind, why));
+                }
+            }
+            let mut file_count = 0;
+            let mut folder_count = 0;
+            let mut total = 0u64;
+            for (i, step) in plan[..planned].iter().enumerate() {
+                let mut target = [0u8; 384];
+                let t = self.fx_path(other, &step.name[..step.name_len], &mut target);
+                let done = if let Some(index) = step.entry {
+                    let e = &entries[index];
+                    let scratch = archive_scratch();
+                    archive::extract(bytes, e, scratch).and_then(|n| {
+                        storage::write_new_file(&target[..t], &scratch[..n])?;
+                        file_count += 1;
+                        total += n as u64;
+                        Ok(())
+                    })
+                } else {
+                    storage::create_dir(&target[..t]).map(|()| { folder_count += 1; })
+                };
+                if let Err(why) = done {
+                    serial::write(b"files: ");
+                    serial::write(kind.label());
+                    serial::write(b" extraction stopped: ");
+                    serial::write(why.as_bytes());
+                    serial::write(b"\n");
+                    return Err(if i == 0 { why } else {
+                        "Extraction stopped partway; the earlier entries are on the disk."
+                    });
+                }
+            }
+            serial::write(b"files: extracted ");
+            serial::num(file_count);
+            serial::write(b" ");
+            serial::write(kind.label());
+            serial::write(b" files, folders=");
+            serial::num(folder_count);
+            serial::write(b" from ");
+            serial::write(&out[..n]);
+            serial::write(b" to the other pane, bytes=");
+            serial::num(total);
+            serial::write(b", flushed\n");
+            Ok(())
+        });
+        self.files_status = match result {
+            Ok(()) => match kind {
+                archive::Kind::Zip => "ZIP extracted to the other pane and flushed.",
+                archive::Kind::Tar => "TAR extracted to the other pane and flushed.",
+                archive::Kind::TarGzip => "TAR.GZ extracted to the other pane and flushed.",
+            },
             Err(why) => {
                 serial::write(b"files: ");
                 serial::write(why.as_bytes());
                 serial::write(b"\n");
-                self.files_status = why;
-                return;
+                why
             }
         };
-        for e in &entries[..count] {
-            let name = &e.name[..e.name_len];
-            let mut target = [0u8; 384];
-            let t = self.fx_path(other, name, &mut target);
-            let code = has_extension(name, b"EXE")
-                || has_extension(name, b"EFI")
-                || has_extension(name, b"DLL");
-            if code || name.eq_ignore_ascii_case(b"FLOWACCT.DAT") {
-                self.files_status =
-                    "ZIP refused: code and the account file are never extracted; nothing written";
-                serial::write(b"files: ZIP refused, protected entry ");
-                serial::write(name);
-                serial::write(b"\n");
-                return;
-            }
-            if disk(|| storage::path_info(&target[..t])).is_some() {
-                self.files_status =
-                    "ZIP refused: a name already exists in the other pane; nothing written";
-                serial::write(b"files: ZIP refused, target exists: ");
-                serial::write(&target[..t]);
-                serial::write(b"\n");
-                return;
-            }
-        }
-        for (i, e) in entries[..count].iter().enumerate() {
-            let mut target = [0u8; 384];
-            let t = self.fx_path(other, &e.name[..e.name_len], &mut target);
-            // Decompressed and CRC-proved again on the way out,
-            // then the same guarded writer as every other file.
-            let scratch = archive_scratch();
-            let n = match archive::extract(bytes, e, scratch) {
-                Ok(n) => n,
-                Err(why) => { self.files_status = why; return; }
-            };
-            let data = &scratch[..n];
-            if let Err(why) = disk(|| storage::write_file(&target[..t], data)) {
-                serial::write(b"files: ZIP extraction stopped: ");
-                serial::write(why.as_bytes());
-                serial::write(b"\n");
-                self.files_status = if i == 0 {
-                    why
-                } else {
-                    "Extraction stopped partway; the earlier files are on the disk."
-                };
-                self.refresh_files();
-                return;
-            }
-        }
-        serial::write(b"files: extracted ");
-        serial::num(count as u64);
-        serial::write(b" ZIP files from ");
-        serial::write(&out[..n]);
-        serial::write(b" to the other pane, bytes=");
-        serial::num(entries[..count].iter().map(|e| e.size as u64).sum());
-        serial::write(b", flushed\n");
-        self.files_status = "ZIP extracted to the other pane and flushed.";
         self.refresh_files();
     }
 
@@ -3668,7 +4277,8 @@ impl Desktop {
         let meta = self.fx_meta(pane);
         serial::write(b"files: search '");
         serial::write(&meta.query[..meta.query_len]);
-        serial::write(if meta.drive == 1 { b"' in D:/" } else { b"' in C:/" });
+        serial::write(b"' in ");
+        serial::write(drive_prefix(meta.drive));
         serial::write(&meta.path[..meta.path_len]);
         serial::write(b" matches=");
         serial::num(meta.total as u64);
@@ -3749,11 +4359,27 @@ impl Desktop {
         }
         let w = self.windows[FILES];
         if self.fx_preview_open {
+            if let Some((_,_,_,vh,_,dh)) = self.fx_pdf_image_layout(w) {
+                match key {
+                    b' ' | 27 => self.fx_preview_open = false,
+                    b'f' | b'F' => self.fx_pdf_image_toggle(),
+                    0x83 => self.fx_pdf_step(-1),
+                    0x84 => self.fx_pdf_step(1),
+                    0x81 => scroll_by(&mut self.preview_scroll,-36,dh as usize,vh as usize),
+                    0x82 => scroll_by(&mut self.preview_scroll,36,dh as usize,vh as usize),
+                    KEY_PAGE_UP => scroll_by(&mut self.preview_scroll,-vh,dh as usize,vh as usize),
+                    KEY_PAGE_DOWN => scroll_by(&mut self.preview_scroll,vh,dh as usize,vh as usize),
+                    _ => {}
+                }
+                return;
+            }
             let (_, _, pw, _) = preview_rect(w);
             let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
-            let visible = preview_lines(w);
+            let visible = preview_lines(w, self.fx_pdf_count > 0);
             match key {
                 b' ' | 27 => self.fx_preview_open = false,
+                0x83 if self.fx_pdf_count > 0 => self.fx_pdf_step(-1),
+                0x84 if self.fx_pdf_count > 0 => self.fx_pdf_step(1),
                 0x81 => scroll_by(&mut self.preview_scroll, -1, total, visible),
                 0x82 => scroll_by(&mut self.preview_scroll, 1, total, visible),
                 KEY_PAGE_UP => {
@@ -3857,9 +4483,13 @@ impl Desktop {
             return;
         }
         if self.fx_preview_open {
+            if let Some((_,_,_,vh,_,dh)) = self.fx_pdf_image_layout(w) {
+                scroll_by(&mut self.preview_scroll,delta.saturating_mul(36),dh as usize,vh as usize);
+                return;
+            }
             let (_, _, pw, _) = preview_rect(w);
             let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
-            scroll_by(&mut self.preview_scroll, delta, total, preview_lines(w));
+            scroll_by(&mut self.preview_scroll, delta, total, preview_lines(w, self.fx_pdf_count > 0));
             return;
         }
         for pane in 0..2 {
@@ -3900,6 +4530,21 @@ impl Desktop {
             let (px, py, pw, ph) = preview_rect(w);
             if inside(x, y, px + pw - 112, py + 16, 92, 36) || !inside(x, y, px, py, pw, ph) {
                 self.fx_preview_open = false;
+            } else if self.fx_pdf_count > 0
+                && self.fx_pdf_at > 0
+                && inside(x, y, px + 24, py + ph - 81, 92, 38)
+            {
+                self.fx_pdf_step(-1);
+            } else if self.fx_pdf_count > 0
+                && self.fx_pdf_at + 1 < self.fx_pdf_count
+                && inside(x, y, px + pw - 116, py + ph - 81, 92, 38)
+            {
+                self.fx_pdf_step(1);
+            } else if self.fx_pdf_image_dims.0 > 0 && pw >= 540
+                && inside(x,y,px+126,py+ph-81,104,38) {
+                self.fx_pdf_image_toggle();
+            } else if let Some((_,vy,_,vh,_,dh)) = self.fx_pdf_image_layout(w) {
+                scrollbar_click(x,y,px+pw-34,vy,vh,dh as usize,vh as usize,&mut self.preview_scroll);
             } else {
                 let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
                 scrollbar_click(
@@ -3907,9 +4552,9 @@ impl Desktop {
                     y,
                     px + pw - 34,
                     py + 92,
-                    preview_lines(w) as i32 * 20,
+                    preview_lines(w, self.fx_pdf_count > 0) as i32 * 20,
                     total,
-                    preview_lines(w),
+                    preview_lines(w, self.fx_pdf_count > 0),
                     &mut self.preview_scroll,
                 );
             }
@@ -4012,11 +4657,12 @@ impl Desktop {
                 self.fx_log_panes(b"pane focused;");
             }
             let meta = self.fx_meta(pane);
-            if storage::ntfs_volume().is_some() {
-                for drive in 0..2u8 {
+            if drive_slots() > 1 {
+                for drive in 0..=USB_DRIVE {
+                    if !drive_visible(drive) { continue; }
                     let (cx, cy, cw, ch) = drive_rect(w, pane, drive as usize);
                     if inside(x, y, cx, cy, cw, ch) {
-                        if meta.drive != drive {
+                        if meta.drive != drive || drive == USB_DRIVE {
                             self.fx_go_drive(pane, drive);
                         }
                         return;
@@ -4119,7 +4765,8 @@ impl Desktop {
                         self.fx_last_click = Some((pane, entry, now));
                         let e = self.fx_entries[pane][entry];
                         serial::write(b"files: selected ");
-                        serial::write(&e.name[..e.name_len]);
+                        if self.fx_drive(pane) == USB_DRIVE { serial::write(b"USB entry"); }
+                        else { serial::write(&e.name[..e.name_len]); }
                         serial::write(b" pane=");
                         serial::num(pane as u64);
                         serial::write(b"\n");
@@ -4145,8 +4792,10 @@ impl Desktop {
                 _ => {
                     if self.fx_selected_is_exe() {
                         self.launch_selected_hello();
-                    } else if self.fx_selected_is_zip() {
+                    } else if self.fx_selected_is_archive() {
                         self.fx_extract();
+                    } else if self.fx_marked_count(self.fx_active()) > 0 {
+                        self.fx_create_archive();
                     }
                 }
             }
@@ -4162,11 +4811,11 @@ impl Desktop {
         let t = self.fx_tabs[tab];
         let meta = t.panes[t.active.min(1)];
         let mut n = 0;
-        let prefix: &[u8] = if meta.drive == 1 { b"D: " } else { b"C: " };
+        let prefix: &[u8] = match meta.drive { 1=>b"D: ", USB_DRIVE=>b"USB: ", _=>b"C: " };
         out[..prefix.len()].copy_from_slice(prefix);
         n += prefix.len();
         if meta.path_len == 0 {
-            let root: &[u8] = if meta.drive == 1 {
+            let root: &[u8] = if meta.drive == USB_DRIVE { b"FAT" } else if meta.drive == 1 {
                 match storage::ntfs_volume() {
                     Some(volume) if volume.label_len > 0 => {
                         let take = volume.label_len.min(out.len() - n);
@@ -4254,7 +4903,7 @@ impl Desktop {
         // read-only fact in words, not a colour alone.
         let mut path = [0u8; 320];
         let mut path_len = 0;
-        let head: &[u8] = if meta.drive == 1 { b"D:/" } else { b"C:/" };
+        let head = drive_prefix(meta.drive);
         path[..head.len()].copy_from_slice(head);
         path_len += head.len();
         path[path_len..path_len + meta.path_len]
@@ -4272,8 +4921,9 @@ impl Desktop {
                 }
             }
         }
-        let has_drives = storage::ntfs_volume().is_some();
-        let title_room = pw - (text_x - x) - if has_drives { 196 } else { 104 };
+        let has_drives = drive_slots()>1;
+        let extra = if has_drives { (drive_slots() as i32-2)*40 } else { 0 };
+        let title_room = pw - (text_x - x) - if has_drives { 196+extra } else { 104 };
         draw_fx_name(
             c,
             text_x + 32,
@@ -4286,11 +4936,12 @@ impl Desktop {
         // Exact matching total, then the C:/D: chips.
         let mut count = Buf::new();
         count.n(meta.total as u64);
-        let count_x = x + pw - if has_drives { 96 } else { 16 }
+        let count_x = x + pw - if has_drives { 96+extra } else { 16 }
             - text_width(Style::Small, count.as_str(), false);
         draw_text(c, Style::Small, count_x, y + 14, count.as_str(), MUTED, false);
         if has_drives {
-            for drive in 0..2u8 {
+            for drive in 0..=USB_DRIVE {
+                if !drive_visible(drive) { continue; }
                 let (cx, cy, cw, ch) = drive_rect(w, pane, drive as usize);
                 let here = meta.drive == drive;
                 c.rounded_rect(
@@ -4306,7 +4957,7 @@ impl Desktop {
                     Style::SmallBold,
                     cx + 9,
                     cy + 5,
-                    if drive == 1 { "D:" } else { "C:" },
+                    drive_name(drive),
                     if here { Color::hex(0x041630) } else { MUTED },
                     false,
                 );
@@ -4471,7 +5122,10 @@ impl Desktop {
             en.s(" - selection: page");
             ar.s(" - الاختيار: الصفحة");
         }
-        if meta.drive == 1 {
+        if meta.drive == USB_DRIVE {
+            en.s(" - USB read-only (max 32)");
+            ar.s(" - USB قراءة فقط (32)");
+        } else if meta.drive == 1 {
             en.s(" - D: read-only");
             ar.s(" - D: قراءة فقط");
         }
@@ -4531,7 +5185,7 @@ impl Desktop {
             WHITE,
         );
         let mut meta = Buf::new();
-        let drive = if self.fx_preview_drive == 1 {
+        let drive = if self.fx_preview_drive == USB_DRIVE { "USB (FAT, read-only)" } else if self.fx_preview_drive == 1 {
             "D: (NTFS, read-only)"
         } else {
             "C: (FLOWDATA)"
@@ -4544,8 +5198,23 @@ impl Desktop {
         draw_text(c, Style::Small, x + 82, y + 44, meta.as_str(), MUTED, false);
         self.chip(c, x + pw - 112, y + 16, 92, "Close", "إغلاق", false);
         c.rect_alpha(x + 20, y + 74, pw - 40, 1, WHITE, 30);
+        if let Some((vx,vy,vw,vh,dw,dh)) = self.fx_pdf_image_layout(w) {
+            let (sw,sh)=self.fx_pdf_image_dims;
+            let pixels=unsafe { &*core::ptr::addr_of!(PDF_PREVIEW_PIXELS) };
+            let scroll=self.preview_scroll.min(max_scroll(dh as usize,vh as usize)) as i32;
+            let ox=vx+(vw-dw)/2; let oy=vy+((vh-dh).max(0))/2-scroll;
+            for yy in oy.max(vy)..(oy+dh).min(vy+vh) {
+                let sy=((yy-oy) as usize*sh/dh as usize).min(sh-1);
+                for xx in ox.max(vx)..(ox+dw).min(vx+vw) {
+                    let sx=((xx-ox) as usize*sw/dw as usize).min(sw-1);
+                    let at=(sy*sw+sx)*3;
+                    c.pixel(xx,yy,Color(pixels[at],pixels[at+1],pixels[at+2]));
+                }
+            }
+            draw_scrollbar(c,x+pw-34,vy,vh,dh as usize,vh as usize,scroll as usize);
+        } else {
         let total = wrapped_count(&self.preview[..self.preview_len], pw - 76);
-        let visible = preview_lines(w);
+        let visible = preview_lines(w, self.fx_pdf_count > 0);
         let first = self.preview_scroll.min(max_scroll(total, visible));
         for row in 0..visible {
             let Some((start, end)) =
@@ -4574,6 +5243,22 @@ impl Desktop {
             visible,
             first,
         );
+        }
+        if self.fx_pdf_count > 0 {
+            let by = y + ph - 81;
+            if self.fx_pdf_image_dims.0 > 0 && pw >= 540 {
+                self.chip(c,x+126,by,104,if self.fx_pdf_fit_width {"Fit page"} else {"Fit width"},if self.fx_pdf_fit_width {"صفحة"} else {"العرض"},false);
+            }
+            if self.fx_pdf_at > 0 {
+                self.chip(c, x + 24, by, 92, "< Prev", "السابق", true);
+            }
+            if self.fx_pdf_at + 1 < self.fx_pdf_count {
+                self.chip(c, x + pw - 116, by, 92, "Next >", "التالي", true);
+            }
+            let mut page = Buf::new();
+            page.n((self.fx_pdf_at + 1) as u64).s(" / ").n(self.fx_pdf_count as u64);
+            draw_text(c, Style::UiBold, x + pw / 2 - 38, by + 10, page.as_str(), WHITE, false);
+        }
         let note_y = y + ph - 34;
         if !self.fx_preview_note.is_empty() {
             draw_text(
@@ -4581,9 +5266,9 @@ impl Desktop {
                 Style::Small,
                 x + 24,
                 note_y,
-                self.fx_preview_note,
+                if self.arabic && self.fx_preview_drive == USB_DRIVE { fx_status_ar(self.fx_preview_note).unwrap_or(self.fx_preview_note) } else { self.fx_preview_note },
                 ACCENT,
-                false,
+                self.arabic && self.fx_preview_drive == USB_DRIVE && fx_status_ar(self.fx_preview_note).is_some(),
             );
         } else {
             label(
@@ -4949,7 +5634,10 @@ impl Desktop {
             label(c, self.arabic, Style::Small, w.x + 18, w.y + w.h - 94,
                   en.as_str(), ar.as_str(), INK);
         } else {
-            if meta.drive == 1 {
+            if meta.drive == USB_DRIVE {
+                label(c, self.arabic, Style::Small, w.x+18,w.y+w.h-94,
+                    FX_USB_RO, "USB للقراءة فقط: تصفح المجلدات ومعاينة النصوص.", MUTED);
+            } else if meta.drive == 1 {
                 label(
                     c,
                     self.arabic,
@@ -4992,8 +5680,16 @@ impl Desktop {
         let (x, y, bw, _) = action_rect(w, 7);
         if self.fx_selected_is_exe() {
             self.chip(c, x, y, bw, "Run program", "تشغيل البرنامج", true);
-        } else if self.fx_selected_is_zip() {
-            self.chip(c, x, y, bw, "Extract ZIP", "استخراج ZIP", true);
+        } else if self.fx_selected_is_archive() {
+            let kind = self.fx_selected(pane).and_then(|entry|
+                archive::Kind::from_name(&entry.name[..entry.name_len]));
+            if kind == Some(archive::Kind::Zip) {
+                self.chip(c, x, y, bw, "Extract ZIP", "استخراج ZIP", true);
+            } else {
+                self.chip(c, x, y, bw, "Extract TAR", "استخراج TAR", true);
+            }
+        } else if self.fx_marked_count(pane) > 0 {
+            self.chip(c, x, y, bw, "Create ZIP", "إنشاء ZIP", true);
         }
         self.draw_fx_drag(c, w);
         if self.fx_preview_open {

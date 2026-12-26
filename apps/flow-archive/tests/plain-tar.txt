@@ -1,0 +1,2 @@
+PASS plain TAR list, extraction, byte-identical file.
+The 7Z fixture was independently byte-compared with the original source files.

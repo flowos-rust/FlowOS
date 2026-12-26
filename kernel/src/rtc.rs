@@ -10,6 +10,7 @@
 //! is pretended.
 
 use super::io;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DateTime {
@@ -19,6 +20,31 @@ pub struct DateTime {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
+}
+
+// An atomic snapshot survives independently of application launches. Zero
+// means there was no valid RTC read at kernel entry; packed dates have a year.
+static BOOT: AtomicU64 = AtomicU64::new(0);
+
+pub fn capture_boot() {
+    if let Some(t) = now() {
+        let packed = ((t.year as u64) << 40) | ((t.month as u64) << 32)
+            | ((t.day as u64) << 24) | ((t.hour as u64) << 16)
+            | ((t.minute as u64) << 8) | t.second as u64;
+        BOOT.store(packed, Ordering::Relaxed);
+    }
+}
+
+pub fn boot_time() -> Option<DateTime> {
+    let packed = BOOT.load(Ordering::Relaxed);
+    (packed != 0).then_some(DateTime {
+        year: (packed >> 40) as u16,
+        month: (packed >> 32) as u8,
+        day: (packed >> 24) as u8,
+        hour: (packed >> 16) as u8,
+        minute: (packed >> 8) as u8,
+        second: packed as u8,
+    })
 }
 
 fn cmos(register: u8) -> u8 {

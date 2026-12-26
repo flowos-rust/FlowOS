@@ -46,11 +46,17 @@ fn put_u32(process: usize, at: u64, value: u32) -> bool {
 /// that process (its CR3 loaded), never from the desktop.
 fn init_thread_tls(process: usize, state: &State, thread: usize) {
     for index in 0..pe::MAX_TLS_IMAGES {
-        let block = pe::tls_block(thread, index);
+        let is_exe = state.exe_tls_index as usize == index;
+        let block = pe::tls_block(thread, index, is_exe);
         let len = state.tls_template_lens[index];
         if len > 0 {
-            zero_user(process, block, pe::TLS_TEMPLATE_MAX as usize);
-            copy_to_user(process, block, &state.tls_templates[index][..len]);
+            let template: &[u8] = if is_exe {
+                &state.exe_tls_template
+            } else {
+                &state.tls_templates[index]
+            };
+            zero_user(process, block, template.len());
+            copy_to_user(process, block, &template[..len]);
             put_u64(
                 process,
                 pe::teb_address(thread) + 0x1800 + index as u64 * 8,
@@ -302,6 +308,9 @@ fn rebuild_peb(process: usize, state: &State) {
         (pe::DWMAPI_BASE, b"DWMAPI.DLL"),
         (pe::WINDOWSCODECS_BASE, b"WINDOWSCODECS.DLL"),
         (pe::SHLWAPI_BASE, b"SHLWAPI.DLL"),
+        (pe::NTDLL_BASE, b"NTDLL.DLL"),
+        (pe::BCRYPTPRIMITIVES_BASE, b"BCRYPTPRIMITIVES.DLL"),
+        (pe::UXTHEME_BASE, b"UXTHEME.DLL"),
     ] {
         add(&mut modules, &mut count, base, 0, 0, None, name);
     }
@@ -348,13 +357,13 @@ fn rebuild_peb(process: usize, state: &State) {
             put_u64(process, at + 8, text);
         };
         unicode(process, at + 0x48, names, m.full_len);
-        let base_name = &m.full[m.name_at..m.full_len];
-        let mut wide = [0u8; 202];
-        for (j, &b) in base_name.iter().enumerate() {
-            wide[j * 2] = b;
-        }
-        copy_to_user(process, names + 0xc0, &wide[..(base_name.len() + 1) * 2]);
-        unicode(process, at + 0x58, names + 0xc0, base_name.len());
+        // BaseDllName is the NUL-terminated suffix of FullDllName.
+        // A separate copy at +0xc0 overwrote long paths and spilled
+        // names over 31 UTF-16 units into the next module's slot.
+        unicode(
+            process, at + 0x58, names + 2 * m.name_at as u64,
+            m.full_len - m.name_at,
+        );
         copy_to_user(process, at + 0x6c, &0xffffu16.to_le_bytes());
     }
 }
@@ -416,7 +425,7 @@ fn load_by_name(
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
     }
     let plain = basename(name);
-    if !plain_dll_name_check(plain) {
+    if !pe::plain_dll_name(plain) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
     }
     let result = {
@@ -511,20 +520,6 @@ fn load_by_name(
             fail(state, ERROR_MOD_NOT_FOUND, 0)
         }
     }
-}
-
-fn plain_dll_name_check(name: &[u8]) -> bool {
-    // The loader's own rule, repeated for the early refusal: one
-    // plain 8.3 .DLL name, no path.
-    let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
-        return false;
-    };
-    dot >= 1
-        && dot <= 8
-        && name[dot + 1..].eq_ignore_ascii_case(b"dll")
-        && name[..dot]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// FreeLibrary: reference count down; at zero (and not pinned)
@@ -639,6 +634,9 @@ fn is_system_base(base: u64) -> bool {
         pe::DWMAPI_BASE,
         pe::WINDOWSCODECS_BASE,
         pe::SHLWAPI_BASE,
+        pe::NTDLL_BASE,
+        pe::BCRYPTPRIMITIVES_BASE,
+        pe::UXTHEME_BASE,
     ]
     .contains(&base)
 }

@@ -1,0 +1,4 @@
+   Compiling unrar_sys v0.5.8 (/workspace/scratch/8db4745224e2/winrar-rs/vendor/unrar_sys)
+   Compiling unrar v0.5.8
+   Compiling winrar_rs v0.2.0 (/workspace/scratch/8db4745224e2/winrar-rs)
+    Finished `release` profile [optimized] target(s) in 42.56s

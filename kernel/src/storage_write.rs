@@ -80,6 +80,10 @@ use super::*;
 use crate::rtc;
 
 const MAX_FILE: usize = 2 * 1024 * 1024;
+// Only the native recorder's fixed-name, create-only door may use this
+// larger whole-file cap. It buffers the capture in RAM until save so a
+// cancellation never creates a recording or partially written file.
+const MAX_RECORD_FILE: usize = crate::screen_record::CAPACITY;
 /// The streamed door's bound: one Win32 file handle may grow a
 /// file to 32 MiB, written and read in bounded chunks at an
 /// offset, never as one whole-file snapshot.  The generic
@@ -103,6 +107,10 @@ const MAX_SCREENSHOT_CLUSTERS: usize = 16 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Door {
     Normal,
+    // Same narrow permissions as Normal, but creates a new name only.
+    NewFile,
+    // The recorder chooses one of 999 fixed root AVI names, never an external path.
+    Recording,
     Account,
     Store,
     /// The trash doors at the bottom of this file only: fixed
@@ -1074,7 +1082,11 @@ impl State {
         if !self.fat.writable {
             return Err("this disk is read-only (not FLOWDATA)");
         }
-        if data.len() > MAX_FILE {
+        if door == Door::Recording {
+            if data.len() > MAX_RECORD_FILE {
+                return Err("recording exceeds its bounded buffer");
+            }
+        } else if data.len() > MAX_FILE {
             return Err("file is larger than 2 MiB");
         }
         let (parts, count) = split_path(path)?;
@@ -1085,6 +1097,9 @@ impl State {
         let scan = self.scan_dir(parent, name)?;
         let existing = scan.found;
         if let Some(entry) = existing {
+            if matches!(door, Door::NewFile | Door::Recording) {
+                return Err("conflict: that name already exists; nothing replaced");
+            }
             if entry.attributes & 0x10 != 0 {
                 return Err("that is a folder, not a file");
             }
@@ -1123,10 +1138,12 @@ impl State {
 
         let bytes = self.cluster_bytes();
         let needed = data.len().div_ceil(bytes);
-        // Static: 2 MiB at 512-byte clusters is an 8 KiB table, and a
-        // Win32 syscall kernel stack is not the place for it.  Disk
-        // work is one interrupts-off task at a time.
-        static mut CLUSTERS: [u32; MAX_FILE / 512] = [0; MAX_FILE / 512];
+        // Static: the largest bounded save is the recorder (under
+        // 8 MiB at 512-byte clusters), not the generic writer's 2 MiB.
+        // No such table on the kernel stack. Disk work is one
+        // interrupts-off task at a time.
+        const TABLE: usize = (MAX_RECORD_FILE + 511) / 512;
+        static mut CLUSTERS: [u32; TABLE] = [0; TABLE];
         let clusters = unsafe { &mut *ptr::addr_of_mut!(CLUSTERS) };
         if needed > 0 {
             self.allocate(needed, clusters)?;
@@ -1657,6 +1674,42 @@ impl State {
         Ok(())
     }
 
+    /// Change only the ordinary file's FAT attribute byte. This path does
+    /// not allocate clusters, edit long names or change timestamps.
+    fn set_file_attributes_inner(&self, path: &[u8], attributes: u8) -> Done {
+        if attributes & !SETTABLE_FILE_ATTRIBUTES != 0 {
+            return Err("unsupported file attributes");
+        }
+        guard_root_places(path, Door::Normal)?;
+        if !self.fat.writable {
+            return Err("this disk is read-only (not FLOWDATA)");
+        }
+        let (parts, count) = split_path(path)?;
+        let (parent, name) = self.parent_of(path, &parts, count)?;
+        validate_new_name(name)?;
+        let entry = self.scan_dir(parent, name)?.found.ok_or("that file does not exist")?;
+        if protected(name, Some(&entry.short))
+            || protected(&entry.name[..entry.name_len], None)
+            || (count == 1 && account_short(&entry.short))
+        {
+            return Err("protected: that file's attributes cannot be changed here");
+        }
+        // No DIRECTORY, VOLUME_ID, reserved bits, or READONLY mutations.
+        // In particular NORMAL must not clear a pre-existing READONLY bit.
+        if entry.attributes & !SETTABLE_FILE_ATTRIBUTES != 0 {
+            return Err("unsupported existing file attributes");
+        }
+        if entry.attributes != attributes {
+            let mut sector = self.read_sector(entry.slot.lba)?;
+            sector[entry.slot.offset + 11] = attributes;
+            self.write_checked(entry.slot.lba, 1, &sector)?;
+            if !self.disk.flush() {
+                return Err("disk flush failed");
+            }
+        }
+        Ok(())
+    }
+
     fn delete_file_inner(&self, path: &[u8], door: Door) -> Done {
         if is_trash_path(path) != (door == Door::Trash) {
             return Err("protected: the trash is only reached through the trash itself");
@@ -1934,6 +1987,143 @@ pub fn write_file(path: &[u8], data: &[u8]) -> Done {
     result
 }
 
+/// Archive writes use this door rather than the editable-file door.
+/// The directory scan in write_file_inner rejects both long-name and
+/// short-name alias collisions, even when a prior listing was stale.
+pub fn write_new_file(path: &[u8], data: &[u8]) -> Done {
+    let result = state()?.write_file_inner(path, data, Door::NewFile);
+    if result.is_ok() {
+        super::note_change(path);
+    }
+    result
+}
+
+/// Native desktop recorder only. The caller supplies its finalized
+/// AVI bytes, not a destination. Use the normal guarded writer and
+/// strict create-only door, with the recorder-only larger bound.
+/// Existing names are independently refused even if a lookup fails.
+pub fn write_recording(data: &[u8]) -> Result<[u8; 12], &'static str> {
+    if data.len() < 224 || data.len() > MAX_RECORD_FILE
+        || &data[..4] != b"RIFF" || &data[8..12] != b"AVI "
+        || le32(data, 4) as usize != data.len() - 8
+    {
+        return Err("record: invalid final AVI length or header");
+    }
+    let state = state()?;
+    for n in 1..=999u32 {
+        let mut name = *b"REC00000.AVI";
+        name[5] = b'0' + (n / 100) as u8;
+        name[6] = b'0' + (n / 10 % 10) as u8;
+        name[7] = b'0' + (n % 10) as u8;
+        if state.lookup(&name).is_some() {
+            continue;
+        }
+        state.write_file_inner(&name, data, Door::Recording)?;
+        super::note_change(&name);
+        return Ok(name);
+    }
+    Err("record: no free REC00001 to REC00999 name")
+}
+
+/// Archive input is narrower than the ordinary read_file door: no
+/// protected program, account, root-store or trashed files, even
+/// when accessed by a short alias. Read exactly the size listed.
+pub fn read_archive_source(path: &[u8], expected: usize, out: &mut [u8])
+    -> Result<usize, &'static str>
+{
+    guard_root_places(path, Door::Normal)?;
+    let state = state()?;
+    let entry = state.lookup(path).ok_or("ZIP refused: input file not found")?;
+    if entry.info.directory || protected(&entry.info.name[..entry.info.name_len], Some(&entry.short))
+        || account_short(&entry.short) || is_account_path(path) || is_trash_path(path)
+    {
+        return Err("ZIP refused: protected code, account files and folders are not archived");
+    }
+    let size = entry.info.size as usize;
+    if size != expected || size > out.len() {
+        return Err("ZIP refused: input size changed or is out of bounds");
+    }
+    if size > 0 && state.chain_len(entry.cluster)? < size.div_ceil(state.cluster_bytes()) {
+        return Err("ZIP refused: corrupt input cluster chain");
+    }
+    if size == 0 { return Ok(0); }
+    let got = state.read_at(path, 0, &mut out[..size]).ok_or("ZIP refused: disk read failed")?;
+    if got != size { return Err("ZIP refused: short read, nothing used"); }
+    Ok(got)
+}
+
+/// A checked folder tree item, relative to the selected folder.
+/// The first item has an empty relative path and represents the
+/// selected folder itself (including an empty folder).
+#[derive(Clone, Copy)]
+pub struct ArchiveSource {
+    pub rel: [u8; 256],
+    pub rel_len: usize,
+    pub directory: bool,
+    pub size: u32,
+}
+
+pub const NO_ARCHIVE_SOURCE: ArchiveSource = ArchiveSource {
+    rel: [0; 256], rel_len: 0, directory: false, size: 0,
+};
+
+/// Read/validate the whole source tree through the existing copy
+/// planner, including file/dir cluster chains, protected names and
+/// aliases, directory cycles and bounds. No writes; a caller with
+/// a smaller ZIP record budget gets a refusal, not a truncated tree.
+pub fn archive_folder_entries(path: &[u8], out: &mut [ArchiveSource])
+    -> Result<usize, &'static str>
+{
+    let state = state()?;
+    let (root, _) = state.folder_root(path, false)?;
+    let (count, _, _) = state.plan_tree(root.cluster, TreeUse::Copy)?;
+    if count + 1 > out.len() {
+        return Err("ZIP refused: folder exceeds the archive record limit");
+    }
+    out[0] = ArchiveSource { directory: true, ..NO_ARCHIVE_SOURCE };
+    for (i, slot) in out[1..count + 1].iter_mut().enumerate() {
+        let item = tree_item(i);
+        *slot = ArchiveSource { rel: item.rel, rel_len: item.len,
+            directory: item.directory, size: item.size };
+    }
+    Ok(count + 1)
+}
+
+/// Verify the selected extraction base itself is an existing,
+/// writable, non-protected directory. Root is a valid base too.
+pub fn archive_destination(path: &[u8]) -> Done {
+    let state = state()?;
+    if !state.fat.writable { return Err("this disk is read-only (not FLOWDATA)"); }
+    if !path.is_empty() { state.folder_root(path, false)?; }
+    Ok(())
+}
+
+/// Check every planned new path before any directory or file is
+/// created. Parents may be absent because the ZIP creates them.
+/// This uses the writer's own accepted component/depth rules and
+/// real lookup (including aliases, not the filtered Files view).
+/// At execution create_dir and write_new_file check again.
+pub fn archive_target_free(path: &[u8]) -> Done {
+    let state = state()?;
+    if !state.fat.writable { return Err("this disk is read-only (not FLOWDATA)"); }
+    guard_root_places(path, Door::Normal)?;
+    if is_roots_path(path) || is_trash_path(path) || is_account_path(path) {
+        return Err("ZIP refused: destination is protected; nothing written");
+    }
+    let (parts, count) = split_path(path)?;
+    for &(start, end) in &parts[..count] {
+        let name = &path[start..end];
+        validate_new_name(name)?;
+        if protected(name, None) || name.eq_ignore_ascii_case(ACCOUNT_FILE) {
+            return Err("ZIP refused: code and the account file are never extracted; nothing written");
+        }
+    }
+    if state.lookup(path).is_some() {
+        return Err("ZIP refused: a name already exists in the other pane; nothing written");
+    }
+    Ok(())
+}
+
 /// One chunk at an offset into an existing file, up to
 /// MAX_STREAM_FILE bytes whole.  The caller created/truncated
 /// the file through the guarded writer first; every guard is
@@ -2047,6 +2237,14 @@ pub fn write_screenshot(
 
 pub fn create_dir(path: &[u8]) -> Done {
     let result = state()?.create_dir_inner(path, Door::Normal);
+    if result.is_ok() {
+        super::note_change(path);
+    }
+    result
+}
+
+pub fn set_file_attributes(path: &[u8], attributes: u8) -> Done {
+    let result = state()?.set_file_attributes_inner(path, attributes);
     if result.is_ok() {
         super::note_change(path);
     }
@@ -2331,17 +2529,18 @@ impl State {
             static mut HERE: [Entry; MAX_TREE + 1] = [Entry {
                 info: NO_FILE,
                 cluster: 0,
+                location: (0, 0),
                 short: [b' '; 11],
             }; MAX_TREE + 1];
             let here = unsafe { &mut *ptr::addr_of_mut!(HERE) };
             let mut found = 0usize;
-            self.scan(cluster, &mut |entry| {
-                if found < here.len() {
-                    here[found] = entry;
-                }
+            if !self.scan_checked(cluster, &mut |entry| {
+                if found < here.len() { here[found] = entry; }
                 found += 1;
-                true
-            });
+                found <= MAX_TREE
+            }) {
+                return Err("folder could not be read whole; nothing changed");
+            }
             if found > MAX_TREE || count + found > MAX_TREE {
                 return Err("that folder holds more than 128 entries; nothing changed");
             }
@@ -2608,6 +2807,23 @@ pub fn folder_delete_check(source: &[u8]) -> Result<FolderStats, &'static str> {
 pub fn free_space() -> Result<(usize, usize), &'static str> {
     let state = state()?;
     Ok((state.free_clusters()?, state.cluster_bytes()))
+}
+
+/// Free and total data clusters, and logical sectors per cluster. Count the
+/// mounted writable FLOWDATA FAT rather than guessing from partition size.
+pub fn flowdata_space_geometry() -> Result<(u32, u32, u32), &'static str> {
+    let state = state()?;
+    let free = u32::try_from(state.free_clusters()?).map_err(|_| "too many free clusters")?;
+    Ok((free, state.fat.clusters, state.fat.sectors_per_cluster as u32))
+}
+
+/// The native disk-space syscall cannot hold the interrupt gate
+/// through an arbitrarily large FAT scan. No FSInfo hint is passed
+/// off as an exact count when the mounted FAT exceeds the work budget.
+pub fn bounded_flowdata_space_geometry(max_clusters: u32) -> Result<Option<(u32, u32, u32)>, &'static str> {
+    let state = state()?;
+    if !state.fat.flowdata || state.fat.clusters > max_clusters { return Ok(None); }
+    flowdata_space_geometry().map(Some)
 }
 
 /// Copy a folder and everything inside it through the same guarded

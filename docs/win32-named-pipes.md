@@ -1,0 +1,11 @@
+# Win32 local named pipes
+
+`CreateNamedPipeW` and `ConnectNamedPipe` support synchronous local byte streams shared between guest PE processes. A client opens `\\.\pipe\Name` with `CreateFileA` or `CreateFileW` and `OPEN_EXISTING`. A server may be inbound, outbound or duplex; the client chooses compatible read/write access. Names in this subset are case-insensitive ASCII, up to 63 characters including the prefix. No remote namespace or connection is supported.
+
+One instance per name is supported, with up to eight occupied pipe entries. The caller can request up to 4 KiB per direction; the actual bounded capacity is 4 KiB per direction. A connected reader waits for bytes when the stream is empty. A synchronous write of at most 4 KiB waits for enough room and transfers real bytes. A waiting `ConnectNamedPipe` resumes on the live connection, and an already connected client yields `ERROR_PIPE_CONNECTED`. Each endpoint belongs to its process and has a distinct handle. On peer close/exit, a reader can drain already written bytes, followed by `ERROR_BROKEN_PIPE`; a writer no longer has a destination. Close and create a new server handle to accept another client.
+
+No message mode, overlapped pipes, remote access, custom security attributes, multiple instances of the same name, or dedicated wait/disconnect APIs are implemented. The Win32 wrapper does not use the default pipe timeout until a `WaitNamedPipe` implementation exists. These local endpoints are not a network or security boundary between the same local user's guest programs.
+
+The source-built offline `tests/pe_named_pipe_qemu.py` test checks distinct guest processes, case-insensitive lookup, partial reads, exact duplex byte transfer, writer backpressure, buffered drain after exit, broken/stale handles, name reuse, and explicit rejection of asynchronous creation.
+
+Microsoft references: [CreateNamedPipeW](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew), [ConnectNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-connectnamedpipe), and [named-pipe modes](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-type-read-and-wait-modes).

@@ -10,8 +10,9 @@
 //! `user32.dll`, `gdi32.dll` and `d3d11.dll` -- plus up to four real DLLs of the
 //! program's own from FLOWDATA, which may import each other.  Every
 //! DLL is read at load time from the EXE's folder or the root, under
-//! a plain 8.3 `.DLL` name and the same 32 MiB file, 64 MiB mapped,
-//! 1-16 section, W^X and DIR64 rules as the EXE, mapped away from its
+//! a plain safe `.DLL` name, a 32 MiB file limit and a 64 MiB mapped limit;
+//! the main EXE may use up to 112 MiB on disk and 112 MiB mapped. The
+//! 1-16 section, W^X and DIR64 rules are shared. A DLL is mapped away from its
 //! preferred base at its own fixed slot, with named exports only
 //! (256 per image, 512 together; no ordinals or forwarders).  The PE
 //! headers are mapped read-only too, as ordinary startup code expects.  The
@@ -77,13 +78,14 @@ pub const BASE: u64 = 0x0000_5000_0000_0000;
 /// The DLLs a program may bring: four at most, each at its own
 /// fixed slot likewise away from wherever it was linked, and far
 /// enough apart (and from the EXE and the compat page) that no
-/// 64 MiB image can reach another.  Four is the whole promise:
+/// supported image can reach another. The bounded slot count also sizes
 /// regions, executable sections, the PEB module list and the
 /// DllMain trampoline table are all sized for exactly these slots.
 pub const MAX_DLLS: usize = 20;
 pub const MAX_DESCRIPTORS: usize = 32;
 pub const MAX_TLS_IMAGES: usize = MAX_DLLS + 1;
 pub const TLS_TEMPLATE_MAX: u64 = 2048;
+pub const EXE_TLS_TEMPLATE_MAX: u64 = 8192;
 pub const MAX_DELAY_ENTRIES: usize = 128;
 pub const COMPAT_PAGES: u64 = 8;
 pub const DLL_BASE: u64 = 0x0000_5200_0000_0000;
@@ -92,7 +94,7 @@ pub fn dll_slot_base(index: usize) -> u64 {
     DLL_BASE + index as u64 * DLL_STRIDE
 }
 const COMPAT: u64 = 0x0000_6000_0000_0000;
-/// Module handles for the four system subsets.  kernel32's is the
+/// Module handles for the built-in DLL subsets.  kernel32's is the
 /// compatibility pages themselves, where its functions really
 /// live; user32 and gdi32 are page-sized tokens after them -- there
 /// is no PE image behind them and the README says so.  GetProcAddress
@@ -113,6 +115,16 @@ pub const DWRITE_BASE: u64 = COMPAT + 0x1_6000;
 pub const DWMAPI_BASE: u64 = COMPAT + 0x1_7000;
 pub const WINDOWSCODECS_BASE: u64 = COMPAT + 0x1_8000;
 pub const SHLWAPI_BASE: u64 = COMPAT + 0x1_9000;
+pub const NTDLL_BASE: u64 = COMPAT + 0x1_a000;
+pub const BCRYPTPRIMITIVES_BASE: u64 = COMPAT + 0x1_b000;
+pub const UXTHEME_BASE: u64 = COMPAT + 0x1_c000;
+
+// Flow's Win32 compatibility profile, shared by the PEB and RtlGetVersion.
+// It is not a claim to implement Windows 10 or any of its builds.
+pub const WIN_MAJOR: u32 = 10;
+pub const WIN_MINOR: u32 = 0;
+pub const WIN_BUILD: u16 = 0;
+pub const WIN_PLATFORM: u32 = 2; // VER_PLATFORM_WIN32_NT
 /// COM, in the process's own tables: four read-only pages of
 /// vtables (built by the kernel at load, pointing only at
 /// compatibility trampolines) and four read/write NX pages of
@@ -132,12 +144,20 @@ pub const COM_TABLE_PAGES: u64 = 4;
 /// a whole 512x512 staging layer or a 1 MiB vertex buffer at once.
 pub const COM_MAP: u64 = 0x0000_6300_0000_0000;
 pub const COM_MAP_PAGES: u64 = 512; // 2 MiB, the staging/Map bound
-/// Static TLS blocks: one 2 KiB slot per image TLS index per
-/// thread (21 x 9 slots), mapped read/write NX for every process.
+/// Static TLS blocks for every thread, mapped read/write NX:
+/// DLL slots are 2 KiB, with a separate 8 KiB block for the EXE.
+/// The ABI-visible TLS index stays independent of its block size.
 pub const TLS_ARENA: u64 = 0x0000_6400_0000_0000;
 pub const TLS_ARENA_PAGES: u64 = 128;
-pub fn tls_block(thread: usize, index: usize) -> u64 {
-    TLS_ARENA + ((thread * MAX_TLS_IMAGES + index) as u64) * TLS_TEMPLATE_MAX
+const DLL_TLS_BYTES_PER_THREAD: u64 = MAX_TLS_IMAGES as u64 * TLS_TEMPLATE_MAX;
+// Pad the per-thread stride so every EXE block is 8 KiB-aligned.
+const TLS_BYTES_PER_THREAD: u64 = (EXE_TLS_TEMPLATE_MAX + DLL_TLS_BYTES_PER_THREAD)
+    .div_ceil(EXE_TLS_TEMPLATE_MAX) * EXE_TLS_TEMPLATE_MAX;
+const _: () = assert!(TLS_BYTES_PER_THREAD * (procs::PE_THREADS as u64 + 1)
+    <= TLS_ARENA_PAGES * PAGE);
+pub fn tls_block(thread: usize, index: usize, is_exe: bool) -> u64 {
+    let offset = if is_exe { 0 } else { EXE_TLS_TEMPLATE_MAX + index as u64 * TLS_TEMPLATE_MAX };
+    TLS_ARENA + thread as u64 * TLS_BYTES_PER_THREAD + offset
 }
 /// Per-thread loader/exception scratch: callback queue, exception
 /// record, context, dispatcher context and handler stack.
@@ -154,6 +174,10 @@ pub const PEB_ADDR: u64 = 0x0000_6000_0003_0000;
 pub const PEB_PAGES: u64 = 6;
 pub const PEB_LDR_OFFSET: u64 = 0x800;
 pub const PEB_PARAMS_OFFSET: u64 = 0x900;
+// x64 RTL_USER_PROCESS_PARAMETERS offsets, shared by the loader and API.
+pub const PARAMS_STD_INPUT: u64 = 0x20;
+pub const PARAMS_STD_OUTPUT: u64 = 0x28;
+pub const PARAMS_STD_ERROR: u64 = 0x30;
 pub const PEB_ENTRIES_OFFSET: u64 = 0xd00;
 pub const PEB_NAMES_OFFSET: u64 = 0x3500;
 pub const PEB_STRINGS_OFFSET: u64 = 0x5d00;
@@ -166,6 +190,7 @@ pub const PEB_MAX_MODULES: usize = 40;
 /// `gs:[0x30]` is the TEB and `gs:[0x60]` the PEB in ring 3.
 pub const TEB_BASE: u64 = 0x0000_6000_0004_0000;
 pub const TEB_STRIDE: u64 = 0x2000;
+pub const TEB_LAST_STATUS: u64 = 0x1250;
 pub fn teb_address(index: usize) -> u64 {
     TEB_BASE + index as u64 * TEB_STRIDE
 }
@@ -183,20 +208,19 @@ pub const STD_HANDLE: u64 = 0xf10f;
 pub const COMMAND_LINE_W: u64 = COMMAND_LINE + 512;
 pub const VIRTUAL_ARENA: u64 = 0x0000_6100_0000_0000;
 pub const HEAP_ARENA: u64 = 0x0000_6200_0000_0000;
-/// Arena ceilings: 64 MiB each for VirtualAlloc and the process
-/// heap.  What one program really gets is seven twenty-fourths
-/// of its pool (main.rs), capped here -- 56 MiB each at the
-/// full 192 MiB pool
-/// a 768 MiB machine gives each slot -- so a small machine still
-/// runs small programs with smaller arenas instead of refusing
-/// everything; the bitmaps in win32.rs are sized for these
-/// ceilings.
+/// Each RAM-backed arena is carved from its process's private pool,
+/// with a 72 MiB cap. The allocator bitmaps in win32.rs are derived
+/// from these caps so they can describe every page the loader maps.
 pub const VIRTUAL_PAGES: u64 = 18432; // 72 MiB ceiling
 pub const HEAP_PAGES: u64 = 18432; // 72 MiB ceiling
-/// One EXE or DLL file on FLOWDATA, streamed in chunks.
-pub const MAX_FILE: usize = 32 * 1024 * 1024;
-/// One image mapped (headers plus sections, BSS included).
-pub const MAX_IMAGE: u64 = 64 * 1024 * 1024;
+/// Bound the primary PE independently from its dependencies. RustyFiles
+/// v1.3.4 x64 is about 94 MiB both on disk and in memory. This ceiling
+/// stays below the fixed 256 MiB stack offset and the slot still charges
+/// all committed frames to its actual, RAM-dependent budget.
+pub const MAX_EXE_FILE: usize = 112 * 1024 * 1024;
+pub const MAX_EXE_IMAGE: u64 = 112 * 1024 * 1024;
+const MAX_DLL_FILE: usize = 32 * 1024 * 1024;
+const MAX_DLL_IMAGE: u64 = 64 * 1024 * 1024;
 const MAX_SECTIONS: usize = 16;
 pub const MAX_EXPORTS: usize = 1024;
 /// Headers plus sections for the EXE and four DLLs, plus compat.
@@ -381,6 +405,7 @@ pub struct Loaded {
     pub executable: [(u64, u64); MAX_SECTIONS * (1 + MAX_DLLS)],
     pub executable_count: usize,
     pub exe_tls_index: u32,
+    pub exe_tls_template: [u8; EXE_TLS_TEMPLATE_MAX as usize],
     pub exe_tls_start: u64,
     pub exe_tls_end: u64,
     pub exe_tls_zero_fill: u64,
@@ -486,8 +511,11 @@ fn parse(b: &[u8], file_len: usize, want_dll: bool) -> Result<Pe, &'static str> 
     if !file_alignment.is_power_of_two() || !(512..=65536).contains(&file_alignment) {
         return bad("corrupt PE: bad file alignment");
     }
-    if size_of_image > MAX_IMAGE {
-        return bad("unsupported image: larger than 64 MiB when mapped");
+    if want_dll && size_of_image > MAX_DLL_IMAGE {
+        return bad("unsupported DLL image: larger than 64 MiB when mapped");
+    }
+    if !want_dll && size_of_image > MAX_EXE_IMAGE {
+        return bad("unsupported EXE image: larger than 112 MiB when mapped");
     }
     if size_of_headers > b.len() as u64 && b.len() < file_len {
         return bad("unsupported image: headers larger than 64 KiB");
@@ -1144,7 +1172,68 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"DeleteFileW", 460, 1),
     (b"kernel32.dll", b"MoveFileW", 461, 2),
     (b"kernel32.dll", b"CopyFileW", 462, 3),
+    (b"kernel32.dll", b"WaitOnAddress", 879, 4),
+    (b"kernel32.dll", b"WakeByAddressSingle", 880, 1),
+    (b"kernel32.dll", b"WakeByAddressAll", 881, 1),
+    (b"kernel32.dll", b"HeapSize", 463, 3),
+    (b"kernel32.dll", b"GetDiskFreeSpaceExW", 464, 4),
+    (b"kernel32.dll", b"GetDiskFreeSpaceW", 465, 5),
     (b"d3d11.dll", b"D3D11CreateDevice", 99, 10),
+    (b"kernel32.dll", b"SystemTimeToFileTime", 466, 2),
+    (b"kernel32.dll", b"FileTimeToSystemTime", 467, 2),
+    (b"kernel32.dll", b"GetFileType", 468, 1),
+    (b"ntdll.dll", b"RtlGetVersion", 469, 1),
+    (b"ntdll.dll", b"NtQueryInformationProcess", 470, 5),
+    (b"kernel32.dll", b"GetModuleFileNameW", 471, 3),
+    (b"kernel32.dll", b"QueryFullProcessImageNameW", 472, 4),
+    (b"kernel32.dll", b"GetSystemTime", 473, 1),
+    (b"kernel32.dll", b"GetLocalTime", 474, 1),
+    (b"kernel32.dll", b"GetProcessId", 475, 1),
+    (b"kernel32.dll", b"GetExitCodeProcess", 476, 2),
+    (b"kernel32.dll", b"GetFinalPathNameByHandleW", 477, 4),
+    (b"bcryptprimitives.dll", b"ProcessPrng", 478, 2),
+    (b"uxtheme.dll", b"OpenThemeDataForDpi", 479, 3),
+    (b"uxtheme.dll", b"CloseThemeData", 480, 1),
+    (b"uxtheme.dll", b"HitTestThemeBackground", 481, 9),
+    (b"uxtheme.dll", b"OpenThemeData", 482, 2),
+    (b"kernel32.dll", b"SetFilePointerEx", 483, 4),
+    (b"kernel32.dll", b"GetACP", 484, 0),
+    (b"kernel32.dll", b"GetOEMCP", 485, 0),
+    (b"kernel32.dll", b"IsValidCodePage", 486, 1),
+    (b"kernel32.dll", b"GetCPInfo", 487, 2),
+    (b"kernel32.dll", b"GetOverlappedResult", 488, 4),
+    (b"kernel32.dll", b"SetStdHandle", 489, 2),
+    (b"kernel32.dll", b"SetFileCompletionNotificationModes", 490, 2),
+    (b"kernel32.dll", b"WaitForSingleObjectEx", 491, 3),
+    (b"kernel32.dll", b"QueueUserAPC", 492, 3),
+    (b"kernel32.dll", b"CancelIo", 493, 1),
+    (b"kernel32.dll", b"CancelIoEx", 494, 2),
+    (b"kernel32.dll", b"GlobalMemoryStatusEx", 495, 1),
+    (b"kernel32.dll", b"SetThreadPriorityBoost", 496, 2),
+    (b"kernel32.dll", b"GetThreadPriorityBoost", 497, 2),
+    (b"kernel32.dll", b"CreateProcessW", 498, 10),
+    (b"kernel32.dll", b"LockFileEx", 882, 6),
+    (b"kernel32.dll", b"UnlockFileEx", 883, 5),
+    (b"kernel32.dll", b"CreateNamedPipeW", 884, 8),
+    (b"kernel32.dll", b"ConnectNamedPipe", 885, 2),
+    (b"kernel32.dll", b"OpenProcess", 886, 3),
+    (b"kernel32.dll", b"LocalAlloc", 887, 2),
+    (b"kernel32.dll", b"LocalFree", 888, 1),
+    (b"kernel32.dll", b"DeviceIoControl", 889, 8),
+    (b"kernel32.dll", b"SetFileAttributesW", 890, 2),
+    (b"kernel32.dll", b"SetFileAttributesA", 891, 2),
+    (b"kernel32.dll", b"ReadFileEx", 892, 5),
+    (b"kernel32.dll", b"SleepEx", 893, 2),
+    (b"ntdll.dll", b"RtlNtStatusToDosError", 894, 1),
+    (b"ntdll.dll", b"NtQueryVolumeInformationFile", 895, 5),
+    (b"ntdll.dll", b"NtCancelIoFileEx", 896, 3),
+    (b"ntdll.dll", b"NtReadFile", 897, 9),
+    (b"ntdll.dll", b"NtDeviceIoControlFile", 898, 10),
+    (b"ntdll.dll", b"RtlDecompressBufferEx", 899, 7),
+    (b"ntdll.dll", b"NtWriteFile", 900, 9),
+    (b"ntdll.dll", b"NtQueryObject", 901, 5),
+    (b"ntdll.dll", b"NtQuerySystemInformation", 902, 4),
+    (b"kernel32.dll", b"WaitNamedPipeW", 903, 2),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2002,7 +2091,72 @@ global_asm!(
     FLOW_WIN32 460, 1
     FLOW_WIN32 461, 2
     FLOW_WIN32 462, 3
+    FLOW_WIN32 879, 4
+    FLOW_WIN32 880, 1
+    FLOW_WIN32 881, 1
+    FLOW_WIN32 463, 3
+    FLOW_WIN32 464, 4
+    FLOW_WIN32 465, 5
     FLOW_WIN32 99, 10
+    FLOW_WIN32 466, 2
+    FLOW_WIN32 467, 2
+    FLOW_WIN32 468, 1
+    FLOW_WIN32 469, 1
+    FLOW_WIN32 470, 5
+    FLOW_WIN32 471, 3
+    FLOW_WIN32 472, 4
+    FLOW_WIN32 473, 1
+    FLOW_WIN32 474, 1
+    FLOW_WIN32 475, 1
+    FLOW_WIN32 476, 2
+    FLOW_WIN32 477, 4
+    FLOW_WIN32 478, 2
+    FLOW_WIN32 479, 3
+    FLOW_WIN32 480, 1
+    FLOW_WIN32 481, 9
+    FLOW_WIN32 482, 2
+    FLOW_WIN32 483, 4
+    FLOW_WIN32 484, 0
+    FLOW_WIN32 485, 0
+    FLOW_WIN32 486, 1
+    FLOW_WIN32 487, 2
+    FLOW_WIN32 488, 4
+    FLOW_WIN32 489, 2
+    FLOW_WIN32 490, 2
+    mov r11d, 491
+    jmp flow_win32_alertable_wait
+    .balign 32
+    FLOW_WIN32 492, 3
+    FLOW_WIN32 493, 1
+    FLOW_WIN32 494, 2
+    FLOW_WIN32 495, 1
+    FLOW_WIN32 496, 2
+    FLOW_WIN32 497, 2
+    FLOW_WIN32 498, 10
+    FLOW_WIN32 882, 6
+    FLOW_WIN32 883, 5
+    FLOW_WIN32 884, 8
+    FLOW_WIN32 885, 2
+    FLOW_WIN32 886, 3
+    FLOW_WIN32 887, 2
+    FLOW_WIN32 888, 1
+    FLOW_WIN32 889, 8
+    FLOW_WIN32 890, 2
+    FLOW_WIN32 891, 2
+    FLOW_WIN32 892, 5
+    mov r11d, 893
+    jmp flow_win32_alertable_wait
+    .balign 32
+    FLOW_WIN32 894, 1
+    FLOW_WIN32 895, 5
+    FLOW_WIN32 896, 3
+    FLOW_WIN32 897, 9
+    FLOW_WIN32 898, 10
+    FLOW_WIN32 899, 7
+    FLOW_WIN32 900, 9
+    FLOW_WIN32 901, 5
+    FLOW_WIN32 902, 4
+    FLOW_WIN32 903, 2
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -2689,6 +2843,22 @@ global_asm!(
         je 5f
         cmp r11d, 391
         je 5f
+        cmp r11d, 879
+        je 5f
+        cmp r11d, 488
+        je 5f
+        cmp r11d, 498
+        je 5f
+        cmp r11d, 882
+        je 5f
+        cmp r11d, 885
+        je 5f
+        cmp r11d, 903
+        je 5f
+        cmp r11d, 4
+        je 5f
+        cmp r11d, 5
+        je 5f
         cmp r11d, 512
         jne 3f
     5:  mov eax, 3
@@ -2698,6 +2868,39 @@ global_asm!(
         mov rsi, [rsp + 8]
         add rsp, 160
         ret
+    flow_win32_alertable_wait:
+        # Win64: align the callback stack and leave its 32-byte home
+        # space. The next 128 bytes are our syscall argument block.
+        # Offsets +56 (draining) and +64..+96 (target and args) are internal.
+        sub rsp, 184
+        mov [rsp + 160], rdi
+        mov [rsp + 168], rsi
+        mov [rsp + 176], r11d   # operation survives callbacks and yields
+        mov [rsp + 32], rcx
+        mov [rsp + 40], rdx
+        mov [rsp + 48], r8
+        mov qword ptr [rsp + 56], 0
+    72: mov edi, [rsp + 176]
+        lea rsi, [rsp + 32]
+        mov eax, 7
+        int 0x80
+        cmp rax, 0x41504346      # RING3_APC
+        je 73f
+        cmp rax, 0x464c4f57      # RING3_WAIT
+        je 74f
+        mov rdi, [rsp + 160]
+        mov rsi, [rsp + 168]
+        add rsp, 184
+        ret
+    73: mov rcx, [rsp + 72]
+        mov rdx, [rsp + 80]
+        mov r8, [rsp + 88]
+        call qword ptr [rsp + 64]
+        mov qword ptr [rsp + 56], 1
+        jmp 72b
+    74: mov eax, 3
+        int 0x80
+        jmp 72b
     flow_win32_dispatch:
         # Ask the kernel to validate the MSG and return the registered
         # WndProc, then call it here, in the EXE's own ring-3 context,
@@ -3513,6 +3716,16 @@ pub fn thread_return_address() -> u64 {
 /// The trampoline one system function lives at, for imports and
 /// for GetProcAddress alike: one address, however it was found.
 pub fn compat_address(dll: &[u8], name: &[u8]) -> Option<u64> {
+    // This is one specific Windows API-set contract, not generic DLL
+    // name rewriting. Unimplemented exports still fail binding.
+    let dll = if dll.eq_ignore_ascii_case(SYNCH_ADDRESS_API_SET) {
+        if !matches!(name, b"WaitOnAddress" | b"WakeByAddressSingle" | b"WakeByAddressAll") {
+            return None;
+        }
+        b"kernel32.dll".as_slice()
+    } else {
+        dll
+    };
     if dll.eq_ignore_ascii_case(b"kernel32.dll") && name == b"ExitProcess" {
         let start = flow_win32_compat as *const () as u64;
         return Some(COMPAT + (flow_win32_exit_process as *const () as u64 - start));
@@ -3556,9 +3769,7 @@ struct Places {
 /// 64 KiB (headers and section table) are read and checked, then
 /// every section's raw bytes are read from disk in bounded
 /// chunks straight into the frames they will run from.  No
-/// whole-file buffer ever sits beside the mapped image, so a
-/// 32 MiB file costs its image and nothing like its file size
-/// again -- the duplicate copy was half the old size limit.
+/// whole-file buffer ever sits beside the mapped image.
 fn map_image(
     frames: &mut Frames,
     space: &mut paging::AddressSpace,
@@ -3606,18 +3817,16 @@ fn map_image(
         // interrupts-off load should already prevent) refuses the
         // whole image rather than running a torn section.
         let copy = (raw_size as u64).min(virtual_size) as usize;
-        let mut done = 0usize;
-        while done < copy {
-            let want = (copy - done).min(64 * 1024);
-            let out = unsafe {
-                core::slice::from_raw_parts_mut((frame as usize + done) as *mut u8, want)
-            };
-            if storage::read_file_at(path, raw_at + done, out) != Some(want) {
+        if copy != 0 {
+            // FAT walks to raw_at once per section, rather than once
+            // per 64 KiB. The storage layer still bounds each DMA
+            // request to 64 KiB, and `copy` fits the owned extent.
+            let out = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, copy) };
+            if storage::read_file_at(path, raw_at, out) != Some(copy) {
                 return Err(Error::new(
                     "disk read was short or the image changed while loading",
                 ));
             }
-            done += want;
         }
         for offset in (0..mapped).step_by(PAGE as usize) {
             space
@@ -3741,8 +3950,11 @@ struct Descriptor {
     first: u64,
 }
 
+const SYNCH_ADDRESS_API_SET: &[u8] = b"api-ms-win-core-synch-l1-2-0.dll";
+
 fn system_dll(name: &[u8]) -> bool {
     [
+        SYNCH_ADDRESS_API_SET,
         b"kernel32.dll".as_slice(),
         b"user32.dll",
         b"gdi32.dll",
@@ -3758,6 +3970,9 @@ fn system_dll(name: &[u8]) -> bool {
         b"dwmapi.dll",
         b"windowscodecs.dll",
         b"shlwapi.dll",
+        b"ntdll.dll",
+        b"bcryptprimitives.dll",
+        b"uxtheme.dll",
     ]
     .iter()
     .any(|d| name.eq_ignore_ascii_case(d))
@@ -3941,16 +4156,17 @@ fn export_address(m: &Mapped, wanted: &[u8]) -> Result<u64, Error> {
         .ok_or_else(|| Error::named("unsupported DLL import '", wanted, "': not exported"))
 }
 
-/// A DLL name the loader will even look for: one plain 8.3 `.DLL`
-/// component.  A path, a traversal, a drive or a long name in an
-/// import table is refused before the disk is asked anything.
-fn plain_dll_name(name: &[u8]) -> bool {
+/// One plain ASCII .DLL basename, capped at 63 bytes (the PE
+/// descriptor, queue and wide-name buffer reserve byte 64 for NUL).
+/// No paths, traversal, drive selectors, whitespace or extra dots.
+/// FAT looks up the same bounded spelling as other FLOWDATA reads.
+pub(super) fn plain_dll_name(name: &[u8]) -> bool {
     let Some(dot) = name.iter().position(|&b| b == b'.') else {
         return false;
     };
     let (stem, ext) = (&name[..dot], &name[dot + 1..]);
     !stem.is_empty()
-        && stem.len() <= 8
+        && stem.len() <= 59
         && ext.eq_ignore_ascii_case(b"DLL")
         && stem
             .iter()
@@ -3970,7 +4186,7 @@ fn read_dll(
         return Err(Error::named(
             "unsupported DLL '",
             name,
-            "': one plain 8.3 .DLL name only",
+            "': one plain .DLL basename (1-59 stem bytes) only",
         ));
     }
     let mut candidates = [[0u8; 96]; 2];
@@ -3978,12 +4194,15 @@ fn read_dll(
     let mut count = 0;
     if let Some(slash) = exe_path.iter().rposition(|&b| b == b'/') {
         let n = slash + 1 + name.len();
-        if n <= 96 {
-            candidates[0][..slash + 1].copy_from_slice(&exe_path[..slash + 1]);
-            candidates[0][slash + 1..n].copy_from_slice(name);
-            lens[0] = n;
-            count = 1;
+        if n > candidates[0].len() {
+            // Do not silently skip the preferred directory and load a
+            // different root DLL just because its joined path is long.
+            return Err(Error::named("DLL path exceeds 96 bytes: ", name, ""));
         }
+        candidates[0][..slash + 1].copy_from_slice(&exe_path[..slash + 1]);
+        candidates[0][slash + 1..n].copy_from_slice(name);
+        lens[0] = n;
+        count = 1;
     }
     candidates[count][..name.len()].copy_from_slice(name);
     lens[count] = name.len();
@@ -4006,11 +4225,11 @@ fn read_dll(
     if directory {
         return Err(Error::named("DLL is a directory, not a DLL: ", name, ""));
     }
-    if size == 0 || size as usize > MAX_FILE {
+    if size == 0 || size as usize > MAX_DLL_FILE {
         let mut error = Error::named("DLL too large or empty: ", name, " is ");
         error.add_num(size as u64);
         error.add(b" bytes; limit is ");
-        error.add_num(MAX_FILE as u64);
+        error.add_num(MAX_DLL_FILE as u64);
         error.add(b" bytes (32 MiB)");
         return Err(error);
     }
@@ -4027,6 +4246,11 @@ fn dll_slot(
     count: &mut usize,
     name: &[u8],
 ) -> Result<usize, Error> {
+    if !plain_dll_name(name) {
+        return Err(Error::named(
+            "unsupported DLL '", name, "': one plain .DLL basename (1-59 stem bytes) only",
+        ));
+    }
     for i in 0..*count {
         if names[i][..lens[i]].eq_ignore_ascii_case(name) {
             return Ok(i);
@@ -4093,14 +4317,23 @@ fn tls_facts(m: &Mapped) -> Result<Option<TlsFacts>, Error> {
                 .checked_add(len)
                 .is_some_and(|e| e <= m.base + m.pe.image_size)
     };
-    if end < start
-        || end - start + zero_fill > TLS_TEMPLATE_MAX
-        || !inside(start, end - start)
+    let template_len = end
+        .checked_sub(start)
+        .ok_or("corrupt image: TLS template ends before it starts")?;
+    let capacity = if m.base == BASE { EXE_TLS_TEMPLATE_MAX } else { TLS_TEMPLATE_MAX };
+    if template_len.checked_add(zero_fill).is_none_or(|total| total > capacity) {
+        return Err(Error::new(if m.base == BASE {
+            "unsupported EXE: TLS template over 8 KiB"
+        } else {
+            "unsupported DLL: TLS template over 2 KiB"
+        }));
+    }
+    if !inside(start, template_len)
         || !inside(index_at, 4)
         || (callbacks != 0 && !inside(callbacks, 8))
     {
         return Err(Error::new(
-            "unsupported image: TLS template over 2 KiB or outside the image",
+            "corrupt image: TLS directory points outside the image",
         ));
     }
     // The index word must be writable data the loader may write.
@@ -4227,7 +4460,7 @@ fn collect_delay(
             return Err(Error::named(
                 "unsupported delay DLL '",
                 &dll[..dll_len],
-                "': one plain 8.3 .DLL name only",
+                "': one plain .DLL basename (1-59 stem bytes) only",
             ));
         }
         for i in 0..1025u64 {
@@ -4327,7 +4560,7 @@ fn graph_places() -> &'static mut Places {
 /// first.  Delay imports are checked and recorded, not loaded.
 /// TLS templates/callbacks and exception directories are checked
 /// and recorded for the runtime.  The caller has already checked
-/// the safe path, existence and 32 MiB file limit and holds
+/// the safe path, existence and EXE file limit and holds
 /// interrupts off; every frame comes from the reusable PE slot
 /// pool, so a refusal halfway through still cannot leak into the
 /// next run.
@@ -4628,10 +4861,11 @@ pub fn load(
                 len + facts.zero_fill as usize;
         }
     }
+    let mut exe_tls_template = [0u8; EXE_TLS_TEMPLATE_MAX as usize];
     if let Some(facts) = &exe_tls {
         let len = (facts.end - facts.start) as usize;
         exe.image
-            .read(facts.start - exe.base, &mut tls_templates[exe_tls_index as usize][..len])
+            .read(facts.start - exe.base, &mut exe_tls_template[..len])
             .ok_or("corrupt image: TLS template unmapped")?;
         tls_template_lens[exe_tls_index as usize] = len + facts.zero_fill as usize;
     }
@@ -4650,6 +4884,7 @@ pub fn load(
         executable: places.executable,
         executable_count: places.executable_count,
         exe_tls_index,
+        exe_tls_template,
         exe_tls_start: exe_tls.as_ref().map_or(0, |f| f.start),
         exe_tls_end: exe_tls.as_ref().map_or(0, |f| f.end),
         exe_tls_zero_fill: exe_tls.as_ref().map_or(0, |f| f.zero_fill),
@@ -4771,6 +5006,12 @@ pub fn load_runtime_graph(
          -> Option<usize> {
             (0..count).find(|&i| names[i][..lens[i]].eq_ignore_ascii_case(name))
         };
+        if !plain_dll_name(root_name) {
+            return Err((Error::named(
+                "unsupported DLL '", root_name,
+                "': one plain .DLL basename (1-59 stem bytes) only",
+            ), 0));
+        }
         queue_names[0][..root_name.len()].copy_from_slice(root_name);
         queue_lens[0] = root_name.len();
         count = 1;

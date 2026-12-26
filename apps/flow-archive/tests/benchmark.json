@@ -1,0 +1,8 @@
+{
+  "input_MiB": 64,
+  "output_MiB": 32.04,
+  "compress_seconds": 0.99,
+  "extract_seconds": 0.04,
+  "verified_identical": true,
+  "note": "cloud Linux synthetic mix, not Windows or typical archive rate"
+}

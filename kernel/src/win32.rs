@@ -28,9 +28,14 @@ use super::*;
 const STD_HANDLE: u64 = pe::STD_HANDLE;
 const HEAP_HANDLE: u64 = 0xf1ea;
 const INVALID: u64 = u64::MAX;
+const CURRENT_PROCESS_HANDLE: u64 = u64::MAX;
 const MAX_FILE: usize = storage::MAX_STREAM_FILE; // 32 MiB, streamed
 const FILE_CHUNK: usize = 64 * 1024;
 const HANDLES: usize = 4;
+// Derive every allocator bitmap from the loader's actual arena cap;
+// an increase in its pool budget must not outgrow the backing map.
+const VIRTUAL_BITMAP_WORDS: usize = (pe::VIRTUAL_PAGES as usize).div_ceil(64);
+const HEAP_BITMAP_WORDS: usize = (pe::HEAP_PAGES as usize * (PAGE as usize / 256)).div_ceil(64);
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -38,6 +43,8 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_WRITE_PROTECT: u32 = 19;
+const ERROR_GEN_FAILURE: u32 = 31;
+const ERROR_NEGATIVE_SEEK: u32 = 131;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_FILE_EXISTS: u32 = 80;
@@ -66,6 +73,9 @@ struct File {
     readable: bool,
     writable: bool,
     append: bool,
+    overlapped: bool,
+    io_signalled: bool,
+    io_skip_file_event: bool,
     position: usize,
     size: usize,
     /// 0 = C: (FLOWDATA), 1 = D: (read-only NTFS).  win_files.rs.
@@ -80,6 +90,9 @@ const NO_FILE: File = File {
     readable: false,
     writable: false,
     append: false,
+    overlapped: false,
+    io_signalled: false,
+    io_skip_file_event: false,
     position: 0,
     size: 0,
     drive: 0,
@@ -92,12 +105,14 @@ struct Allocation {
     used: bool,
     at: usize, // pages for VirtualAlloc, 256-byte units for the heap
     units: usize,
+    requested_bytes: usize, // logical allocation size, not arena padding
 }
 
 const NO_ALLOCATION: Allocation = Allocation {
     used: false,
     at: 0,
     units: 0,
+    requested_bytes: 0,
 };
 
 /// One bounded extra thread.  The object lives until the thread has
@@ -135,7 +150,7 @@ const NO_THREAD: Thread = Thread {
 #[derive(Clone, Copy)]
 struct WaitState {
     active: bool,
-    kind: u8, // 1 WaitForSingleObject, 2 Sleep, 3 WaitForMultipleObjects
+    kind: u8, // 2 Sleep, 3 wait on handles, 4 WaitOnAddress
     handle: u64,
     handles: [u64; 16],
     handle_count: usize,
@@ -143,6 +158,8 @@ struct WaitState {
     timeout: u32,
     deadline: u64, // PIT ticks
     infinite: bool,
+    address_signaled: bool,
+    address_wait_order: u64,
 }
 
 const NO_WAIT: WaitState = WaitState {
@@ -155,6 +172,8 @@ const NO_WAIT: WaitState = WaitState {
     timeout: 0,
     deadline: 0,
     infinite: false,
+    address_signaled: false,
+    address_wait_order: 0,
 };
 
 
@@ -215,6 +234,13 @@ const NO_DISPATCH: Dispatch = Dispatch {
     handled_resume: false,
 };
 
+#[derive(Clone, Copy)]
+struct ThemeSlot {
+    token: u64,
+    dpi: u32,
+}
+const NO_THEME: ThemeSlot = ThemeSlot { token: 0, dpi: 0 };
+
 struct State {
     /// The calling thread's last error while a call runs; `call`
     /// swaps it with that thread's own slot in `last_errors`, so the
@@ -222,23 +248,32 @@ struct State {
     /// EXE had one thread.
     last_error: u32,
     next_generation: u32,
+    themes: [ThemeSlot; 8],
+    theme_generation: u64,
     files: [File; HANDLES],
-    /// This program's arena size in pages (main.rs arena_pages):
-    /// a quarter of its pool, 16384 pages = 64 MiB at most.  The
-    /// bitmaps are sized for that ceiling; allocations never
-    /// pass the real size.
+    volume_handles: [u64; 4],
+    overlapped_reads: [OverlappedRead; IO_SLOTS],
+    next_io_order: u64,
+    /// This program's arena size in pages (main.rs arena_pages),
+    /// bounded by both bitmap capacities.
     arena_pages: usize,
-    virtual_bitmap: [u64; 256], // 16384 pages = 64 MiB ceiling
+    virtual_bitmap: [u64; VIRTUAL_BITMAP_WORDS],
     virtual_allocations: [Allocation; 128],
-    heap_bitmap: [u64; 4096], // 262144 units of 256 bytes = 64 MiB
+    heap_bitmap: [u64; HEAP_BITMAP_WORDS],
     heap_allocations: [Allocation; 256],
+    local_allocations: [Allocation; 64],
     gui: Gui,
     main_running: bool,
     next_thread_id: u32,
     threads: [Thread; PE_THREADS],
+    children: [Child; CHILD_RECORDS],
+    spawns: [Spawn; PE_THREADS + 1],
     /// Index 0 is the main thread, 1.. the extra-thread slots.
     last_errors: [u32; PE_THREADS + 1],
     waits: [WaitState; PE_THREADS + 1],
+    pipe_waits: [PipeNameWait; PE_THREADS + 1],
+    apcs: [ApcQueue; PE_THREADS + 1],
+    next_address_wait_order: u64,
     /// The loaded images, for module handles and GetProcAddress:
     /// FLOWDATA paths as loaded, every DLL the loader mapped (in
     /// initialization order, pinned), and the named exports it
@@ -277,6 +312,7 @@ struct State {
     exe_image_size: u64,
     exe_entry: u64,
     exe_tls_index: u32,
+    exe_tls_template: [u8; pe::EXE_TLS_TEMPLATE_MAX as usize],
     exe_tls_callbacks: u64,
     exe_exception_rva: u64,
     exe_exception_size: u64,
@@ -310,18 +346,29 @@ struct State {
 const EMPTY: State = State {
     last_error: 0,
     next_generation: 1,
+    themes: [NO_THEME; 8],
+    theme_generation: 1,
     files: [NO_FILE; HANDLES],
+    volume_handles: [0; 4],
+    overlapped_reads: [NO_OVERLAPPED_READ; IO_SLOTS],
+    next_io_order: 0,
     arena_pages: 0,
-    virtual_bitmap: [0; 256],
+    virtual_bitmap: [0; VIRTUAL_BITMAP_WORDS],
     virtual_allocations: [NO_ALLOCATION; 128],
-    heap_bitmap: [0; 4096],
+    heap_bitmap: [0; HEAP_BITMAP_WORDS],
     heap_allocations: [NO_ALLOCATION; 256],
+    local_allocations: [NO_ALLOCATION; 64],
     gui: NO_GUI,
     main_running: false,
     next_thread_id: 104,
     threads: [NO_THREAD; PE_THREADS],
+    children: [NO_CHILD; CHILD_RECORDS],
+    spawns: [NO_SPAWN; PE_THREADS + 1],
     last_errors: [0; PE_THREADS + 1],
     waits: [NO_WAIT; PE_THREADS + 1],
+    pipe_waits: [NO_PIPE_NAME_WAIT; PE_THREADS + 1],
+    apcs: [NO_APCS; PE_THREADS + 1],
+    next_address_wait_order: 0,
     exe_path: [0; 64],
     exe_path_len: 0,
     dlls: [pe::NO_DLL; pe::MAX_DLLS],
@@ -337,6 +384,7 @@ const EMPTY: State = State {
     clipboard_open: false,
     reg_names: [[0; 32]; 8], reg_lens: [0; 8], reg_count: 0, com_count: 0,
     exe_image_size: 0, exe_entry: 0, exe_tls_index: pe::NO_TLS_INDEX,
+    exe_tls_template: [0; pe::EXE_TLS_TEMPLATE_MAX as usize],
     exe_tls_callbacks: 0, exe_exception_rva: 0, exe_exception_size: 0,
     dll_deps: [[0; 8]; pe::MAX_DLLS], dll_dep_counts: [0; pe::MAX_DLLS],
     delay_entries: [pe::NO_DELAY; pe::MAX_DELAY_ENTRIES], delay_count: 0,
@@ -387,6 +435,13 @@ pub fn reset(slot: usize) {
     // before this reset, whatever ended the program.  The other
     // program's DirectX device, if it holds one, stays.
     dx_reset(active_process());
+    for r in &mut state().overlapped_reads {
+        release_io_event(r.event.take(), false);
+        *r = NO_OVERLAPPED_READ;
+    }
+    state().next_io_order = 0;
+    release_file_locks(pe_process(slot), None);
+    reset_named_pipes(pe_process(slot));
     sync_reset_process(slot);
     drag_reset_process(slot);
     // In place, never by copying EMPTY: the control text alone
@@ -395,12 +450,15 @@ pub fn reset(slot: usize) {
     let s = state();
     s.last_error = 0;
     s.next_generation = 1;
+    s.themes = [NO_THEME; 8];
     for f in &mut s.files { f.used = false; f.size = 0; f.position = 0; f.path_len = 0; }
+    s.volume_handles = [0; 4];
     s.arena_pages = 0;
-    s.virtual_bitmap = [0; 256];
+    s.virtual_bitmap = [0; VIRTUAL_BITMAP_WORDS];
     s.virtual_allocations = [NO_ALLOCATION; 128];
-    s.heap_bitmap = [0; 4096];
+    s.heap_bitmap = [0; HEAP_BITMAP_WORDS];
     s.heap_allocations = [NO_ALLOCATION; 256];
+    s.local_allocations = [NO_ALLOCATION; 64];
     for i in 0..MAX_BITMAPS { release_gdi_surface(i); }
     let cursor = s.gui.cursor; s.gui = NO_GUI; s.gui.cursor = cursor;
     image_lists_clear(); // pictures never cross programs either
@@ -408,8 +466,13 @@ pub fn reset(slot: usize) {
     s.main_running = false;
     s.next_thread_id = main_thread_id() + 4;
     s.threads = [NO_THREAD; PE_THREADS];
+    s.children = [NO_CHILD; CHILD_RECORDS];
+    s.spawns = [NO_SPAWN; PE_THREADS + 1];
     s.last_errors = [0; PE_THREADS + 1];
     s.waits = [NO_WAIT; PE_THREADS + 1];
+    s.pipe_waits = [NO_PIPE_NAME_WAIT; PE_THREADS + 1];
+    s.apcs = [NO_APCS; PE_THREADS + 1];
+    s.next_address_wait_order = 0;
     s.exe_path_len = 0;
     s.dlls = [pe::NO_DLL; pe::MAX_DLLS];
     s.dll_count = 0;
@@ -452,6 +515,7 @@ pub fn begin_process(slot: usize, path: &[u8], loaded: &pe::Loaded, arena_pages:
     state.exe_image_size = loaded.image_size;
     state.exe_entry = loaded.exe_entry;
     state.exe_tls_index = loaded.exe_tls_index;
+    state.exe_tls_template = loaded.exe_tls_template;
     state.exe_tls_callbacks = loaded.exe_tls_callbacks;
     state.exe_exception_rva = loaded.exe_exception_rva;
     state.exe_exception_size = loaded.exe_exception_size;
@@ -593,6 +657,8 @@ fn storage_error(why: &str) -> u32 {
         "that name already exists" | "that name already exists; nothing replaced" => {
             ERROR_ALREADY_EXISTS
         }
+        "a folder in that path does not exist" | "a folder in that path is a file" => ERROR_PATH_NOT_FOUND,
+        "unsupported file attributes" | "unsupported existing file attributes" => ERROR_NOT_SUPPORTED,
         "that file does not exist" | "that source does not exist" | "source not found" => {
             ERROR_FILE_NOT_FOUND
         }
@@ -600,11 +666,47 @@ fn storage_error(why: &str) -> u32 {
     }
 }
 
+fn standard_handle_address(selector: u32) -> Option<u64> {
+    let offset = match selector as i32 {
+        -10 => pe::PARAMS_STD_INPUT,
+        -11 => pe::PARAMS_STD_OUTPUT,
+        -12 => pe::PARAMS_STD_ERROR,
+        _ => return None,
+    };
+    // Use the loader's own process-local storage, not a kernel copy
+    // that can diverge from what the caller reads in its PEB. Do not
+    // follow a guest-writable pointer for a kernel-initiated write.
+    Some(pe::PEB_ADDR + pe::PEB_PARAMS_OFFSET + offset)
+}
+
+fn get_std_handle(process: usize, state: &mut State, selector: u32) -> u64 {
+    let Some(at) = standard_handle_address(selector) else {
+        return fail(state, ERROR_INVALID_PARAMETER, INVALID);
+    };
+    let mut raw = [0u8; 8];
+    if !copy_from_user(process, at, &mut raw) {
+        return fail(state, ERROR_NOACCESS, INVALID);
+    }
+    u64::from_le_bytes(raw)
+}
+
+fn set_std_handle(process: usize, state: &mut State, selector: u32, handle: u64) -> u64 {
+    let Some(at) = standard_handle_address(selector) else {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    };
+    // A standard handle slot does not own or validate the value. The
+    // actual I/O call still checks access, liveness and handle type.
+    if !copy_to_user(process, at, &handle.to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
+
 fn handle_value(slot: usize, generation: u32) -> u64 {
     0x1000 + ((generation as u64 & 0xffff) << 8) + (slot as u64 + 1) * 4
 }
 
-fn find_file(state: &mut State, handle: u64) -> Option<usize> {
+fn find_file(state: &State, handle: u64) -> Option<usize> {
     state
         .files
         .iter()
@@ -613,33 +715,49 @@ fn find_file(state: &mut State, handle: u64) -> Option<usize> {
 }
 
 fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
-    // CreateFileA and CreateFileW are one guarded file; only the
-    // path's proof differs (wide_path, below).
+    // Proof and normalization are separate: local named pipes are
+    // not FLOWDATA files and must never reach the FAT path resolver.
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let n = match if wide {
+        wide_path_utf8(process, a[0], &mut raw)
+    } else {
+        user_path(process, a[0], &mut raw).ok_or(ERROR_NOACCESS)
+    } {
+        Ok(n) => n,
+        Err(e) => return fail(state, e, INVALID),
+    };
+    if raw[..n].eq_ignore_ascii_case(br"\\.\C:") {
+        return open_query_volume(state, a);
+    }
+    if local_pipe_path(&raw[..n]) {
+        return open_named_pipe(process, state, a, &raw[..n]);
+    }
     let mut path = [0u8; PATH_MAX];
-    let (drive, path_len) =
-        match drive_path_argument(process, state, a[0], wide, false, &mut path) {
-            Ok(v) => v,
-            Err(e) => return fail(state, e, INVALID),
-        };
+    let (drive, path_len) = match normalize_drive(&raw[..n], &state.cwd[..state.cwd_len], &mut path, false) {
+        Ok(v) => v,
+        Err(e) => return fail(state, e, INVALID),
+    };
     let access = a[1] as u32;
     let readable = access & 0x8000_0001 != 0;
     let append = access & 4 != 0;
     let writable = access & 0x4000_0002 != 0 || append;
     let disposition = a[4] as u32;
+    let overlapped = a[5] as u32 & FILE_FLAG_OVERLAPPED != 0;
     if (!readable && !writable) || !(1..=5).contains(&disposition) || a[6] != 0 {
         return fail(state, ERROR_INVALID_PARAMETER, INVALID);
     }
     // Security attributes, directories/reparse points, POSIX names,
-    // delete-on-close, no-buffering and overlapped I/O are outside
-    // this subset.  Ordinary attributes and cache hints are accepted.
+    // delete-on-close and no-buffering are outside this subset.
+    // Only read-only OPEN_EXISTING on FLOWDATA supports overlapped reads.
     const UNSUPPORTED: u32 = 0x0000_0010
         | 0x0020_0000
         | 0x0100_0000
         | 0x0200_0000
         | 0x0400_0000
-        | 0x2000_0000
-        | 0x4000_0000;
-    if a[3] != 0 || a[5] as u32 & UNSUPPORTED != 0 {
+        | 0x2000_0000;
+    if a[3] != 0 || a[5] as u32 & UNSUPPORTED != 0
+        || (overlapped && (drive == DRIVE_D || !readable || writable || disposition != 3))
+    {
         return fail(state, ERROR_NOT_SUPPORTED, INVALID);
     }
     // Share mode is accepted and ignored: handles stream the same
@@ -692,6 +810,11 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     let Some(slot) = state.files.iter().position(|f| !f.used) else {
         return fail(state, ERROR_NOT_ENOUGH_MEMORY, INVALID);
     };
+    if truncate && existing.is_some() && drive == DRIVE_C
+        && file_range_conflict(process, 0, &path[..path_len], 0, u64::MAX, true)
+    {
+        return fail(state, ERROR_LOCK_VIOLATION, INVALID);
+    }
     if writable && (existing.is_none() || truncate) {
         // Create/truncate on the disk now, through the same guard as
         // the editor, rather than promising a file that may not exist.
@@ -707,6 +830,9 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     file.readable = readable;
     file.writable = writable;
     file.append = append;
+    file.overlapped = overlapped;
+    file.io_signalled = false;
+    file.io_skip_file_event = false;
     file.drive = drive;
     file.path = path;
     file.path_len = path_len;
@@ -744,13 +870,135 @@ fn refresh_file(state: &mut State, slot: usize) -> bool {
     }
 }
 
+/// GetFinalPathNameByHandleW: the real visible path of a live process-local
+/// file slot. Flow's handles are path-backed (no stable inode handle after a
+/// move/delete), so missing paths fail just like the other file-handle APIs.
+/// On FAT, normalized names are read back from the directory entries rather
+/// than echoing input case or a short alias. NTFS opened names are supported,
+/// but its normalized hardlink identity and NT/GUID namespaces are not.
+fn get_final_path_name_by_handle_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const FILE_NAME_OPENED: u32 = 8;
+    const VOLUME_NAME_NONE: u32 = 4;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let flags = a[3] as u32;
+    let volume = flags & !FILE_NAME_OPENED;
+    match volume {
+        0 | VOLUME_NAME_NONE => {}
+        1 | 2 => return fail(state, ERROR_NOT_SUPPORTED, 0), // GUID / NT device
+        _ => return fail(state, ERROR_INVALID_PARAMETER, 0),
+    }
+    if !refresh_file(state, slot) {
+        return fail(state, ERROR_ACCESS_DENIED, 0);
+    }
+    let file = &state.files[slot];
+    let opened = &file.path[..file.path_len];
+    let mut canonical = [0u8; PATH_MAX];
+    let path = if flags & FILE_NAME_OPENED != 0 {
+        opened
+    } else {
+        if file.drive != DRIVE_C {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        let (mut end, mut total) = (0usize, 0usize);
+        for component in opened.split(|&b| b == b'/') {
+            end += component.len();
+            let Some(entry) = storage::path_entry_info(&opened[..end]) else {
+                return fail(state, ERROR_ACCESS_DENIED, 0);
+            };
+            if entry.name_len == 0 || total + entry.name_len + usize::from(total != 0) >= PATH_MAX {
+                return fail(state, ERROR_FILENAME_EXCED_RANGE, 0);
+            }
+            if total != 0 {
+                canonical[total] = b'/';
+                total += 1;
+            }
+            canonical[total..total + entry.name_len].copy_from_slice(&entry.name[..entry.name_len]);
+            total += entry.name_len;
+            end += 1; // skip the separator before the next component
+        }
+        &canonical[..total]
+    };
+
+    let Ok(text) = core::str::from_utf8(path) else {
+        return fail(state, ERROR_NO_UNICODE_TRANSLATION, 0);
+    };
+    // Capacity and return values are WCHAR counts, NOT bytes. In the
+    // insufficient-buffer case return the required count including the
+    // terminating NUL without touching the caller's output.
+    let prefix = if volume == VOLUME_NAME_NONE {
+        &b"\\"[..]
+    } else if file.drive == DRIVE_C {
+        &b"\\\\?\\C:\\"[..]
+    } else {
+        &b"\\\\?\\D:\\"[..]
+    };
+    let mut wide = [0u8; (PATH_INPUT_MAX + 1) * 2];
+    let mut units = prefix.len();
+    for (i, &ch) in prefix.iter().enumerate() {
+        wide[2 * i] = ch;
+    }
+    for unit in text.encode_utf16() {
+        let unit = if unit == b'/' as u16 { b'\\' as u16 } else { unit };
+        wide[2 * units..2 * units + 2].copy_from_slice(&unit.to_le_bytes());
+        units += 1;
+    }
+    if (a[2] as u32 as usize) <= units {
+        return (units + 1) as u64;
+    }
+    if !copy_to_user(process, a[1], &wide[..2 * (units + 1)]) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    units as u64
+}
+
+/// A cursor move does not allocate, extend, or otherwise modify the file.
+/// Flow accepts nonnegative signed 64-bit positions on its seekable disks.
+fn set_file_pointer_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = find_file(state, a[0]) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let distance = a[1] as i64;
+    let candidate = match a[3] as u32 {
+        0 => i64::try_from(a[1]).ok(), // FILE_BEGIN takes an unsigned distance.
+        1 => (state.files[slot].position as i64).checked_add(distance),
+        2 => {
+            if !refresh_file(state, slot) {
+                return fail(state, ERROR_ACCESS_DENIED, 0);
+            }
+            (state.files[slot].size as i64).checked_add(distance)
+        }
+        _ => return fail(state, ERROR_INVALID_PARAMETER, 0),
+    };
+    let Some(position) = candidate else {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    };
+    if position < 0 {
+        return fail(state, ERROR_NEGATIVE_SEEK, 0);
+    }
+    if a[2] != 0 && !copy_to_user(process, a[2], &position.to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.files[slot].position = position as usize;
+    1
+}
+
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if find_volume_handle(state, a[0]).is_some() { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    if let Some(which) = find_named_pipe(process, a[0]) {
+        return named_pipe_io(process, state, a, which, false);
+    }
     if a[4] != 0 {
-        return fail(state, ERROR_NOT_SUPPORTED, 0);
+        return submit_overlapped_read(process, state, a, 0);
     }
     let Some(slot) = find_file(state, a[0]) else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
     };
+    if state.files[slot].overlapped {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
     if !state.files[slot].readable {
         return fail(state, ERROR_ACCESS_DENIED, 0);
     }
@@ -763,6 +1011,11 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let file = &state.files[slot];
     let wanted = a[2] as u32 as usize;
     let n = wanted.min(file.size.saturating_sub(file.position));
+    if file.drive == DRIVE_C && file_range_conflict(process, a[0], &file.path[..file.path_len],
+        file.position as u64, n as u64, false)
+    {
+        return fail(state, ERROR_LOCK_VIOLATION, 0);
+    }
     if n > 0 && !writable_ok(process, a[1], n as u64) {
         return fail(state, ERROR_NOACCESS, 0);
     }
@@ -802,6 +1055,10 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
 }
 
 fn write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if find_volume_handle(state, a[0]).is_some() { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    if let Some(which) = find_named_pipe(process, a[0]) {
+        return named_pipe_io(process, state, a, which, true);
+    }
     if a[4] != 0 {
         return fail(state, ERROR_NOT_SUPPORTED, 0);
     }
@@ -832,6 +1089,9 @@ fn write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let Some(end) = at.checked_add(wanted).filter(|e| *e <= MAX_FILE) else {
         return fail(state, ERROR_FILE_TOO_LARGE, 0);
     };
+    if file_range_conflict(process, a[0], &file.path[..file.path_len], at as u64, wanted as u64, true) {
+        return fail(state, ERROR_LOCK_VIOLATION, 0);
+    }
     // The whole source range proved before the first chunk moves,
     // so a bad pointer cannot leave half a write behind.
     if wanted > 0
@@ -915,6 +1175,76 @@ fn free_units(bitmap: &mut [u64], at: usize, units: usize) {
     }
 }
 
+// Fixed local blocks take real units from the process heap, but have a
+// separate ownership ledger: LocalFree cannot release HeapAlloc or
+// GlobalAlloc memory, nor can those APIs free a live LocalAlloc block.
+fn local_alloc(process: usize, state: &mut State, flags: u32, size: usize) -> u64 {
+    const LMEM_ZEROINIT: u32 = 0x40;
+    if flags & !LMEM_ZEROINIT != 0 {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let Some(record) = state.local_allocations.iter().position(|r| !r.used) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let units = size.div_ceil(256).max(1);
+    let Some(at) = alloc_units(&mut state.heap_bitmap, state.arena_pages * 16, units) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let address = pe::HEAP_ARENA + (at * 256) as u64;
+    if flags & LMEM_ZEROINIT != 0 && !zero_user(process, address, units * 256) {
+        free_units(&mut state.heap_bitmap, at, units);
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.local_allocations[record] = Allocation { used: true, at, units, requested_bytes: size };
+    address
+}
+
+fn local_free(state: &mut State, address: u64) -> u64 {
+    if address == 0 { return 0; }
+    let Some(record) = state.local_allocations.iter().position(|r| {
+        r.used && pe::HEAP_ARENA + (r.at * 256) as u64 == address
+    }) else { return fail(state, ERROR_INVALID_HANDLE, address); };
+    let r = state.local_allocations[record];
+    free_units(&mut state.heap_bitmap, r.at, r.units);
+    state.local_allocations[record] = NO_ALLOCATION;
+    0
+}
+
+/// MEMORYSTATUSEX reports physical frame accounting and the caller's
+/// fixed, RAM-backed commit budget. Flow has no paging file or general
+/// reservable x64 address space; VirtualAlloc uses its own arena.
+fn global_memory_status_ex(process: usize, state: &mut State, at: u64) -> u64 {
+    let mut length = [0; 4];
+    if !copy_from_user(process, at, &mut length) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if u32::from_le_bytes(length) != 64 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let physical = PHYSICAL_USABLE_BYTES.load(Ordering::Relaxed);
+    let available = PHYSICAL_AVAILABLE_BYTES.load(Ordering::Relaxed);
+    let memory_load = ((physical - available) * 100).checked_div(physical).unwrap_or(0);
+    let used_units = |bitmap: &[u64]| -> u64 {
+        bitmap.iter().map(|word| word.count_ones() as u64).sum()
+    };
+    let virtual_total = state.arena_pages as u64 * PAGE;
+    let virtual_free = virtual_total - used_units(&state.virtual_bitmap) * PAGE;
+    let heap_free = virtual_total - used_units(&state.heap_bitmap) * 256;
+    let mut result = [0; 64];
+    result[..4].copy_from_slice(&length);
+    result[4..8].copy_from_slice(&(memory_load as u32).to_le_bytes());
+    for (field, value) in [physical, available, virtual_total * 2,
+         virtual_free + heap_free, virtual_total, virtual_free, 0].into_iter().enumerate()
+    {
+        let start = 8 + field * 8;
+        result[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    if !copy_to_user(process, at, &result) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
+
 fn zero_user(process: usize, at: u64, len: usize) -> bool {
     let zeros = [0u8; 256];
     let mut done = 0;
@@ -935,9 +1265,8 @@ fn zero_user(process: usize, at: u64, len: usize) -> bool {
 // WideCharToMultiByte.  UTF-16 in the program is real -- Arabic
 // letters and surrogate pairs convert to and from UTF-8 exactly --
 // but nothing here pretends to be full Windows Unicode.  The code
-// pages are CP_UTF8 and CP_ACP, where Flow's ANSI is ASCII and only
-// ASCII (its paths and console already were), so there is no 1252 or
-// 1256 table to get subtly wrong.  Malformed input -- overlong or
+// pages are UTF-8 and ASCII (Flow's ANSI and OEM profile). No legacy
+// 1252, 1256 or OEM translation tables are installed.  Malformed input -- overlong or
 // truncated UTF-8, a UTF-8 surrogate, anything past U+10FFFF, an
 // unpaired UTF-16 surrogate, a non-ASCII ACP byte -- is always
 // refused with 1113, with or without the ERR_INVALID_CHARS flag:
@@ -960,8 +1289,36 @@ fn zero_user(process: usize, at: u64, len: usize) -> bool {
 // path.  No Unicode window, no locale, no normalisation, no case
 // folding beyond the ASCII the disk already did.
 
-const CP_ACP: u32 = 0; // Flow's ANSI: ASCII, stated above and in the README
+const CP_ACP: u32 = 0;
+const CP_OEMCP: u32 = 1;
+const CP_ASCII: u32 = 20127;
 const CP_UTF8: u32 = 65001;
+
+/// Flow's default ANSI and OEM encodings are ASCII. Numeric page
+/// identifiers work the same as selectors in conversion and CPINFO.
+fn installed_code_page(page: u32) -> Option<u32> {
+    match page {
+        CP_ACP | CP_OEMCP | CP_ASCII => Some(CP_ASCII),
+        CP_UTF8 => Some(CP_UTF8),
+        _ => None,
+    }
+}
+
+fn get_cp_info(process: usize, state: &mut State, page: u32, output: u64) -> u64 {
+    let Some(page) = installed_code_page(page) else {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    };
+    let width: u32 = if page == CP_UTF8 { 4 } else { 1 };
+    // x64 CPINFO: UINT, BYTE[2], BYTE[12], and two alignment bytes.
+    // Neither of these encodings supplies a DBCS lead-byte table.
+    let mut info = [0; 20];
+    info[..4].copy_from_slice(&width.to_le_bytes());
+    info[4] = b'?';
+    if !copy_to_user(process, output, &info) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
 const MAX_CONVERT: usize = 4096; // bytes or UTF-16 units, one call
 
 fn decode_utf8(bytes: &[u8], at: &mut usize) -> Option<u32> {
@@ -1194,10 +1551,10 @@ fn write_console_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
 
 fn multi_byte_to_wide_char(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     // MultiByteToWideChar(code page, flags, source, bytes, dest, units)
-    let (page, flags) = (a[0] as u32, a[1] as u32);
-    if page != CP_ACP && page != CP_UTF8 {
+    let flags = a[1] as u32;
+    let Some(page) = installed_code_page(a[0] as u32) else {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
-    }
+    };
     if flags & !8 != 0 {
         // MB_ERR_INVALID_CHARS is the only flag, and this subset is
         // strict with or without it; composition flags are refused
@@ -1246,10 +1603,10 @@ fn multi_byte_to_wide_char(process: usize, state: &mut State, a: &[u64; 12]) -> 
 fn wide_char_to_multi_byte(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     // WideCharToMultiByte(page, flags, source, units, dest, bytes,
     //                     default char, used default)
-    let (page, flags) = (a[0] as u32, a[1] as u32);
-    if page != CP_ACP && page != CP_UTF8 {
+    let flags = a[1] as u32;
+    let Some(page) = installed_code_page(a[0] as u32) else {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
-    }
+    };
     if flags & !0x80 != 0 {
         // WC_ERR_INVALID_CHARS only, strict either way; there is no
         // best-fit here to switch off, ASCII is exact or the default.
@@ -1280,7 +1637,7 @@ fn wide_char_to_multi_byte(process: usize, state: &mut State, a: &[u64; 12]) -> 
         let Some(scalar) = decode_utf16(input, count, &mut i) else {
             return fail(state, ERROR_NO_UNICODE_TRANSLATION, 0);
         };
-        if page == CP_ACP {
+        if page == CP_ASCII {
             output[n] = if scalar < 0x80 {
                 scalar as u8
             } else {
@@ -1327,8 +1684,8 @@ fn wide_char_to_multi_byte(process: usize, state: &mut State, a: &[u64; 12]) -> 
 // objects at once, no security attributes, no creation flags at all
 // (CREATE_SUSPENDED included), a requested stack over 256 KiB refused
 // and any smaller one given the whole 256 KiB, a start address only
-// inside the image's own executable sections, and no priorities,
-// suspension or forced termination.  Mutexes, events, semaphores,
+// inside the image's own executable sections, and no base-priority
+// changes, suspension or forced termination.  Mutexes, events, semaphores,
 // critical sections and WaitForMultipleObjects are real
 // (win_sync.rs), as are the interlocked words.
 
@@ -1348,6 +1705,24 @@ fn find_thread(state: &State, handle: u64) -> Option<usize> {
     state.threads.iter().enumerate().position(|(i, t)| {
         t.used && t.handle_open && thread_handle(i, t.generation) == handle
     })
+}
+
+fn thread_priority_boost(process: usize, state: &mut State, a: &[u64; 12], set: bool) -> u64 {
+    let thread = if a[0] == u64::MAX - 1 {
+        tasks::current_thread()
+    } else {
+        let Some(slot) = find_thread(state, a[0]) else {
+            return fail(state, ERROR_INVALID_HANDLE, 0);
+        };
+        Some(slot)
+    };
+    let Some(disabled) = tasks::thread_wake_boost(process, thread, set.then_some(a[1] as u32 != 0)) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    if !set && !copy_to_user(process, a[1], &u32::from(disabled).to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
 }
 
 fn create_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
@@ -1383,6 +1758,8 @@ fn create_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     reset_teb(process, slot, id);
     state.last_errors[slot + 1] = 0;
     state.waits[slot + 1] = NO_WAIT;
+    state.pipe_waits[slot + 1] = NO_PIPE_NAME_WAIT;
+    state.apcs[slot + 1] = NO_APCS;
     state.threads[slot] = Thread {
         used: true,
         running: true,
@@ -1414,8 +1791,8 @@ fn ticks_for(ms: u32) -> u64 {
 }
 
 fn wait_for_single_object(state: &mut State, a: &[u64; 12]) -> u64 {
-    // Thread, mutex, event and semaphore handles all wait here
-    // (win_sync.rs); anything else is the same honest failure.
+    // Thread, sync object, change watch and overlapped file handles
+    // all wait here (win_sync.rs).
     wait_for_objects(state, &[a[0]], false, a[1] as u32)
 }
 
@@ -1437,6 +1814,7 @@ fn sleep(state: &mut State, a: &[u64; 12]) -> u64 {
             timeout: ms,
             deadline: now + ticks_for(ms),
             infinite: ms == INFINITE,
+            ..NO_WAIT
         };
         return RING3_WAIT;
     }
@@ -1451,11 +1829,14 @@ fn get_exit_code_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64
     if a[1] == 0 {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
     }
-    let Some(slot) = find_thread(state, a[0]) else {
+    let code = if let Some(slot) = find_thread(state, a[0]) {
+        let thread = state.threads[slot];
+        if thread.running { STILL_ACTIVE } else { thread.exit_code }
+    } else if let Some(record) = find_child(state, a[0], true) {
+        state.children[record].thread_exit.unwrap_or(STILL_ACTIVE)
+    } else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
     };
-    let thread = state.threads[slot];
-    let code = if thread.running { STILL_ACTIVE } else { thread.exit_code };
     if !copy_to_user(process, a[1], &code.to_le_bytes()) {
         return fail(state, ERROR_NOACCESS, 0);
     }
@@ -1497,6 +1878,9 @@ pub fn thread_exited(process: usize, code: u32) -> Option<u32> {
     if let Some(slot) = pe_slot(process) { set_active(slot) };
     let state = state();
     sync_thread_exited(caller());
+    cancel_overlapped_on_thread_exit(process, state, caller());
+    state.apcs[caller()] = NO_APCS;
+    discard_spawn(state, caller());
     match tasks::current_thread() {
         Some(slot) => {
             let id = state.threads[slot].id;
@@ -17991,6 +18375,9 @@ fn module_by_name(state: &State, name: &[u8]) -> Option<u64> {
         (b"dwmapi.dll", pe::DWMAPI_BASE),
         (b"windowscodecs.dll", pe::WINDOWSCODECS_BASE),
         (b"shlwapi.dll", pe::SHLWAPI_BASE),
+        (b"ntdll.dll", pe::NTDLL_BASE),
+        (b"bcryptprimitives.dll", pe::BCRYPTPRIMITIVES_BASE),
+        (b"uxtheme.dll", pe::UXTHEME_BASE),
     ] {
         if matches(dll) {
             return Some(base);
@@ -18004,10 +18391,10 @@ fn known_module(state: &State, module: u64) -> bool {
         || state.dlls[..state.dll_count]
             .iter()
             .any(|d| d.base == module && d.flags & pe::DLL_LOADED != 0)
-        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE].contains(&module)
+        || [pe::KERNEL32_BASE, pe::USER32_BASE, pe::GDI32_BASE, pe::D3D11_BASE, pe::COMDLG32_BASE, pe::COMCTL32_BASE, pe::SHELL32_BASE, pe::OLE32_BASE, pe::ADVAPI32_BASE, pe::DXGI_BASE, pe::D2D1_BASE, pe::DWRITE_BASE, pe::DWMAPI_BASE, pe::WINDOWSCODECS_BASE, pe::SHLWAPI_BASE, pe::NTDLL_BASE, pe::BCRYPTPRIMITIVES_BASE, pe::UXTHEME_BASE].contains(&module)
 }
 
-/// The full name GetModuleFileNameA reports: Flow's C: mapping of
+/// The full name the Win32 path queries report: Flow's C: mapping of
 /// FLOWDATA for real files, the plain name for system subsets.
 fn module_full_name(state: &State, module: u64, out: &mut [u8; 100]) -> Option<usize> {
     let path: &[u8] = if module == pe::BASE {
@@ -18034,6 +18421,9 @@ fn module_full_name(state: &State, module: u64, out: &mut [u8; 100]) -> Option<u
             pe::DWMAPI_BASE => b"DWMAPI.DLL",
             pe::WINDOWSCODECS_BASE => b"WINDOWSCODECS.DLL",
             pe::SHLWAPI_BASE => b"SHLWAPI.DLL",
+            pe::NTDLL_BASE => b"NTDLL.DLL",
+            pe::BCRYPTPRIMITIVES_BASE => b"BCRYPTPRIMITIVES.DLL",
+            pe::UXTHEME_BASE => b"UXTHEME.DLL",
             _ => return None,
         };
         out[..plain.len()].copy_from_slice(plain);
@@ -18094,6 +18484,399 @@ fn module_handle_a(process: usize, state: &mut State, at: u64, load: bool) -> u6
     load_by_name(process, state, &name[..n], true)
 }
 
+/// RtlGetVersion returns NTSTATUS, and does not make a Win32 last-error call.
+/// Only the two documented layouts are accepted; commit the whole checked
+/// output at once. The profile is kernel-owned, not copied from the user PEB.
+fn rtl_get_version(process: usize, output: u64) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const BASIC_SIZE: u32 = 276;
+    const EXTENDED_SIZE: u32 = 284;
+    let mut raw_size = [0u8; 4];
+    if !copy_from_user(process, output, &mut raw_size) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let size = u32::from_le_bytes(raw_size);
+    if !matches!(size, BASIC_SIZE | EXTENDED_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut raw = [0u8; EXTENDED_SIZE as usize];
+    for (i, field) in [size, pe::WIN_MAJOR, pe::WIN_MINOR, pe::WIN_BUILD as u32, pe::WIN_PLATFORM]
+        .into_iter().enumerate()
+    {
+        raw[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
+    }
+    // No service pack or server roles are advertised.
+    raw[282] = 1; // VER_NT_WORKSTATION in RTL_OSVERSIONINFOEXW
+    if copy_to_user(process, output, &raw[..size as usize]) {
+        0 // STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
+    }
+}
+
+/// The current-process pseudohandle only. Flow does not implement cross-process
+/// handles, a Windows parent process, or WOW64. No kernel addresses are exported.
+fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
+    const STATUS_INVALID_INFO_CLASS: u64 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    let class = a[1] as u32;
+    let mut info = [0u8; 48];
+    let size: u32 = match class {
+        0 => { // x64 PROCESS_BASIC_INFORMATION
+            info[..4].copy_from_slice(&STILL_ACTIVE.to_le_bytes());
+            info[8..16].copy_from_slice(&pe::PEB_ADDR.to_le_bytes());
+            info[16..24].copy_from_slice(&1u64.to_le_bytes()); // one CPU, as in PEB
+            info[24..28].copy_from_slice(&8u32.to_le_bytes()); // normal Win32 base priority profile
+            info[32..40].copy_from_slice(&(pe_pid(active_slot()) as u64).to_le_bytes());
+            // InheritedFromUniqueProcessId = 0: the Flow desktop started the guest.
+            48
+        }
+        26 => 8, // ProcessWow64Information: native x64, no 32-bit PEB
+        _ => return STATUS_INVALID_INFO_CLASS,
+    };
+    if a[0] != CURRENT_PROCESS_HANDLE {
+        return STATUS_INVALID_HANDLE;
+    }
+    let output = a[2];
+    let output_size = a[3] as u32;
+    let returned = a[4];
+    if returned != 0 && !user_write_range(process, returned, 4) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if output_size != size {
+        if returned != 0 {
+            copy_to_user(process, returned, &size.to_le_bytes());
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if !copy_to_user(process, output, &info[..size as usize]) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if returned != 0 {
+        copy_to_user(process, returned, &size.to_le_bytes());
+    }
+    0 // STATUS_SUCCESS; Win32 last error untouched
+}
+
+/// The public type name of a live object owned by this caller. This doesn't
+/// advertise ObjectBasicInformation, global tables, or undocumented counts.
+fn nt_query_object(process: usize, state: &State, a: &[u64; 12]) -> u64 {
+    const STATUS_INVALID_INFO_CLASS: u64 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const HEADER: usize = 104; // x64 UNICODE_STRING + public reserved ULONG[22]
+    if a[1] as u32 != 2 { return STATUS_INVALID_INFO_CLASS; }
+    let handle = a[0];
+    let name: &[u8] = if let Some(slot) = sync_object_of(state, handle) {
+        match sync_table()[slot].kind {
+            SYNC_MUTEX => b"Mutant",
+            SYNC_EVENT => b"Event",
+            SYNC_SEMAPHORE => b"Semaphore",
+            _ => return STATUS_INVALID_HANDLE,
+        }
+    } else if find_file(state, handle).is_some() || find_volume_handle(state, handle).is_some()
+        || find_named_pipe(process, handle).is_some()
+    {
+        b"File"
+    } else if find_thread(state, handle).is_some() || find_child(state, handle, true).is_some() {
+        b"Thread"
+    } else if find_child(state, handle, false).is_some() {
+        b"Process"
+    } else {
+        return STATUS_INVALID_HANDLE;
+    };
+
+    let name_bytes = name.len() * 2;
+    let string_bytes = name_bytes + 2; // including the terminator
+    let total = HEADER + string_bytes;
+    let length = (total as u32).to_le_bytes();
+    let (output, capacity, returned) = (a[2], a[3] as u32 as usize, a[4]);
+    if returned != 0 && !user_write_range(process, returned, 4) { return STATUS_ACCESS_VIOLATION; }
+    if returned != 0 && io_ranges_overlap(output, capacity.min(total) as u64, returned, 4) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if capacity < total {
+        if returned != 0 { let _ = copy_to_user(process, returned, &length); }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if !user_write_range(process, output, total) { return STATUS_ACCESS_VIOLATION; }
+    let mut buffer = [0u8; HEADER + 20]; // longest handled name: Semaphore + NUL
+    buffer[..2].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    buffer[2..4].copy_from_slice(&(string_bytes as u16).to_le_bytes());
+    buffer[8..16].copy_from_slice(&(output + HEADER as u64).to_le_bytes());
+    for (i, &ch) in name.iter().enumerate() { buffer[HEADER + i * 2] = ch; }
+    let _ = copy_to_user(process, output, &buffer[..total]);
+    if returned != 0 { let _ = copy_to_user(process, returned, &length); }
+    0
+}
+
+/// The RTC-backed SystemTimeOfDayInformation class only. These are clock
+/// readings, not a source of randomness. No process or kernel tables are exposed.
+fn nt_query_system_information(process: usize, a: &[u64; 12]) -> u64 {
+    const STATUS_INVALID_INFO_CLASS: u64 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_DEVICE_NOT_READY: u64 = 0xc000_00a3;
+    const SIZE: usize = 48;
+    if a[0] as u32 != 3 { return STATUS_INVALID_INFO_CLASS; }
+    let (output, len, returned) = (a[1], a[2] as u32 as usize, a[3]);
+    if returned != 0 && !user_write_range(process, returned, 4) { return STATUS_ACCESS_VIOLATION; }
+    if len > SIZE {
+        if returned != 0 { let _ = copy_to_user(process, returned, &0u32.to_le_bytes()); }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if len != 0 {
+        if !user_write_range(process, output, len) { return STATUS_ACCESS_VIOLATION; }
+        if returned != 0 && io_ranges_overlap(output, len as u64, returned, 4) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(boot) = crate::rtc::boot_time().and_then(rtc_date_filetime) else {
+            return STATUS_DEVICE_NOT_READY;
+        };
+        let Some(current) = crate::rtc::now().and_then(rtc_date_filetime) else {
+            return STATUS_DEVICE_NOT_READY;
+        };
+        let mut raw = [0u8; SIZE];
+        raw[..8].copy_from_slice(&boot.to_le_bytes());
+        raw[8..16].copy_from_slice(&current.to_le_bytes());
+        // The same no-DST UTC profile as GetSystemTime/GetLocalTime. No
+        // discontinuity offsets are added: Flow has no suspend/resume or
+        // kernel time-setting path. The RTC is read as supplied by firmware.
+        let _ = copy_to_user(process, output, &raw[..len]);
+    }
+    if returned != 0 { let _ = copy_to_user(process, returned, &(len as u32).to_le_bytes()); }
+    0
+}
+
+/// Convert the NTSTATUS values Flow emits and common native file/status
+/// codes. Unknown table entries have the documented Windows fallback;
+/// no HRESULT, errno or arbitrary low word is guessed to be an error.
+fn rtl_nt_status_to_dos_error(process: usize, original: u32) -> u64 {
+    // LastStatusValue belongs to this thread and is separate from the
+    // Win32 LastErrorValue. Store the original before normalization.
+    copy_to_user(process, pe::teb_address(caller()) + pe::TEB_LAST_STATUS, &original.to_le_bytes());
+    if original == 0 || original & 0x2000_0000 != 0 { return original as u64; }
+    let status = if original & 0xf000_0000 == 0xd000_0000 { original & !0x1000_0000 } else { original };
+    if matches!(status >> 16, 0x8007 | 0xc007 | 0xc001) { return u64::from(status & 0xffff); }
+    u64::from(match status {
+        0x0000_0102 => 1460, // STATUS_TIMEOUT -> ERROR_TIMEOUT
+        0x0000_0103 => ERROR_IO_PENDING,
+        0x8000_0005 => 234, // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
+        0x8000_0006 => ERROR_NO_MORE_FILES,
+        0xc000_0001 => ERROR_GEN_FAILURE,
+        0xc000_0002 => 1, // STATUS_NOT_IMPLEMENTED -> ERROR_INVALID_FUNCTION
+        0xc000_0003 | 0xc000_000d => ERROR_INVALID_PARAMETER,
+        0xc000_0004 => 24, // STATUS_INFO_LENGTH_MISMATCH -> ERROR_BAD_LENGTH
+        0xc000_0005 => ERROR_NOACCESS,
+        0xc000_0008 | 0xc000_0024 => ERROR_INVALID_HANDLE,
+        0xc000_000f | 0xc000_0034 => ERROR_FILE_NOT_FOUND,
+        0xc000_0011 => ERROR_HANDLE_EOF,
+        0xc000_0017 => ERROR_NOT_ENOUGH_MEMORY,
+        0xc000_0022 | 0xc000_00ba | 0xc000_0121 => ERROR_ACCESS_DENIED,
+        0xc000_0023 => ERROR_INSUFFICIENT_BUFFER,
+        0xc000_0033 => ERROR_INVALID_NAME,
+        0xc000_0035 => ERROR_ALREADY_EXISTS,
+        0xc000_003a => ERROR_PATH_NOT_FOUND,
+        0xc000_0043 => 32, // STATUS_SHARING_VIOLATION -> ERROR_SHARING_VIOLATION
+        0xc000_0054 | 0xc000_0055 => ERROR_LOCK_VIOLATION,
+        0xc000_007f => 112, // STATUS_DISK_FULL -> ERROR_DISK_FULL
+        0xc000_009a => 1450, // STATUS_INSUFFICIENT_RESOURCES -> ERROR_NO_SYSTEM_RESOURCES
+        0xc000_00a2 => ERROR_WRITE_PROTECT,
+        0xc000_00a3 => 21, // STATUS_DEVICE_NOT_READY -> ERROR_NOT_READY
+        0xc000_00b0 => 233, // STATUS_PIPE_DISCONNECTED -> ERROR_PIPE_NOT_CONNECTED
+        0xc000_00b1 => 232, // STATUS_PIPE_CLOSING -> ERROR_NO_DATA
+        0xc000_00bb => ERROR_NOT_SUPPORTED,
+        0xc000_0101 => 145, // STATUS_DIRECTORY_NOT_EMPTY -> ERROR_DIR_NOT_EMPTY
+        0xc000_0103 => 267, // STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY
+        0xc000_0120 => ERROR_OPERATION_ABORTED,
+        0xc000_014b => 109, // STATUS_PIPE_BROKEN -> ERROR_BROKEN_PIPE
+        0xc000_0185 => 1117, // STATUS_IO_DEVICE_ERROR -> ERROR_IO_DEVICE
+        _ => 317, // ERROR_MR_MID_NOT_FOUND
+    })
+}
+
+/// BCryptPrimitives!ProcessPrng(PBYTE, SIZE_T) -> BOOL.
+/// Microsoft documents success for a valid request. Flow has no
+/// Windows per-processor generator: it supports requests up to 4096
+/// bytes using only the existing CPUID-gated RDRAND source. If that
+/// source fails, explicitly fail closed rather than return predictable
+/// bytes or false success. Validate the whole destination before
+/// requesting entropy, and commit a completed scratch buffer only.
+#[inline(never)]
+fn process_prng(process: usize, state: &mut State, at: u64, count: u64) -> u64 {
+    const MAX_REQUEST: u64 = 4096;
+    if count == 0 {
+        return 1; // No bytes requested, no pointer access.
+    }
+    if count > MAX_REQUEST {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !writable_ok(process, at, count) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    // Fail closed if this CPU cannot supply hardware randomness.
+    // No account-salt fallback, time, disk, or process identity input.
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut scratch = [0u8; MAX_REQUEST as usize];
+    let out = &mut scratch[..count as usize];
+    if !account::rdrand_bytes(out) {
+        // rdrand_bytes wipes its output on failure as well.
+        account::wipe(out);
+        return fail(state, ERROR_GEN_FAILURE, 0);
+    }
+    let ok = copy_to_user(process, at, out);
+    account::wipe(out);
+    if !ok {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1 // Keep the caller's LastError unchanged on success.
+}
+
+// ---- bounded native window theme geometry ------------------------------
+//
+// No .msstyles loader or Windows theme assets. The built-in WINDOW
+// caption has Flow's rectangular input area, including its real
+// eight-pixel window sizing edges (desktop.rs). Unsupported classes,
+// parts, styles and regions fail explicitly, never as an empty success.
+
+const THEME_E_HANDLE: u64 = 0x8007_0006;
+const THEME_E_INVALIDARG: u64 = 0x8007_0057;
+const THEME_E_POINTER: u64 = 0x8000_4003;
+const THEME_E_NOTIMPL: u64 = 0x8000_4001;
+
+fn open_theme_data(process: usize, state: &mut State, hwnd: u64,
+                   classes: u64, dpi: u32) -> u64 {
+    // Flow's one native coordinate/DPI profile is 96 DPI; it does not
+    // synthesize assets for unsupported monitor DPIs. NULL HWND obtains
+    // unattached class data, as needed for a custom frame.
+    if dpi != 96 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    if hwnd != 0 && (!state.gui.exists
+        || (hwnd != HWND && find_control(&state.gui, hwnd).is_none())) {
+        return fail(state, ERROR_INVALID_WINDOW_HANDLE, 0);
+    }
+    let mut list = [0u16; 128];
+    let Some(n) = user_wide_string(process, classes, &mut list) else {
+        return fail(state, ERROR_NOACCESS, 0);
+    };
+    // Match the first available class in the preference list. The
+    // sole available class is WINDOW, ASCII case-insensitive.
+    if !list[..n].split(|&c| c == b';' as u16).any(|name| {
+        name.len() == 6 && name.iter().zip(b"WINDOW").all(|(&c, &b)| {
+            c < 128 && (c as u8).eq_ignore_ascii_case(&b)
+        })
+    }) {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let Some(slot) = state.themes.iter().position(|t| t.token == 0) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    if state.theme_generation >= (1u64 << 40) {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0); // never reuse stale token
+    }
+    // Opaque process-local resource, never a ring-0 pointer.
+    let token = 0x5448_0000_0000_0000 | ((active_slot() as u64) << 44)
+        | (state.theme_generation << 4) | ((slot + 1) as u64);
+    state.theme_generation += 1;
+    state.themes[slot] = ThemeSlot { token, dpi };
+    token
+}
+
+fn theme_slot(state: &State, token: u64) -> Option<usize> {
+    (token != 0).then(|| state.themes.iter().position(|t| t.token == token)).flatten()
+}
+
+fn close_theme_data(state: &mut State, token: u64) -> u64 {
+    let Some(slot) = theme_slot(state, token) else { return THEME_E_HANDLE; };
+    state.themes[slot] = NO_THEME;
+    0 // S_OK
+}
+
+fn hit_test_theme_background(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let Some(slot) = theme_slot(state, a[0]) else { return THEME_E_HANDLE; };
+    if state.themes[slot].dpi != 96 { return THEME_E_NOTIMPL; }
+
+    // WINDOW::WP_CAPTION (part 1), in active/inactive/disabled states.
+    // Flow draws those in the same frame geometry; no unrelated parts
+    // are claimed. The HDC can be null, otherwise it must be live.
+    if a[2] as u32 != 1 || !(1..=3).contains(&(a[3] as u32)) {
+        return THEME_E_NOTIMPL;
+    }
+    if a[1] != 0 && dc_info(&state.gui, a[1]).is_none() {
+        return THEME_E_HANDLE;
+    }
+    // No supplied HRGN clipping or sizing-template parsing in this
+    // subset. System sizing margins are Flow's own resize interaction
+    // width, shared with the native desktop's mouse hit testing.
+    const FIXED: u32 = 0x2;
+    const CAPTION: u32 = 0x4;
+    const LEFT: u32 = 0x10;
+    const TOP: u32 = 0x20;
+    const RIGHT: u32 = 0x40;
+    const BOTTOM: u32 = 0x80;
+    const RESIZE: u32 = LEFT | TOP | RIGHT | BOTTOM;
+    const SYSTEM_MARGINS: u32 = 0x200;
+    let options = a[4] as u32;
+    if a[6] != 0 || options & !(FIXED | CAPTION | RESIZE | SYSTEM_MARGINS) != 0 {
+        return THEME_E_NOTIMPL;
+    }
+    if options & (FIXED | CAPTION) == FIXED | CAPTION
+        || options & SYSTEM_MARGINS != 0 && options & RESIZE == 0 {
+        return THEME_E_INVALIDARG;
+    }
+    let mut raw = [0u8; 16];
+    if !copy_from_user(process, a[5], &mut raw)
+        || !user_write_range(process, a[8], 2) {
+        return THEME_E_POINTER;
+    }
+    let [l, t, r, b] = core::array::from_fn(|i| dword(&raw, i*4) as i32 as i64);
+    // POINT is an 8-byte Win64 by-value aggregate, not a pointer.
+    let x = (a[7] as u32 as i32) as i64;
+    let y = ((a[7] >> 32) as u32 as i32) as i64;
+    if r <= l || b <= t {
+        return THEME_E_INVALIDARG;
+    }
+    // Work in i64 so a RECT spanning i32::MIN..i32::MAX never wraps.
+    let hit: u16 = if x < l || x >= r || y < t || y >= b {
+        0 // HTNOWHERE; right and bottom edges are exclusive
+    } else {
+        let w = crate::desktop::WIN32_RESIZE_EDGE.min((r-l)/2);
+        let h = crate::desktop::WIN32_RESIZE_EDGE.min((b-t)/2);
+        let left = x < l+w;
+        let top = y < t+h;
+        let right = x >= r-w;
+        let bottom = y >= b-h;
+        let segment = (if left { LEFT } else if right { RIGHT } else { 0 })
+            | (if top { TOP } else if bottom { BOTTOM } else { 0 });
+        let code = |edges: u32| -> u16 {
+            match edges {
+                LEFT => 10, RIGHT => 11, TOP => 12,
+                0x30 => 13, 0x60 => 14, BOTTOM => 15,
+                0x90 => 16, 0xc0 => 17, _ => 1, // HTCLIENT
+            }
+        };
+        let sizing = segment & options & RESIZE;
+        if sizing != 0 { code(sizing) }
+        else if options & CAPTION != 0 && top { 2 } // HTCAPTION
+        else if segment == 0 { 1 } // HTCLIENT
+        else if options & (FIXED | RESIZE) != 0 { 18 } // HTBORDER
+        else { code(segment) }
+    };
+    if !copy_to_user(process, a[8], &hit.to_le_bytes()) {
+        return THEME_E_POINTER;
+    }
+    0 // S_OK; the WORD is written only after all arguments are checked
+}
+
 fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     if !known_module(state, a[0]) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
@@ -18123,6 +18906,9 @@ fn get_proc_address(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
         pe::DWMAPI_BASE => Some(b"dwmapi.dll"),
         pe::WINDOWSCODECS_BASE => Some(b"windowscodecs.dll"),
         pe::SHLWAPI_BASE => Some(b"shlwapi.dll"),
+        pe::NTDLL_BASE => Some(b"ntdll.dll"),
+        pe::BCRYPTPRIMITIVES_BASE => Some(b"bcryptprimitives.dll"),
+        pe::UXTHEME_BASE => Some(b"uxtheme.dll"),
         _ => None,
     };
     let found = match system {
@@ -18174,6 +18960,65 @@ fn get_module_file_name_a(process: usize, state: &mut State, a: &[u64; 12]) -> u
     }
 }
 
+// The loader's path representation is UTF-8. Encode the module name once
+// without changing which module or path the ANSI query already reports.
+fn wide_module_name(state: &State, module: u64) -> Result<([u8; 202], usize), u32> {
+    let mut name = [0u8; 100];
+    let bytes = module_full_name(state, module, &mut name).ok_or(ERROR_MOD_NOT_FOUND)?;
+    let text = core::str::from_utf8(&name[..bytes]).map_err(|_| ERROR_NO_UNICODE_TRANSLATION)?;
+    let mut wide = [0u8; 202];
+    let mut units = 0;
+    for unit in text.encode_utf16() {
+        wide[units * 2..units * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        units += 1;
+    }
+    Ok((wide, units))
+}
+
+fn get_module_file_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let module = if a[0] == 0 { pe::BASE } else { a[0] };
+    let (mut name, units) = match wide_module_name(state, module) {
+        Ok(value) => value,
+        Err(error) => return fail(state, error, 0),
+    };
+    let capacity = a[2] as u32 as usize;
+    if capacity == 0 { return fail(state, ERROR_INSUFFICIENT_BUFFER, 0); }
+    let truncated = units >= capacity;
+    let copied = units.min(capacity - 1);
+    name[copied * 2..copied * 2 + 2].fill(0);
+    if !copy_to_user(process, a[1], &name[..copied * 2 + 2]) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    if truncated { fail(state, ERROR_INSUFFICIENT_BUFFER, capacity as u64) }
+    else { state.last_error = 0; copied as u64 }
+}
+
+fn query_full_process_image_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if a[0] != CURRENT_PROCESS_HANDLE { return fail(state, ERROR_INVALID_HANDLE, 0); }
+    match a[1] as u32 {
+        0 => {}, // Win32 C: path
+        1 => return fail(state, ERROR_NOT_SUPPORTED, 0), // no NT native device namespace
+        _ => return fail(state, ERROR_INVALID_PARAMETER, 0),
+    }
+    let mut size = [0u8; 4];
+    if !user_write_range(process, a[3], size.len()) || !copy_from_user(process, a[3], &mut size) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    let capacity = u32::from_le_bytes(size) as usize;
+    let (name, units) = match wide_module_name(state, pe::BASE) {
+        Ok(value) => value,
+        Err(error) => return fail(state, error, 0),
+    };
+    if capacity <= units { return fail(state, ERROR_INSUFFICIENT_BUFFER, 0); }
+    let bytes = units * 2 + 2;
+    let Some(end) = a[2].checked_add(bytes as u64) else { return fail(state, ERROR_NOACCESS, 0); };
+    if a[2] < a[3] + 4 && a[3] < end { return fail(state, ERROR_INVALID_PARAMETER, 0); }
+    if !copy_to_user(process, a[2], &name[..bytes]) { return fail(state, ERROR_NOACCESS, 0); }
+    copy_to_user(process, a[3], &(units as u32).to_le_bytes());
+    state.last_error = 0;
+    1
+}
+
 /// Days from 1601-01-01 to a civil date (the FILETIME epoch), by
 /// the standard days-from-civil arithmetic.  RTC dates here are
 /// 2000..2099, well inside its range.
@@ -18188,24 +19033,94 @@ fn filetime_days(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468 + 134_774
 }
 
-fn system_time_as_filetime() -> u64 {
-    // The RTC is whatever the firmware clock says (UTC in QEMU);
-    // there is no timezone database and none is pretended, the same
-    // honesty as the desktop clock.  No RTC at all falls back to a
-    // fixed 2026 epoch plus uptime, never to zero.
-    let seconds = match crate::rtc::now() {
-        Some(t) => {
-            filetime_days(t.year as i64, t.month as i64, t.day as i64) * 86_400
-                + t.hour as i64 * 3600
-                + t.minute as i64 * 60
-                + t.second as i64
-        }
-        None => {
-            filetime_days(2026, 1, 1) * 86_400 + (TICKS.load(Ordering::SeqCst) / 100) as i64
-        }
-    };
-    (seconds.max(0) as u64) * 10_000_000
+const MAX_SYSTEMTIME_YEAR: i32 = 30_827;
+const FILETIME_TICKS_PER_MILLISECOND: u64 = 10_000;
+const FILETIME_TICKS_PER_SECOND: u64 = 1_000 * FILETIME_TICKS_PER_MILLISECOND;
+
+fn encode_systemtime(raw: [u8; 16]) -> Option<u64> {
+    let word = |i: usize| u16::from_le_bytes([raw[i], raw[i + 1]]) as i32;
+    let (year, month, day) = (word(0), word(2), word(6)); // weekday input ignored
+    let (hour, minute, second, millis) = (word(8), word(10), word(12), word(14));
+    if !(1601..=MAX_SYSTEMTIME_YEAR).contains(&year)
+        || !(1..=gui_cal_days(year, month)).contains(&day)
+        || hour > 23 || minute > 59 || second > 59 || millis > 999
+    {
+        return None;
+    }
+    let days = filetime_days(year as i64, month as i64, day as i64) as u64;
+    let seconds = days * 86_400 + (hour * 3600 + minute * 60 + second) as u64;
+    Some(seconds * FILETIME_TICKS_PER_SECOND + millis as u64 * FILETIME_TICKS_PER_MILLISECOND)
 }
+
+fn decode_filetime(ticks: u64) -> Option<[u8; 16]> {
+    if ticks >= (1u64 << 63) {
+        return None;
+    }
+    let seconds = ticks / FILETIME_TICKS_PER_SECOND;
+    let days = (seconds / 86_400) as i64;
+    let (year, month, day) = cal_from_days(days);
+    if year > MAX_SYSTEMTIME_YEAR {
+        return None;
+    }
+    let weekday = (days + 1) % 7; // 1601-01-01 was Monday
+    let second_of_day = seconds % 86_400;
+    let mut raw = [0; 16];
+    let words = [year as u16, month as u16, weekday as u16, day as u16,
+        (second_of_day / 3600) as u16, (second_of_day / 60 % 60) as u16,
+        (second_of_day % 60) as u16, (ticks / FILETIME_TICKS_PER_MILLISECOND % 1_000) as u16];
+    for (field, word) in raw.chunks_exact_mut(2).zip(words) {
+        field.copy_from_slice(&word.to_le_bytes());
+    }
+    Some(raw)
+}
+
+fn filetime_convert(process: usize, state: &mut State, operation: u64, input: u64, output: u64) -> u64 {
+    // Read the whole input before writing the result, even if buffers overlap.
+    if input == 0 || output == 0 {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let written = if operation == 466 {
+        let mut raw = [0; 16];
+        if !copy_from_user(process, input, &mut raw) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+        let Some(ticks) = encode_systemtime(raw) else {
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        };
+        copy_to_user(process, output, &ticks.to_le_bytes())
+    } else {
+        let mut raw = [0; 8];
+        if !copy_from_user(process, input, &mut raw) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+        let Some(time) = decode_filetime(u64::from_le_bytes(raw)) else {
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        };
+        copy_to_user(process, output, &time)
+    };
+    if !written { return fail(state, ERROR_NOACCESS, 0); }
+    1
+}
+
+fn rtc_date_filetime(t: crate::rtc::DateTime) -> Option<u64> {
+    let mut raw = [0u8; 16];
+    for (index, value) in [t.year, t.month as u16, 0, t.day as u16, t.hour as u16,
+        t.minute as u16, t.second as u16, 0].into_iter().enumerate()
+    {
+        raw[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    encode_systemtime(raw)
+}
+
+fn system_time_as_filetime() -> u64 {
+    // The existing Win32 void clock has a fallback; the native status-returning
+    // query can report this case without inventing a boot or wall timestamp.
+    crate::rtc::now().and_then(rtc_date_filetime).unwrap_or_else(|| {
+        let seconds = filetime_days(2026, 1, 1) as u64 * 86_400 + TICKS.load(Ordering::SeqCst) / 100;
+        seconds * FILETIME_TICKS_PER_SECOND
+    })
+}
+
 
 
 // ---- listing and managing files, the way ordinary programs do ---------------
@@ -18344,29 +19259,8 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
                 None => fail(state, ERROR_INVALID_HANDLE, 0),
             }
         }
-        82 | 456 => {
-            // GetFileAttributesA/W: a folder, a plain file, or -1,
-            // on C: or the read-only NTFS D:.
-            let mut path = [0u8; PATH_MAX];
-            let (drive, n) = match drive_path_argument(
-                process,
-                state,
-                a[0],
-                operation == 456,
-                true,
-                &mut path,
-            ) {
-                Ok(v) => v,
-                Err(e) => return fail(state, e, 0xffff_ffff),
-            };
-            match drive_path_info(drive, &path[..n]) {
-                Some((directory, _)) => {
-                    state.last_error = 0;
-                    if directory { 0x10 } else { 0x80 }
-                }
-                None => fail(state, ERROR_FILE_NOT_FOUND, 0xffff_ffff),
-            }
-        }
+        82 | 456 => get_file_attributes(process, state, a[0], operation == 456),
+        890 | 891 => set_file_attributes(process, state, a[0], a[1] as u32, operation == 890),
         83 | 457 => {
             // GetCurrentDirectoryA/W(length, buffer): C:\ plus the
             // folder, or the size it needs when the buffer is short.
@@ -18464,6 +19358,9 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
             if storage::path_info(&path[..n]).is_none() {
                 return fail(state, ERROR_FILE_NOT_FOUND, 0);
             }
+            if file_range_conflict(process, 0, &path[..n], 0, u64::MAX, true) {
+                return fail(state, ERROR_LOCK_VIOLATION, 0);
+            }
             match storage::delete_file(&path[..n]) {
                 Ok(()) => {
                     state.last_error = 0;
@@ -18485,6 +19382,9 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
             };
             if storage::path_info(&from[..n]).is_none() {
                 return fail(state, ERROR_FILE_NOT_FOUND, 0);
+            }
+            if file_range_conflict(process, 0, &from[..n], 0, u64::MAX, true) {
+                return fail(state, ERROR_LOCK_VIOLATION, 0);
             }
             match storage::rename(&from[..n], &to[..m]) {
                 Ok(()) => {
@@ -18516,6 +19416,11 @@ fn file_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) -
             }
             if from[..n].eq_ignore_ascii_case(&to[..m]) {
                 return fail(state, ERROR_ACCESS_DENIED, 0);
+            }
+            if file_range_conflict(process, 0, &from[..n], 0, u64::MAX, false)
+                || file_range_conflict(process, 0, &to[..m], 0, u64::MAX, true)
+            {
+                return fail(state, ERROR_LOCK_VIOLATION, 0);
             }
             match storage::copy_file(&from[..n], &to[..m]) {
                 Ok(_) => {
@@ -18967,7 +19872,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (429..=438).contains(&operation) {
         return drag_call(process, state, operation, &a);
     }
-    if (439..=453).contains(&operation) {
+    if matches!(operation, 439..=453 | 464..=465) {
         return files_call(process, state, operation, &a);
     }
     if matches!(operation, 100..=102 | 744..=756) {
@@ -19038,7 +19943,29 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (217..=249).contains(&operation) || (282..=296).contains(&operation) {
         return gdi_call(process, state, operation, &wide);
     }
-    if (379..=395).contains(&operation) {
+    if operation == 884 { return create_named_pipe(process, state, &a); }
+    if operation == 885 { return connect_named_pipe(process, state, &a); }
+    if operation == 886 { return open_process(state, &a); }
+    if operation == 887 { return local_alloc(process, state, a[0] as u32, a[1] as usize); }
+    if operation == 888 { return local_free(state, a[0]); }
+    if operation == 889 { return device_io_control(process, state, &a); }
+    if (890..=891).contains(&operation) { return file_call(process, state, operation, &a); }
+    if operation == 892 { return read_file_ex(process, state, &a); }
+    if operation == 893 { return sleep_ex(process, state, args_at, &a); }
+    if operation == 894 { return rtl_nt_status_to_dos_error(process, a[0] as u32); }
+    if operation == 895 { return nt_query_volume_information_file(process, state, &a); }
+    if operation == 896 { return nt_cancel_io_file_ex(process, state, a[0], a[1], a[2]); }
+    if operation == 897 { return nt_read_file(process, state, &a); }
+    if operation == 898 { return nt_device_io_control_file(process, state, &a); }
+    if operation == 899 { return rtl_decompress_buffer_ex(process, &a); }
+    if operation == 900 { return nt_write_file(process, state, &a); }
+    if operation == 901 { return nt_query_object(process, state, &a); }
+    if operation == 902 { return nt_query_system_information(process, &a); }
+    if operation == 903 { return wait_named_pipe_w(process, state, a[0], a[1] as u32); }
+    if (882..=883).contains(&operation) {
+        return file_byte_lock(process, state, &a, operation == 883);
+    }
+    if (379..=395).contains(&operation) || (879..=881).contains(&operation) {
         return sync_call(process, state, operation, &a);
     }
     if (338..=364).contains(&operation) || (369..=378).contains(&operation) {
@@ -19158,15 +20085,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         state.last_error = 0; return 1;
     }
     match operation {
-        1 => {
-            // GetStdHandle: stdout and stderr share the console.
-            if matches!(a[0] as u32, 0xffff_fff4 | 0xffff_fff5) {
-                state.last_error = 0;
-                STD_HANDLE
-            } else {
-                fail(state, ERROR_INVALID_PARAMETER, INVALID)
-            }
-        }
+        1 => get_std_handle(process, state, a[0] as u32),
         2 => {
             // WriteConsoleA(handle, text, chars, written, reserved)
             if a[0] != STD_HANDLE {
@@ -19201,13 +20120,17 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 state.last_error = 0;
                 return 1;
             }
-            if sync_close_handle(state, a[0]) {
+            if close_child(state, a[0]) || sync_close_handle(state, a[0]) || close_named_pipe(process, a[0]) {
                 state.last_error = 0;
                 return 1;
             }
             if let Some(slot) = find_watch(state, a[0]) {
                 state.watches[slot].used = false;
                 state.last_error = 0;
+                return 1;
+            }
+            if let Some(slot) = find_volume_handle(state, a[0]) {
+                state.volume_handles[slot] = 0;
                 return 1;
             }
             match find_file(state, a[0]) {
@@ -19221,6 +20144,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                             return fail(state, storage_error(why), 0);
                         }
                     }
+                    close_overlapped_file(process, state, a[0]);
+                    release_file_locks(process, Some(a[0]));
                     state.files[slot].used = false;
                     state.files[slot].size = 0;
                     state.last_error = 0;
@@ -19257,7 +20182,9 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 2 => file.size as i64,
                 _ => return fail(state, ERROR_INVALID_PARAMETER, 0xffff_ffff),
             };
-            let at = base + a[1] as u32 as i32 as i64;
+            let Some(at) = base.checked_add(a[1] as u32 as i32 as i64) else {
+                return fail(state, ERROR_INVALID_PARAMETER, 0xffff_ffff);
+            };
             let limit = if file.drive == DRIVE_D {
                 file.size as i64
             } else {
@@ -19279,7 +20206,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         }
         13 => {
             // VirtualAlloc: NULL address, committed read/write NX
-            // pages from this program's arena (64 MiB ceiling).
+            // pages from this program's arena.
             // No other protection or reservation semantics.
             let pages = (a[1] as usize).div_ceil(PAGE as usize);
             if a[0] != 0 || a[1] == 0 || a[2] as u32 & !0x3000 != 0 || a[2] as u32 & 0x1000 == 0 || a[3] as u32 != 4 {
@@ -19291,7 +20218,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             let Some(at) = alloc_units(&mut state.virtual_bitmap, state.arena_pages, pages) else {
                 return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
             };
-            state.virtual_allocations[record] = Allocation { used: true, at, units: pages };
+            state.virtual_allocations[record] = Allocation { used: true, at, units: pages, requested_bytes: a[1] as usize };
             let address = pe::VIRTUAL_ARENA + at as u64 * PAGE;
             zero_user(process, address, pages * PAGE as usize);
             state.last_error = 0;
@@ -19329,7 +20256,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 free_units(&mut state.heap_bitmap, at, units);
                 return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
             };
-            state.heap_allocations[record] = Allocation { used: true, at, units };
+            state.heap_allocations[record] = Allocation { used: true, at, units, requested_bytes: a[2] as usize };
             let address = pe::HEAP_ARENA + (at * 256) as u64;
             zero_user(process, address, units * 256);
             state.last_error = 0;
@@ -19349,6 +20276,21 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             state.heap_allocations[record] = NO_ALLOCATION;
             state.last_error = 0;
             1
+        }
+        463 => { // HeapSize(hHeap, flags, lpMem)
+            // https://learn.microsoft.com/windows/win32/api/heapapi/nf-heapapi-heapsize
+            // Return the original request, not the 256-byte arena rounding.
+            // Do not dereference lpMem or change LastError, even on failure.
+            // This syscall is serialized; HEAP_NO_SERIALIZE is accepted but
+            // does not weaken kernel synchronization. The active State belongs
+            // to the calling process, never another EXE slot.
+            if (a[0] != HEAP_HANDLE && a[0] != pe::HEAP_ARENA) || a[1] as u32 & !1 != 0 {
+                u64::MAX
+            } else {
+                state.heap_allocations.iter()
+                    .find(|x| x.used && pe::HEAP_ARENA + (x.at * 256) as u64 == a[2])
+                    .map_or(u64::MAX, |x| x.requested_bytes as u64)
+            }
         }
         39 => create_thread(process, state, &a),
         40 => wait_for_single_object(state, &a),
@@ -19406,7 +20348,9 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         55 => module_handle_a(process, state, a[0], true),
         56 => free_library(process, state, a[0]),
         57 => pe_pid(active_slot()) as u64,
-        58 => u64::MAX, // GetCurrentProcess: the -1 pseudo-handle
+        58 => CURRENT_PROCESS_HANDLE, // GetCurrentProcess: the -1 pseudo-handle
+        475 => query_process_id(state, a[0]),
+        476 => query_process_exit(process, state, a[0], a[1]),
         59 => u64::MAX - 1, // GetCurrentThread: the -2 pseudo-handle
         60 => 0, // IsDebuggerPresent: PEB.BeingDebugged is 0, and so is this
         61 => get_module_file_name_a(process, state, &a),
@@ -19430,6 +20374,16 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
             let value = system_time_as_filetime();
             copy_to_user(process, a[0], &value.to_le_bytes());
             state.last_error = 0;
+            0
+        }
+        466 | 467 => filetime_convert(process, state, operation, a[0], a[1]),
+        473 | 474 => { // GetSystemTime / GetLocalTime (void)
+            // Flow's compatibility clock has no timezone or daylight rules.
+            // Both views use the existing firmware-RTC baseline as UTC.
+            let Some(time) = decode_filetime(system_time_as_filetime()) else {
+                return fail(state, ERROR_INVALID_PARAMETER, 0);
+            };
+            if !copy_to_user(process, a[0], &time) { return fail(state, ERROR_NOACCESS, 0); }
             0
         }
         65 => {
@@ -19508,6 +20462,42 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 _ => fail(state, ERROR_INVALID_PARAMETER, 0),
             }
         }
+        468 => { // GetFileType(handle)
+            if a[0] == STD_HANDLE {
+                2 // FILE_TYPE_CHAR: Flow's stdout/stderr console
+            } else if find_named_pipe(process, a[0]).is_some() {
+                3 // FILE_TYPE_PIPE: local byte stream
+            } else if find_file(state, a[0]).is_some() || find_volume_handle(state, a[0]).is_some() {
+                1 // FILE_TYPE_DISK: a live file or volume owned by this process
+            } else {
+                fail(state, ERROR_INVALID_HANDLE, 0) // FILE_TYPE_UNKNOWN
+            }
+        }
+        469 => rtl_get_version(process, a[0]),
+        470 => nt_query_information_process(process, &a),
+        471 => get_module_file_name_w(process, state, &a),
+        472 => query_full_process_image_name_w(process, state, &a),
+        477 => get_final_path_name_by_handle_w(process, state, &a),
+        478 => process_prng(process, state, a[0], a[1]),
+        479 => open_theme_data(process, state, a[0], a[1], a[2] as u32),
+        480 => close_theme_data(state, a[0]),
+        481 => hit_test_theme_background(process, state, &a),
+        482 => open_theme_data(process, state, a[0], a[1], 96),
+        483 => set_file_pointer_ex(process, state, &a),
+        484 | 485 => CP_ASCII as u64, // GetACP / GetOEMCP
+        486 => u64::from(matches!(a[0] as u32, CP_ASCII | CP_UTF8)), // IsValidCodePage
+        487 => get_cp_info(process, state, a[0] as u32, a[1]),
+        488 => get_overlapped_result(process, state, &a),
+        489 => set_std_handle(process, state, a[0] as u32, a[1]),
+        490 => set_file_completion_modes(state, a[0], a[1] as u8),
+        491 => wait_for_single_object_ex(process, state, args_at, &a),
+        492 => queue_user_apc(process, state, &a),
+        493 => cancel_file_io(process, state, a[0], 0, Some(caller())),
+        494 => cancel_file_io(process, state, a[0], a[1], None),
+        495 => global_memory_status_ex(process, state, a[0]),
+        496 => thread_priority_boost(process, state, &a, true),
+        497 => thread_priority_boost(process, state, &a, false),
+        498 => create_process_w(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);
@@ -19552,6 +20542,13 @@ include!("win_storage.rs");
 include!("win_geometry.rs");
 include!("win_loader.rs");
 include!("win_sync.rs");
+include!("win_process.rs");
+include!("win_overlapped.rs");
+include!("win_file_locks.rs");
+include!("win_named_pipe.rs");
+include!("win_volume_query.rs");
+include!("win_compression.rs");
+include!("win_apc.rs");
 include!("win_drag.rs");
 include!("win_files.rs");
 

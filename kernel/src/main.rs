@@ -115,6 +115,8 @@ mod gfx;
 mod arabic_font;
 mod account;
 mod archive;
+mod lznt1;
+mod screen_record;
 mod audio;
 mod browser;
 mod desktop;
@@ -124,6 +126,7 @@ mod media;
 mod net;
 mod nvme;
 mod pe;
+mod pdf_preview;
 mod power;
 mod roots;
 mod rtc;
@@ -134,6 +137,7 @@ mod tls;
 mod usb;
 mod vault;
 mod video;
+mod native_video;
 mod x509;
 
 use core::arch::{asm, global_asm};
@@ -697,6 +701,12 @@ fn halt() -> ! {
 // ---- physical memory ----------------------------------------------------------
 
 const PAGE: u64 = 4096;
+
+// The global frame allocator hands out its last boot allocations before
+// the desktop starts. The two EXE pools are already reserved here;
+// allocations inside those pools never touch this unreserved headroom.
+static PHYSICAL_USABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_AVAILABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct Region {
@@ -1440,6 +1450,7 @@ extern "C" fn flow_on_breakpoint(context: u64) -> u64 {
 #[no_mangle]
 extern "C" fn flow_on_timer(interrupted: u64) -> u64 {
     TICKS.fetch_add(1, Ordering::SeqCst);
+    audio::preview_timer();
     usb::poll(); // xHCI event ring; a no-op until enumeration is done
     unsafe { io::outb(0x20, 0x20) }; // EOI, before switching away
     tasks::schedule(interrupted)
@@ -2372,8 +2383,8 @@ mod paging {
 //
 // Four ring-0 tasks -- the UI loop, two counters and idle -- plus the
 // user processes below and two EXEs' bounded extra threads,
-// switched preemptively by the PIT interrupt itself, one tick each,
-// round-robin. Every entry carries its CR3 and kernel stack, so a
+// switched preemptively by the PIT interrupt itself, normally one tick
+// each in round-robin order. Every entry carries its CR3 and kernel stack, so a
 // switch is also an address-space switch and a TSS RSP0 update.
 // Kernel tasks share the kernel tables; processes bring their own,
 // and an EXE's threads share that EXE's CR3 while keeping private
@@ -2559,6 +2570,7 @@ mod tasks {
         alive: bool,
         user: Option<usize>,
         thread: Option<usize>,
+        wake_boost: WakeBoost,
         /// PIT ticks charged while this entry was the interrupted
         /// one, and times the scheduler switched to it.  A tick is
         /// 10 ms of scheduled time, not a cycle counter: idle's hlt
@@ -2567,6 +2579,16 @@ mod tasks {
         ticks: u64,
         runs: u64,
     }
+
+    /// A PE thread gets at most one extra PIT slice per round after
+    /// a pending object wait is satisfied. Yielding gives it up.
+    #[derive(Clone, Copy)]
+    struct WakeBoost {
+        disabled: bool,
+        pending: bool,
+        extra: bool,
+    }
+    const NORMAL_BOOST: WakeBoost = WakeBoost { disabled: false, pending: false, extra: false };
 
     /// One scheduler entry as the desktop may see it: no context,
     /// CR3 or stack address leaves this module.
@@ -2595,6 +2617,7 @@ mod tasks {
         alive: false,
         user: None,
         thread: None,
+        wake_boost: NORMAL_BOOST,
         ticks: 0,
         runs: 0,
     };
@@ -2649,6 +2672,26 @@ mod tasks {
         }
     }
 
+    /// Find the already validated PE handle's scheduler entry. These
+    /// operations run inside the Win32 interrupt gate on one CPU.
+    pub fn thread_wake_boost(process: usize, thread: Option<usize>, disable: Option<bool>) -> Option<bool> {
+        let entry = unsafe { (&mut ENTRIES[..COUNT]).iter_mut().find(|entry| {
+            entry.user == Some(process) && entry.thread == thread
+        }) }?;
+        if let Some(value) = disable {
+            entry.wake_boost.disabled = value;
+            if value { entry.wake_boost.pending = false; }
+        }
+        Some(entry.wake_boost.disabled)
+    }
+
+    pub fn object_wait_completed() {
+        let boost = unsafe { &mut (*ptr::addr_of_mut!(ENTRIES))[CURRENT].wake_boost };
+        if !boost.disabled && !boost.extra {
+            boost.pending = true;
+        }
+    }
+
     /// Called from the timer interrupt with interrupts off, which is
     /// the only lock a single CPU needs here.
     pub fn schedule(interrupted: u64) -> u64 {
@@ -2657,7 +2700,15 @@ mod tasks {
         }
         unsafe {
             ENTRIES[CURRENT].context = interrupted;
-            ENTRIES[CURRENT].ticks += 1;
+            let entry = &mut (*ptr::addr_of_mut!(ENTRIES))[CURRENT];
+            entry.ticks += 1;
+            if entry.wake_boost.pending && !entry.wake_boost.extra {
+                entry.wake_boost.pending = false;
+                entry.wake_boost.extra = true;
+                // Continue the same saved context and address space.
+                return interrupted;
+            }
+            entry.wake_boost.extra = false;
         }
         switch_to(pick_next())
     }
@@ -2700,7 +2751,12 @@ mod tasks {
     }
 
     pub fn yield_current(context: u64) -> u64 {
-        unsafe { ENTRIES[CURRENT].context = context };
+        unsafe {
+            let entry = &mut (*ptr::addr_of_mut!(ENTRIES))[CURRENT];
+            entry.context = context;
+            entry.wake_boost.pending = false;
+            entry.wake_boost.extra = false;
+        }
         switch_to(pick_next())
     }
 
@@ -2809,6 +2865,7 @@ mod tasks {
                 alive: true,
                 user: None,
                 thread: None,
+                wake_boost: NORMAL_BOOST,
                 ticks: 0,
                 runs: 0,
             };
@@ -2824,6 +2881,7 @@ mod tasks {
                     alive: true,
                     user: None,
                     thread: None,
+                    wake_boost: NORMAL_BOOST,
                     ticks: 0,
                     runs: 0,
                 };
@@ -2867,6 +2925,7 @@ mod tasks {
                 alive,
                 user: Some(process),
                 thread,
+                wake_boost: NORMAL_BOOST,
                 ticks: 0,
                 runs: 0,
             };
@@ -2936,6 +2995,7 @@ mod tasks {
                     // accounting starts at zero, never inherited.
                     entry.ticks = 0;
                     entry.runs = 0;
+                    entry.wake_boost = NORMAL_BOOST;
                     if FLOW_FPU_CURRENT != 0 {
                         (*ptr::addr_of_mut!(FPU_STATES))[index] = *ptr::addr_of!(FPU_CLEAN);
                     }
@@ -3043,7 +3103,8 @@ mod procs {
             .then_some(process - PE_PROCESS)
     }
     pub fn is_pe(process: usize) -> bool { pe_slot(process).is_some() }
-    // Far above a 64 MiB image, so no image can reach its stacks.
+    // Leave an unmapped gap after the largest supported image.
+    const _: () = assert!(pe::MAX_EXE_IMAGE < 0x1000_0000 - PE_STACK_PAGES * PAGE);
     const PE_STACK_TOP: u64 = pe::BASE + 0x1000_0000;
     const PE_STACK_PAGES: u64 = 256; // 1 MiB
     /// Extra Win32 threads one EXE may hold at once, main thread not
@@ -3566,6 +3627,8 @@ mod procs {
         // -- exit, crash, kill or the next load reclaiming its
         // slot.  The other program's contexts are untouched.
         gpu::close_process(process);
+        audio::preview_close(process);
+        native_video::exited(process);
         win32::reset(slot);
         unsafe {
             (*ptr::addr_of_mut!(REGION_COUNTS))[process] = 0;
@@ -3590,6 +3653,7 @@ mod procs {
         unsafe { asm!("cli", options(nomem, nostack)) };
         let result = if STATES[process].load(Ordering::SeqCst) == 1 {
             let stopped = tasks::stop_process(process);
+            win32::report_child_exit(process, 0xc000_010a, true);
             finish_pe(process);
             STATES[process].store(4, Ordering::SeqCst);
             serial::write(b"pe: slot ");
@@ -3697,7 +3761,7 @@ mod procs {
     /// each, twelve at most: EXE, four DLLs, seven system subsets),
     /// their name buffers at 0x1900 (0x100 each), parameter strings
     /// at 0x2500, the process-heaps array at 0x2F00.
-    fn build_peb(frame: u64, path: &[u8], command_line: &[u8], loaded: &pe::Loaded) {
+    fn build_peb(frame: u64, path: &[u8], command_line: &[u8], cwd: &[u8], loaded: &pe::Loaded) {
         const LDR: u64 = pe::PEB_LDR_OFFSET;
         const PARAMS: u64 = pe::PEB_PARAMS_OFFSET;
         const ENTRIES: u64 = pe::PEB_ENTRIES_OFFSET;
@@ -3713,15 +3777,15 @@ mod procs {
         peb_put32(frame, 0xec, 1); // MaximumNumberOfHeaps
         peb_put64(frame, 0xf0, peb + pe::PEB_HEAPS_OFFSET); // ProcessHeaps
         peb_put64(frame, pe::PEB_HEAPS_OFFSET, pe::HEAP_ARENA);
-        peb_put32(frame, 0x118, 10); // OSMajorVersion
-        peb_put32(frame, 0x11c, 0); // OSMinorVersion
-        peb_put16(frame, 0x120, 0); // OSBuildNumber: no Windows build claimed
-        peb_put32(frame, 0x124, 2); // OSPlatformId: VER_PLATFORM_WIN32_NT
+        peb_put32(frame, 0x118, pe::WIN_MAJOR); // OSMajorVersion
+        peb_put32(frame, 0x11c, pe::WIN_MINOR); // OSMinorVersion
+        peb_put16(frame, 0x120, pe::WIN_BUILD); // OSBuildNumber: no Windows build claimed
+        peb_put32(frame, 0x124, pe::WIN_PLATFORM); // OSPlatformId: VER_PLATFORM_WIN32_NT
         peb_put32(frame, 0x128, loaded.subsystem as u32); // ImageSubsystem
         peb_put64(frame, 0x138, 1); // ActiveProcessAffinityMask
 
         // Modules: the EXE, its DLLs in initialization order, and the
-        // fifteen system subsets.  Full names use Flow's C: mapping of
+        // built-in system subsets.  Full names use Flow's C: mapping of
         // FLOWDATA (the same C: CreateFileA accepts); system modules
         // get their plain name, because there is no file behind them.
         struct Module {
@@ -3812,6 +3876,9 @@ mod procs {
         add(&mut modules, &mut count, pe::DWMAPI_BASE, 0, 0, None, b"DWMAPI.DLL");
         add(&mut modules, &mut count, pe::WINDOWSCODECS_BASE, 0, 0, None, b"WINDOWSCODECS.DLL");
         add(&mut modules, &mut count, pe::SHLWAPI_BASE, 0, 0, None, b"SHLWAPI.DLL");
+        add(&mut modules, &mut count, pe::NTDLL_BASE, 0, 0, None, b"NTDLL.DLL");
+        add(&mut modules, &mut count, pe::BCRYPTPRIMITIVES_BASE, 0, 0, None, b"BCRYPTPRIMITIVES.DLL");
+        add(&mut modules, &mut count, pe::UXTHEME_BASE, 0, 0, None, b"UXTHEME.DLL");
         // PEB_LDR_DATA: length, initialized, three list heads.
         peb_put32(frame, LDR, 0x58);
         unsafe { ((frame + LDR + 4) as *mut u8).write(1) }; // Initialized
@@ -3847,8 +3914,12 @@ mod procs {
             let names = NAMES + i as u64 * 0x100;
             let units = peb_wide(frame, names, &m.full[..m.full_len]);
             peb_unicode(frame, at + 0x48, peb + names, units); // FullDllName
-            let base_units = peb_wide(frame, names + 0xc0, &m.full[m.name_at..m.full_len]);
-            peb_unicode(frame, at + 0x58, peb + names + 0xc0, base_units); // BaseDllName
+            // Point to the existing NUL-terminated suffix; the full
+            // string and its basename need no overlapping second copy.
+            peb_unicode(
+                frame, at + 0x58, peb + names + 2 * m.name_at as u64,
+                units - m.name_at,
+            ); // BaseDllName
             peb_put16(frame, at + 0x6c, 0xffff); // LoadCount: pinned
         }
 
@@ -3856,12 +3927,18 @@ mod procs {
         peb_put32(frame, PARAMS, 0x400); // MaximumLength
         peb_put32(frame, PARAMS + 4, 0x400); // Length
         peb_put64(frame, PARAMS + 0x10, pe::STD_HANDLE); // ConsoleHandle
-        peb_put64(frame, PARAMS + 0x28, pe::STD_HANDLE); // StandardOutput
-        peb_put64(frame, PARAMS + 0x30, pe::STD_HANDLE); // StandardError
-        let cwd = peb_wide(frame, STRINGS, b"C:\\");
-        peb_unicode(frame, PARAMS + 0x38, peb + STRINGS, cwd); // CurrentDirectory
-        let dll_path = peb_wide(frame, STRINGS + 0x20, b"");
-        peb_unicode(frame, PARAMS + 0x50, peb + STRINGS + 0x20, dll_path); // DllPath
+        peb_put64(frame, PARAMS + pe::PARAMS_STD_INPUT, 0); // no console input handle
+        peb_put64(frame, PARAMS + pe::PARAMS_STD_OUTPUT, pe::STD_HANDLE);
+        peb_put64(frame, PARAMS + pe::PARAMS_STD_ERROR, pe::STD_HANDLE);
+        let mut directory = [0; 196];
+        directory[..3].copy_from_slice(b"C:\\");
+        for (dst, &b) in directory[3..].iter_mut().zip(cwd) {
+            *dst = if b == b'/' { b'\\' } else { b };
+        }
+        let cwd_units = peb_wide(frame, STRINGS, &directory[..3 + cwd.len()]);
+        peb_unicode(frame, PARAMS + 0x38, peb + STRINGS, cwd_units); // CurrentDirectory
+        let dll_path = peb_wide(frame, STRINGS + 0x1f0, b"");
+        peb_unicode(frame, PARAMS + 0x50, peb + STRINGS + 0x1f0, dll_path); // DllPath
                                                                            // ImagePathName: the EXE module's full name, already written.
         peb_unicode(frame, PARAMS + 0x60, peb + NAMES, modules[0].full_len);
         peb_unicode(frame, PARAMS + 0x70, pe::COMMAND_LINE_W, command_line.len());
@@ -3926,14 +4003,14 @@ mod procs {
     /// Load and launch one EXE by name, now.  The whole operation
     /// holds interrupts off: storage has one DMA buffer, and the dead
     /// slot's frames are being reclaimed and rebuilt as new page
-    /// tables.  It is bounded work (32 MiB file, 64 MiB image), and
+    /// tables. It is bounded by the PE size checks and slot budget, and
     /// the desktop already does its disk commands the same way.
     /// The slot the program was loaded into, so the desktop can
     /// put its window on the right virtual desktop and report
     /// its finish under its own name.
     pub fn run_pe(requested: &[u8], command_line: &[u8]) -> Result<usize, pe::Error> {
         unsafe { asm!("cli", options(nomem, nostack)) };
-        let result = run_pe_locked(requested, command_line);
+        let result = run_pe_locked(requested, command_line, b"");
         if let Err(error) = &result {
             serial::write(b"pe: run refused: ");
             serial::write(error.as_bytes());
@@ -3944,7 +4021,51 @@ mod procs {
         result
     }
 
-    fn run_pe_locked(requested: &[u8], command_line: &[u8]) -> Result<usize, pe::Error> {
+    /// Launch only the fixed FLOWDATA helper for the native Video window.
+    /// Bind the IPC while still under the process loader's scheduler lock.
+    pub fn run_video(path: &[u8], info: video::Info) -> Result<(), pe::Error> {
+        let exe = b"FLOWAVC.EXE";
+        let prefix = b"FLOWAVC.EXE --flow-video ";
+        if path.len() + prefix.len() > 128 || !path.is_ascii() || path.contains(&b'"') {
+            return Err(pe::Error::new("H.264 preview needs an ASCII path without quotes"));
+        }
+        let mut command = [0u8; 128];
+        command[..prefix.len()].copy_from_slice(prefix);
+        command[prefix.len()..prefix.len()+path.len()].copy_from_slice(path);
+        unsafe { asm!("cli", options(nomem, nostack)) };
+        let result = run_pe_locked(exe, &command[..prefix.len()+path.len()], b"");
+        if let Ok(slot) = result { native_video::bind(pe_process(slot), info); }
+        unsafe { asm!("sti", options(nomem, nostack)) };
+        result.map(|_| ())
+    }
+
+    // Desktop worker only: keep large PE parsing off the caller's syscall
+    // stack and never let its address space become the loader's scratch.
+    fn launch_win32_child(requested: &[u8], command_line: &[u8], cwd: &[u8]) -> Result<usize, u32> {
+        if (0..PE_SLOTS).all(|slot| {
+            STATES[pe_process(slot)].load(Ordering::SeqCst) == 1
+                || unsafe { (*ptr::addr_of!(PE_SLOTS_STATE))[slot].is_none() }
+        }) {
+            return Err(8); // ERROR_NOT_ENOUGH_MEMORY: no PE slot
+        }
+        if !storage::flowdata_mounted() { return Err(3); } // ERROR_PATH_NOT_FOUND
+        let mut checked = [0; 64];
+        let len = safe_exe_path(requested, &mut checked).map_err(|_| 123u32)?;
+        match storage::path_info(&checked[..len]) {
+            None => return Err(2), // ERROR_FILE_NOT_FOUND
+            Some((true, _)) => return Err(5), // ERROR_ACCESS_DENIED
+            Some((false, 0)) => return Err(193), // ERROR_BAD_EXE_FORMAT
+            _ => {}
+        }
+        run_pe_locked(&checked[..len], command_line, cwd).map_err(|error| {
+            serial::write(b"pe child: launch refused: ");
+            serial::write(error.as_bytes());
+            serial::write(b"\n");
+            193
+        })
+    }
+
+    fn run_pe_locked(requested: &[u8], command_line: &[u8], cwd: &[u8]) -> Result<usize, pe::Error> {
         // A free slot, or an honest refusal naming both programs
         // that hold the two there are.
         let Some(pe) = (0..PE_SLOTS).find(|&slot| {
@@ -3992,15 +4113,18 @@ mod procs {
         if size == 0 {
             return Err(named_error("empty EXE: ", path, ""));
         }
-        if size as usize > pe::MAX_FILE {
+        if size as usize > pe::MAX_EXE_FILE {
             let mut error = named_error("EXE too large: ", path, " is ");
             error.add_num(size as u64);
             error.add(b" bytes; limit is ");
-            error.add_num(pe::MAX_FILE as u64);
-            error.add(b" bytes (32 MiB)");
+            error.add_num(pe::MAX_EXE_FILE as u64);
+            error.add(b" bytes (112 MiB)");
             return Err(error);
         }
 
+        // The desktop's kernel CR3 is loaded, and this slot is dead.
+        // Clear its old state before borrowing its allocator again.
+        finish_pe(process);
         let Some(slot) = (unsafe { (*ptr::addr_of_mut!(PE_SLOTS_STATE))[pe].as_mut() })
         else {
             return Err(pe::Error::new(
@@ -4013,12 +4137,8 @@ mod procs {
             slot.kernel_stack,
             slot.kernel_stack_size,
         );
-        // Reclaim the previous image, tables, stack, command line and
-        // arenas wholesale.  The process is dead, interrupts are off
-        // and the desktop's kernel CR3 is loaded, so none of the old
-        // tables can be in use.  A refusal below leaves the slot dead
-        // and the next attempt resets the same pool again.
-        finish_pe(process);
+        // Reclaim all old mappings wholesale. A refusal leaves the
+        // slot dead so another attempt can reset the same pool again.
         slot.frames.reset_pool(slot.pool_base, slot.pool_pages);
         let exhausted = || pe::Error::new("process pool exhausted: images, memory and stacks together are too large");
         let mut space =
@@ -4126,7 +4246,7 @@ mod procs {
                 (pe::TEB_STRIDE * (PE_THREADS as u64 + 1)) as usize,
             );
         }
-        build_peb(peb_frames, path, command_line, &loaded);
+        build_peb(peb_frames, path, command_line, cwd, &loaded);
         build_teb(teb_frames, 0, pe_main_thread_id(pe), pe_pid(pe));
         for thread in 0..PE_THREADS {
             build_teb(
@@ -4208,8 +4328,8 @@ mod procs {
                 )
                 .ok_or_else(exhausted)?;
         }
-        // Static TLS blocks (one 2 KiB block per thread slot per
-        // image) and the per-thread loader/exception arena.
+        // Static TLS blocks (per-thread EXE and DLL templates)
+        // and the per-thread loader/exception arena.
         let tls_frames = slot.frames.alloc(pe::TLS_ARENA_PAGES).ok_or_else(exhausted)?;
         let loader_frames = slot
             .frames
@@ -4443,6 +4563,32 @@ mod procs {
         true
     }
 
+    /// Desktop-only deferred PE I/O. The caller holds IRQs off while
+    /// selecting a live slot and keeps them off until its CR3 is restored.
+    /// The desktop stack and kernel have the same mappings in every PE.
+    fn with_pe_address_space(slot: usize, work: impl FnOnce(usize)) {
+        let Some(cr3) = (unsafe { &*ptr::addr_of!(PE_SLOTS_STATE) })[slot]
+            .as_ref().map(|s| s.cr3).filter(|&cr3| cr3 != 0) else { return; };
+        let previous: u64;
+        unsafe {
+            asm!("mov {}, cr3", out(reg) previous, options(nostack));
+            asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+        }
+        work(pe_process(slot));
+        unsafe { asm!("mov cr3, {}", in(reg) previous, options(nostack)) };
+    }
+
+    pub fn poll_pe_io(turn: &mut usize) -> Option<(usize, usize)> {
+        // This entry point is called only from the desktop loop, whose
+        // IRQs are enabled. Polling disk I/O shares the storage DMA state
+        // with the synchronous paths, so do not preempt it with a syscall.
+        unsafe { asm!("cli", options(nostack)) };
+        if let Some(serviced) = win32::poll_overlapped_reads(*turn) { *turn = serviced; }
+        let launched = win32::service_spawn();
+        unsafe { asm!("sti", options(nostack)) };
+        launched
+    }
+
     /// A whole declared range inside one of the caller's own
     /// regions, checked before any of it is touched.  The GPU
     /// upload asks this first, so a rectangle can never be half
@@ -4497,16 +4643,15 @@ mod procs {
         result
     }
 
+    fn user_write_range(process: usize, ptr: u64, len: usize) -> bool {
+        // A syscall must not write around a read-only or executable page.
+        ptr.checked_add(len as u64).is_some_and(|end| {
+            regions(process).iter().any(|&(lo, hi, w)| w && ptr >= lo && end <= hi)
+        })
+    }
+
     fn copy_to_user(process: usize, ptr: u64, bytes: &[u8]) -> bool {
-        let Some(end) = ptr.checked_add(bytes.len() as u64) else {
-            return false;
-        };
-        // Writable regions only: a syscall must not become a way
-        // around a read-only or executable page.
-        if !regions(process)
-            .iter()
-            .any(|(lo, hi, writable)| *writable && ptr >= *lo && end <= *hi)
-        {
+        if !user_write_range(process, ptr, bytes.len()) {
             return false;
         }
         with_user_access(|| unsafe {
@@ -4605,6 +4750,7 @@ mod procs {
             }
             4 => {
                 if is_pe(process) {
+                    win32::report_child_exit(process, reg(64) as u32, true);
                     finish_pe(process);
                 }
                 STATES[process].store(2, Ordering::SeqCst);
@@ -4643,6 +4789,7 @@ mod procs {
             7 if is_pe(process) => {
                 let result = win32::call(process, reg(64), reg(72));
                 if result == win32::KILL_PROCESS {
+                    win32::report_child_exit(process, win32::unhandled_exit_code(), true);
                     finish_pe(process);
                     STATES[process].store(3, Ordering::SeqCst);
                     serial::write(b"user P");
@@ -4656,8 +4803,12 @@ mod procs {
                 // ExitThread, or a thread procedure's return.  One
                 // thread ends; the process ends only when it was the
                 // last one running, with that thread's code.
+                if tasks::current_thread().is_none() {
+                    win32::report_child_exit(process, reg(64) as u32, false);
+                }
                 match win32::thread_exited(process, reg(64) as u32) {
                     Some(code) => {
+                        win32::report_child_exit(process, code, true);
                         finish_pe(process);
                         STATES[process].store(2, Ordering::SeqCst);
                         EXIT_CODES[process].store(code as u64, Ordering::SeqCst);
@@ -4692,6 +4843,14 @@ mod procs {
                         &|at, len| user_range(process, at, len),
                     ) as u64);
                 }
+            }
+            10 if is_pe(process) => {
+                set_rax(audio::preview_call(process, reg(64), reg(72), reg(96),
+                    &|at, out| copy_from_user(process, at, out)) as u64);
+            }
+            11 if is_pe(process) => {
+                set_rax(native_video::call(process, reg(64), reg(72), reg(96),
+                    &|at, out| copy_from_user(process, at, out)));
             }
             _ => set_rax(u64::MAX),
         }
@@ -4747,6 +4906,15 @@ mod procs {
         if is_pe(process) {
             // Handles and syscall regions die now; the frame pool
             // is reset wholesale by the next load in this slot.
+            let status = match vector {
+                0 => 0xc000_0094,
+                3 => 0x8000_0003,
+                6 => 0xc000_001d,
+                12 => 0xc000_00fd,
+                13 | 14 => 0xc000_0005,
+                _ => 0xc000_0144,
+            };
+            win32::report_child_exit(process, status, true);
             finish_pe(process);
         }
         STATES[process].store(3, Ordering::SeqCst);
@@ -4861,6 +5029,7 @@ impl Buf {
 // ---- kernel ---------------------------------------------------------------------
 
 fn kernel_main(info: BootInfo) -> ! {
+    rtc::capture_boot();
     // The boot page the author chose on 2026-12-17 (mockup 3, the
     // night glass card) replaces the splash he had removed on
     // 2026-12-14.  Its orange bar shows these real stages and
@@ -5111,6 +5280,11 @@ fn kernel_main(info: BootInfo) -> ! {
     // Sound on the same terms: codec enumeration delays need the
     // tick, and failure only means a quiet machine.
     audio::init(audio_controller, &mut frames);
+    PHYSICAL_USABLE_BYTES.store(frames.usable_pages * PAGE, Ordering::Relaxed);
+    PHYSICAL_AVAILABLE_BYTES.store(
+        frames.usable_pages.saturating_sub(frames.handed_out) * PAGE,
+        Ordering::Relaxed,
+    );
 
     let facts = Facts {
         usable_mib: frames.usable_pages * 4 / 1024,
@@ -5145,9 +5319,22 @@ fn kernel_main(info: BootInfo) -> ! {
     let (mut full_n, mut full_cycles, mut cursor_n, mut cursor_cycles) =
         (0u64, 0u64, 0u64, 0u64);
     let (mut gui_n, mut gui_cycles) = (0u64, 0u64);
+    let mut record_repaint = false;
+    let mut last_io_tick = u64::MAX;
+    let mut io_turn = 0;
     loop {
-        let tick = TICKS.load(Ordering::SeqCst) / 50; // live values 2x/s
+        let now = TICKS.load(Ordering::SeqCst);
+        if now != last_io_tick {
+            last_io_tick = now;
+            if let Some((parent, child)) = procs::poll_pe_io(&mut io_turn) {
+                desktop.accept_child_launch(parent, child);
+            }
+        }
+        let tick = now / 50; // live values 2x/s
+        audio::preview_poll();
         let mut input = desktop.update();
+        let recorder_due = desktop.screen_record_due() | core::mem::take(&mut record_repaint);
+        input |= recorder_due;
         if desktop.take_wallpaper_dirty() {
             desktop::draw_wallpaper(&canvas, desktop.wallpaper());
             canvas.save_base(1);
@@ -5164,11 +5351,11 @@ fn kernel_main(info: BootInfo) -> ! {
             // The pointer wins over the half-second live-values
             // repaint too; those values catch up on the next slice
             // instead of making every mouse packet a full frame.
-            let fast = cursor_only && canvas.restore_cursor_patch();
+            let fast = cursor_only && !recorder_due && canvas.restore_cursor_patch();
             let mut program = false;
             if fast {
                 desktop.redraw_cursor(&canvas);
-            } else if !(gui_only && !periodic && canvas.restore_backdrop(777)) {
+            } else if !(gui_only && !periodic && !recorder_due && canvas.restore_backdrop(777)) {
                 canvas.restore_base(1);
                 desktop.draw(&canvas, &facts);
             } else {
@@ -5184,6 +5371,10 @@ fn kernel_main(info: BootInfo) -> ! {
             else { full_n += 1; full_cycles += spent; }
             // A screenshot is the frame just presented, never the
             // toast that reports it; that toast repaints at once.
+            if desktop.take_screen_record_frame(&canvas) {
+                shown_tick = u64::MAX;
+                record_repaint = true; // remove REC indicator even over a static Win32 frame
+            }
             if desktop.take_screenshot(&canvas) {
                 shown_tick = u64::MAX;
             }

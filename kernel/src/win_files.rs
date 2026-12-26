@@ -31,6 +31,8 @@
 const DRIVE_C: u8 = 0;
 const DRIVE_D: u8 = 1;
 const PATH_MAX: usize = 192;
+// Add room for the seven-unit verbatim absolute DOS drive prefix.
+const PATH_INPUT_MAX: usize = PATH_MAX + 7;
 
 #[derive(Clone, Copy)]
 struct ChangeWatch {
@@ -90,7 +92,17 @@ fn normalize_drive(
     out: &mut [u8; PATH_MAX],
     allow_root: bool,
 ) -> Result<(u8, usize), u32> {
+    // The final-path API returns the Win32 verbatim DOS drive prefix.
+    // Accept only our existing absolute C:/D: namespace after that
+    // prefix; UNC, device and drive-relative extended paths remain
+    // unsupported. The usual component and storage guards still apply.
     let mut path = input;
+    if let Some(rest) = path.strip_prefix(b"\\\\?\\") {
+        if rest.len() < 3 || rest[1] != b':' || rest[2] != b'\\' {
+            return Err(ERROR_INVALID_NAME);
+        }
+        path = rest;
+    }
     let mut drive = DRIVE_C;
     let mut absolute = false;
     if path.len() >= 2 && path[1] == b':' {
@@ -158,19 +170,20 @@ fn normalize_drive(
 
 /// A W path as UTF-8: real UTF-16, Arabic included, proved whole
 /// before anything is touched.  An unpaired surrogate is 1113.
-fn wide_path_utf8(process: usize, at: u64, out: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
+fn wide_path_utf8(process: usize, at: u64, out: &mut [u8]) -> Result<usize, u32> {
     let (_, hi, _) = *regions(process)
         .iter()
         .find(|(lo, hi, _)| at >= *lo && at < *hi)
         .ok_or(ERROR_NOACCESS)?;
     let available = ((hi - at) / 2) as usize;
-    let scan = available.min(PATH_MAX);
-    let mut bytes = [0u8; PATH_MAX * 2];
+    let limit = out.len().min(PATH_INPUT_MAX);
+    let scan = available.min(limit);
+    let mut bytes = [0u8; PATH_INPUT_MAX * 2];
     if scan == 0 || !copy_from_user(process, at, &mut bytes[..scan * 2]) {
         return Err(ERROR_NOACCESS);
     }
     let Some(count) = (0..scan).find(|&i| unit_at(&bytes, i) == 0) else {
-        return Err(if scan == PATH_MAX {
+        return Err(if scan == limit {
             ERROR_INVALID_NAME
         } else {
             ERROR_NOACCESS
@@ -185,7 +198,7 @@ fn wide_path_utf8(process: usize, at: u64, out: &mut [u8; PATH_MAX]) -> Result<u
             decode_utf16(&bytes, count, &mut i).ok_or(ERROR_NO_UNICODE_TRANSLATION)?;
         let mut tmp = [0u8; 4];
         let encoded = encode_utf8_scalar(scalar, &mut tmp);
-        if n + encoded >= out.len() {
+        if n + encoded >= limit {
             return Err(ERROR_INVALID_NAME);
         }
         out[n..n + encoded].copy_from_slice(&tmp[..encoded]);
@@ -225,7 +238,7 @@ fn drive_path_argument(
     allow_root: bool,
     out: &mut [u8; PATH_MAX],
 ) -> Result<(u8, usize), u32> {
-    let mut raw = [0u8; PATH_MAX];
+    let mut raw = [0u8; PATH_INPUT_MAX];
     let n = if wide {
         wide_path_utf8(process, at, &mut raw)?
     } else {
@@ -249,6 +262,69 @@ fn drive_path_info(drive: u8, path: &[u8]) -> Option<(bool, u64)> {
     }
 }
 
+/// FAT32 bits shared with Win32. VOLUME_ID is never a file entry and
+/// reserved FAT bits are not Win32 flags. NORMAL means no other flag.
+fn windows_fat_attributes(bits: u8) -> u32 {
+    let flags = u32::from(bits & 0x37);
+    if flags == 0 { 0x80 } else { flags }
+}
+
+fn get_file_attributes(process: usize, state: &mut State, at: u64, wide: bool) -> u64 {
+    let mut path = [0; PATH_MAX];
+    let (drive, n) = match drive_path_argument(process, state, at, wide, true, &mut path) {
+        Ok(v) => v,
+        Err(e) => return fail(state, e, 0xffff_ffff),
+    };
+    let attributes = if n == 0 {
+        Some(0x10)
+    } else if drive == DRIVE_D {
+        // Unchanged: NTFS currently exposes type, not raw attributes.
+        drive_path_info(drive, &path[..n]).map(|(directory, _)| if directory { 0x10 } else { 0x80 })
+    } else {
+        storage::path_entry_info(&path[..n]).map(|entry| windows_fat_attributes(entry.attributes))
+    };
+    match attributes {
+        Some(attributes) => { state.last_error = 0; u64::from(attributes) }
+        None => fail(state, ERROR_FILE_NOT_FOUND, 0xffff_ffff),
+    }
+}
+
+fn set_file_attributes(process: usize, state: &mut State, at: u64, attributes: u32, wide: bool) -> u64 {
+    let mut raw = [0; PATH_INPUT_MAX];
+    let n = match if wide {
+        wide_path_utf8(process, at, &mut raw)
+    } else {
+        user_path(process, at, &mut raw).ok_or(ERROR_NOACCESS)
+    } {
+        Ok(n) => n,
+        Err(e) => return fail(state, e, 0),
+    };
+    let raw = &raw[..n];
+    if raw.get(..2).is_some_and(|prefix| prefix.iter().all(|b| matches!(b, b'/' | b'\\')))
+        && !raw.starts_with(br"\\?\")
+    {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut path = [0; PATH_MAX];
+    let (drive, n) = match normalize_drive(raw, &state.cwd[..state.cwd_len], &mut path, true) {
+        Ok(v) => v,
+        Err(e) => return fail(state, e, 0),
+    };
+    if drive == DRIVE_D { return fail(state, ERROR_WRITE_PROTECT, 0); }
+    if n == 0 { return fail(state, ERROR_ACCESS_DENIED, 0); }
+    let mask = u32::from(storage::SETTABLE_FILE_ATTRIBUTES);
+    let bits = match attributes {
+        0 => return fail(state, ERROR_INVALID_PARAMETER, 0),
+        0x80 => 0,
+        n if n & !mask == 0 => n as u8,
+        _ => return fail(state, ERROR_NOT_SUPPORTED, 0),
+    };
+    match storage::set_file_attributes(&path[..n], bits) {
+        Ok(()) => { state.last_error = 0; 1 }
+        Err(why) => fail(state, storage_error(why), 0),
+    }
+}
+
 // ---- streaming FindFirstFile / FindNextFile -----------------------------------
 
 #[derive(Clone, Copy)]
@@ -258,7 +334,7 @@ struct FindEntry {
     short: [u8; 12],
     short_len: usize,
     size: u64,
-    directory: bool,
+    attributes: u32,
     modified: u64, // FILETIME, 0 when unknown
 }
 
@@ -268,7 +344,7 @@ const NO_FIND_ENTRY: FindEntry = FindEntry {
     short: [0; 12],
     short_len: 0,
     size: 0,
-    directory: false,
+    attributes: 0,
     modified: 0,
 };
 
@@ -297,7 +373,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                             short: [0; 12],
                             short_len: 0,
                             size: entry.size,
-                            directory: entry.directory,
+                            attributes: if entry.directory { 0x10 } else { 0x80 },
                             modified: entry.modified,
                         },
                         at + i + 1,
@@ -329,7 +405,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
                             short: entry.short_name,
                             short_len: entry.short_len,
                             size: entry.size as u64,
-                            directory: entry.directory,
+                            attributes: windows_fat_attributes(entry.attributes),
                             modified: fat_filetime(
                                 entry.modified_date,
                                 entry.modified_time,
@@ -350,7 +426,7 @@ fn find_scan(find: &Find, skip: usize) -> Option<(FindEntry, usize)> {
 /// WIN32_FIND_DATAA (320 bytes) or WIN32_FIND_DATAW (592 bytes:
 /// the same head, then 260 UTF-16 name units and 14 alternate).
 fn put_find_data(process: usize, at: u64, entry: &FindEntry, wide: bool) -> bool {
-    let attributes: u32 = if entry.directory { 0x10 } else { 0x80 };
+    let attributes = entry.attributes;
     if !wide {
         let mut out = [0u8; 320];
         out[..4].copy_from_slice(&attributes.to_le_bytes());
@@ -929,8 +1005,84 @@ fn files_call(process: usize, state: &mut State, operation: u64, a: &[u64; 12]) 
             1
         }
         453 => fail(state, ERROR_NOT_SUPPORTED, 0), // ReadDirectoryChangesW
+        464 | 465 => disk_space_w(process, state, a, operation == 464),
         _ => fail(state, ERROR_NOT_SUPPORTED, 0),
     }
+}
+
+// These two Unicode APIs expose real, allocatable geometry for C: only.
+// Flow does not guess at free space on NTFS, removable media or UNC paths.
+fn disk_space_w(process: usize, state: &mut State, a: &[u64; 12], extended: bool) -> u64 {
+    const ERROR_NOT_READY: u32 = 21;
+    const ERROR_READ_FAULT: u32 = 30;
+    let mut path = [0u8; PATH_MAX];
+    let (drive, len) = if a[0] == 0 {
+        // The process has a working directory on C: only.
+        (DRIVE_C, 0)
+    } else {
+        let mut raw = [0u8; PATH_MAX];
+        let n = match wide_path_utf8(process, a[0], &mut raw) {
+            Ok(n) => n,
+            Err(e) => return fail(state, e, 0),
+        };
+        let slash = |b| matches!(b, b'/' | b'\\');
+        if n >= 2 && slash(raw[0]) && slash(raw[1]) {
+            return fail(state, ERROR_NOT_SUPPORTED, 0);
+        }
+        let explicit_root = n == 3 && raw[1] == b':' && slash(raw[2]);
+        if !extended && !explicit_root {
+            return fail(state, ERROR_INVALID_NAME, 0);
+        }
+        let mut end = n;
+        while end > 0 && slash(raw[end - 1]) && !(end == 3 && raw[1] == b':') && end != 1 {
+            end -= 1;
+        }
+        match normalize_drive(&raw[..end], &state.cwd[..state.cwd_len], &mut path, true) {
+            Ok(v) => v,
+            Err(e) => return fail(state, e, 0),
+        }
+    };
+    if drive != DRIVE_C {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    if !storage::writable() {
+        return fail(state, ERROR_NOT_READY, 0);
+    }
+    if len != 0 && !matches!(drive_path_info(drive, &path[..len]), Some((true, _))) {
+        return fail(state, ERROR_PATH_NOT_FOUND, 0);
+    }
+    let outputs = &a[1..if extended { 4 } else { 5 }];
+    let width = if extended { 8 } else { 4 };
+    for &at in outputs {
+        if at == 0 {
+            if extended { continue; }
+            return fail(state, ERROR_INVALID_PARAMETER, 0);
+        }
+        if !at.checked_add(width).is_some_and(|end| {
+            regions(process).iter().any(|(lo, hi, writable)| *writable && at >= *lo && end <= *hi)
+        }) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+    }
+    let (free, total, spc) = match storage::flowdata_space_geometry() {
+        Ok(stats) => stats,
+        Err(_) => return fail(state, ERROR_READ_FAULT, 0),
+    };
+    let cluster_bytes = u64::from(spc) * 512;
+    let values = if extended {
+        // No per-user quota: the available and free counts agree.
+        [u64::from(free) * cluster_bytes, u64::from(total) * cluster_bytes,
+            u64::from(free) * cluster_bytes, 0]
+    } else {
+        [u64::from(spc), 512, u64::from(free), u64::from(total)]
+    };
+    for (&at, value) in outputs.iter().zip(values) {
+        if at != 0 && !copy_to_user(process, at, &value.to_le_bytes()[..width as usize]) {
+            return fail(state, ERROR_NOACCESS, 0);
+        }
+    }
+    // As with most Win32 BOOL functions, LastError is defined on failure.
+    1
 }
 
 fn volume_information(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
@@ -1136,4 +1288,148 @@ fn sh_get_file_info(process: usize, state: &mut State, a: &[u64; 12], wide: bool
     } else {
         1
     }
+}
+
+const NT_USE_FILE_POINTER: i64 = -2;
+const NT_WRITE_TO_END: i64 = -1;
+
+fn nt_io_offset(process: usize, pointer: u64) -> Option<i64> {
+    if pointer == 0 { return Some(NT_USE_FILE_POINTER); }
+    let mut bytes = [0u8; 8];
+    copy_from_user(process, pointer, &mut bytes).then_some(i64::from_le_bytes(bytes))
+}
+
+/// Synchronous buffered reads on ordinary FLOWDATA files. Native event,
+/// APC, and asynchronous modes are not routed through a synchronous read.
+fn nt_read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_END_OF_FILE: u64 = 0xc000_0011;
+    const STATUS_ACCESS_DENIED: u64 = 0xc000_0022;
+    const STATUS_FILE_LOCK_CONFLICT: u64 = 0xc000_0054;
+    const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
+    const STATUS_IO_DEVICE_ERROR: u64 = 0xc000_0185;
+    let Some(slot) = find_file(state, a[0]) else {
+        if find_volume_handle(state, a[0]).is_some() { return STATUS_ACCESS_DENIED; }
+        if find_named_pipe(process, a[0]).is_some() { return STATUS_NOT_SUPPORTED; }
+        return STATUS_INVALID_HANDLE;
+    };
+    let file = state.files[slot];
+    if !file.readable { return STATUS_ACCESS_DENIED; }
+    if file.overlapped || file.drive != DRIVE_C || !storage::mounted().is_some_and(|d| d.flowdata)
+        || a[1] != 0 || a[2] != 0 || a[3] != 0 || a[8] != 0
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    let (iosb, buffer, wanted) = (a[4], a[5], a[6] as u32 as usize);
+    if wanted > FILE_CHUNK { return STATUS_NOT_SUPPORTED; }
+    if !user_write_range(process, iosb, 16)
+        || (wanted != 0 && !user_write_range(process, buffer, wanted))
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(iosb, 16, buffer, wanted as u64) { return STATUS_INVALID_PARAMETER; }
+    let start = match nt_io_offset(process, a[7]) {
+        None => return STATUS_ACCESS_VIOLATION,
+        Some(NT_USE_FILE_POINTER) => file.position,
+        Some(explicit) if explicit >= 0 => explicit as usize,
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    if !refresh_file(state, slot) { return STATUS_ACCESS_DENIED; }
+    let n = wanted.min(state.files[slot].size.saturating_sub(start));
+    let path = &file.path[..file.path_len];
+    let status = if wanted != 0 && n == 0 {
+        STATUS_END_OF_FILE
+    } else {
+        if n != 0 {
+            // Bound the FAT chain traversal as well as the transfer, as
+            // with the deferred read path. Nothing is copied on I/O error.
+            if (start + n) as u64 > OVERLAPPED_READ_WINDOW { return STATUS_NOT_SUPPORTED; }
+            if file_range_conflict(process, a[0], path, start as u64, n as u64, false) {
+                return STATUS_FILE_LOCK_CONFLICT;
+            }
+            let scratch = unsafe { &mut *ptr::addr_of_mut!(SCRATCH) };
+            if storage::read_file_at(path, start, &mut scratch[..n]) != Some(n) {
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            let _ = copy_to_user(process, buffer, &scratch[..n]);
+            state.files[slot].position = start + n;
+        }
+        0
+    };
+    let mut result = [0u8; 16];
+    result[..8].copy_from_slice(&status.to_le_bytes());
+    result[8..].copy_from_slice(&(n as u64).to_le_bytes());
+    let _ = copy_to_user(process, iosb, &result);
+    status
+}
+
+/// A single guarded on-disk write on an already-open synchronous file.
+/// Native arguments cannot create a new handle or widen its write rights.
+fn nt_write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_ACCESS_DENIED: u64 = 0xc000_0022;
+    const STATUS_OBJECT_NAME_NOT_FOUND: u64 = 0xc000_0034;
+    const STATUS_FILE_LOCK_CONFLICT: u64 = 0xc000_0054;
+    const STATUS_DISK_FULL: u64 = 0xc000_007f;
+    const STATUS_MEDIA_WRITE_PROTECTED: u64 = 0xc000_00a2;
+    const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
+    const STATUS_IO_DEVICE_ERROR: u64 = 0xc000_0185;
+    let Some(slot) = find_file(state, a[0]) else {
+        if find_volume_handle(state, a[0]).is_some() { return STATUS_ACCESS_DENIED; }
+        if find_named_pipe(process, a[0]).is_some() { return STATUS_NOT_SUPPORTED; }
+        return STATUS_INVALID_HANDLE;
+    };
+    let file = state.files[slot];
+    if !file.writable { return STATUS_ACCESS_DENIED; }
+    if file.overlapped || file.drive != DRIVE_C || a[1] != 0 || a[2] != 0 || a[3] != 0 || a[8] != 0 {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if !storage::writable() { return STATUS_MEDIA_WRITE_PROTECTED; }
+    let (iosb, buffer, wanted) = (a[4], a[5], a[6] as u32 as usize);
+    if wanted > FILE_CHUNK { return STATUS_NOT_SUPPORTED; }
+    if !user_write_range(process, iosb, 16) || (wanted != 0 && !user_range(process, buffer, wanted as u64)) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(iosb, 16, buffer, wanted as u64) { return STATUS_INVALID_PARAMETER; }
+    let offset = if file.append { Some(NT_WRITE_TO_END) } else { nt_io_offset(process, a[7]) };
+    if !refresh_file(state, slot) { return STATUS_OBJECT_NAME_NOT_FOUND; }
+    let size = state.files[slot].size;
+    let start = match offset {
+        None => return STATUS_ACCESS_VIOLATION,
+        Some(NT_USE_FILE_POINTER) => file.position,
+        Some(NT_WRITE_TO_END) => size,
+        Some(explicit) if explicit >= 0 => explicit as usize,
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    if wanted != 0 {
+        // The FAT writer validates the entire old chain. Limit file size
+        // as well as transfer length, and don't stretch a gap at all.
+        let Some(end) = start.checked_add(wanted).filter(|&end| end as u64 <= OVERLAPPED_READ_WINDOW) else {
+            return STATUS_NOT_SUPPORTED;
+        };
+        if start > size || size as u64 > OVERLAPPED_READ_WINDOW { return STATUS_NOT_SUPPORTED; }
+        let path = &file.path[..file.path_len];
+        if file_range_conflict(process, a[0], path, start as u64, wanted as u64, true) {
+            return STATUS_FILE_LOCK_CONFLICT;
+        }
+        let scratch = unsafe { &mut *ptr::addr_of_mut!(SCRATCH) };
+        if !copy_from_user(process, buffer, &mut scratch[..wanted]) { return STATUS_ACCESS_VIOLATION; }
+        match storage::write_at(path, start, &scratch[..wanted]) {
+            Ok(n) if n == wanted => {},
+            Err(why) if why.starts_with("protected:") => return STATUS_ACCESS_DENIED,
+            Err("that file does not exist") => return STATUS_OBJECT_NAME_NOT_FOUND,
+            Err("the disk is full") => return STATUS_DISK_FULL,
+            _ => return STATUS_IO_DEVICE_ERROR,
+        }
+        state.files[slot].position = end;
+        state.files[slot].size = size.max(end);
+    }
+    let mut result = [0u8; 16];
+    result[8..].copy_from_slice(&(wanted as u64).to_le_bytes());
+    let _ = copy_to_user(process, iosb, &result);
+    0
 }

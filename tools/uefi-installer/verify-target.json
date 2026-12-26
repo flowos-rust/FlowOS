@@ -1,0 +1,20 @@
+{
+  "primary_gpt_valid": true,
+  "backup_gpt_valid": true,
+  "partitions": [
+    {
+      "partition": "FlowESP",
+      "start": 2048,
+      "end": 133119,
+      "sha256": "8c3cd58bd31a0cca5b31017f4d017cb87a1544cd390a886a759887f6a0f3cd11",
+      "identical": true
+    },
+    {
+      "partition": "FlowData",
+      "start": 133120,
+      "end": 395263,
+      "sha256": "d2f1dba705ba1464e8006b8e81760d8e16295a882982a9d51a96c4f86ea44c48",
+      "identical": true
+    }
+  ]
+}

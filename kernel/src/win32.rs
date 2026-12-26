@@ -19155,6 +19155,37 @@ fn rtc_date_filetime(t: crate::rtc::DateTime) -> Option<u64> {
     encode_systemtime(raw)
 }
 
+/// Both SYSTEM_INFO calls describe the native x64 process. Flow has
+/// no WOW64 layer and the scheduler brings up only the boot CPU.
+fn get_system_info(process: usize, state: &mut State, at: u64) -> u64 {
+    let mut out = [0u8; 48];
+    if !user_write_range(process, at, out.len()) { return fail(state, ERROR_NOACCESS, 0); }
+    let (minimum, end) = regions(process).iter().fold((u64::MAX, 0), |(lo, hi), &(base, end, _)| {
+        (lo.min(base), hi.max(end))
+    });
+    if minimum >= end { return fail(state, ERROR_INVALID_ADDRESS, 0); }
+    let signature = core::arch::x86_64::__cpuid(1).eax;
+    let base_family = (signature >> 8) & 0x0f;
+    let family = base_family + if base_family == 0x0f { (signature >> 20) & 0xff } else { 0 };
+    let model = ((signature >> 4) & 0x0f)
+        | if matches!(base_family, 0x06 | 0x0f) { (signature >> 12) & 0xf0 } else { 0 };
+    let revision = (model << 8) | (signature & 0x0f);
+    out[..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+    out[4..8].copy_from_slice(&(PAGE as u32).to_le_bytes());
+    out[8..16].copy_from_slice(&minimum.to_le_bytes());
+    out[16..24].copy_from_slice(&(end - 1).to_le_bytes());
+    out[24..32].copy_from_slice(&1u64.to_le_bytes()); // CPU 0 is the only active CPU
+    out[32..36].copy_from_slice(&1u32.to_le_bytes());
+    out[36..40].copy_from_slice(&8664u32.to_le_bytes()); // PROCESSOR_AMD_X8664
+    // VirtualAlloc places blocks at page boundaries in its private arena.
+    out[40..44].copy_from_slice(&(PAGE as u32).to_le_bytes());
+    out[44..46].copy_from_slice(&(family as u16).to_le_bytes());
+    out[46..48].copy_from_slice(&(revision as u16).to_le_bytes());
+    if !copy_to_user(process, at, &out) { return fail(state, ERROR_NOACCESS, 0); }
+    state.last_error = 0;
+    0 // Both APIs return void.
+}
+
 fn system_time_as_filetime() -> u64 {
     // The existing Win32 void clock has a fallback; the native status-returning
     // query can report this case without inventing a boot or wall timestamp.
@@ -20020,6 +20051,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 918 { return get_file_information_by_handle(process, state, &a); }
     if operation == 919 { return find_first_ex_w(process, state, &a); }
     if operation == 920 { return get_compressed_file_size_w(process, state, &a); }
+    if matches!(operation, 921 | 922) { return get_system_info(process, state, a[0]); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

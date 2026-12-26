@@ -70,6 +70,8 @@ struct File {
     writable: bool,
     append: bool,
     overlapped: bool,
+    io_signalled: bool,
+    io_skip_file_event: bool,
     position: usize,
     size: usize,
     /// 0 = C: (FLOWDATA), 1 = D: (read-only NTFS).  win_files.rs.
@@ -85,6 +87,8 @@ const NO_FILE: File = File {
     writable: false,
     append: false,
     overlapped: false,
+    io_signalled: false,
+    io_skip_file_event: false,
     position: 0,
     size: 0,
     drive: 0,
@@ -678,7 +682,7 @@ fn handle_value(slot: usize, generation: u32) -> u64 {
     0x1000 + ((generation as u64 & 0xffff) << 8) + (slot as u64 + 1) * 4
 }
 
-fn find_file(state: &mut State, handle: u64) -> Option<usize> {
+fn find_file(state: &State, handle: u64) -> Option<usize> {
     state
         .files
         .iter()
@@ -784,6 +788,8 @@ fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> 
     file.writable = writable;
     file.append = append;
     file.overlapped = overlapped;
+    file.io_signalled = false;
+    file.io_skip_file_event = false;
     file.drive = drive;
     file.path = path;
     file.path_len = path_len;
@@ -1636,8 +1642,8 @@ fn ticks_for(ms: u32) -> u64 {
 }
 
 fn wait_for_single_object(state: &mut State, a: &[u64; 12]) -> u64 {
-    // Thread, mutex, event and semaphore handles all wait here
-    // (win_sync.rs); anything else is the same honest failure.
+    // Thread, sync object, change watch and overlapped file handles
+    // all wait here (win_sync.rs).
     wait_for_objects(state, &[a[0]], false, a[1] as u32)
 }
 
@@ -20178,6 +20184,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         487 => get_cp_info(process, state, a[0] as u32, a[1]),
         488 => get_overlapped_result(process, state, &a),
         489 => set_std_handle(process, state, a[0] as u32, a[1]),
+        490 => set_file_completion_modes(state, a[0], a[1] as u8),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

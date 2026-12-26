@@ -180,9 +180,10 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntd
     run('as', '--64', *defs, '-o', obj, asm)
     run('objcopy', '-O', 'binary', '-j', '.text', obj, binfile)
     code = binfile.read_bytes()
+    # Each IMAGE_IMPORT_BY_NAME has a 2-byte hint, a NUL, and word alignment.
+    name_bytes = sum((len(symbol) + 4) & ~1 for symbol in (*imports, *ntdll))
     if (len(code) > 1024 or len(imports) > 12 or len(ntdll) > 10
-            or len(imports) + len(ntdll) > 14
-            or any(len(symbol) > 29 for symbol in (*imports, *ntdll))):
+            or len(imports) + len(ntdll) > 14 or name_bytes > 1024 - 0x240):
         raise ValueError('fixture does not fit its bounded sections')
     header = bytearray(512)
     header[:2] = b'MZ'
@@ -209,13 +210,13 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntd
     if ntdll:
         pack_into('<IIIII', rdata, 20, 0x2080, 0, 0, 0x2060, 0x21e8)
         rdata[0x60:0x6a] = b'NtDll.DlL\0'  # Case-insensitive library name.
-    for symbols, lookup, iat, first in [(imports, 0x100, 0x180, 0),
-                                        (ntdll, 0x80, 0x1e8, len(imports))]:
+    at = 0x240
+    for symbols, lookup, iat in [(imports, 0x100, 0x180), (ntdll, 0x80, 0x1e8)]:
         for i, symbol in enumerate(symbols):
-            at = 0x240 + 0x20*(first+i)
             for table in (lookup, iat):
                 pack_into('<Q', rdata, table+8*i, 0x2000+at)
             rdata[at+2:at+3+len(symbol)] = symbol+b'\0'
+            at += (len(symbol) + 4) & ~1
     path = folder / (name + '.EXE')
     path.write_bytes(header + code.ljust(1024, b'\0') + rdata + bytes(512))
     return path

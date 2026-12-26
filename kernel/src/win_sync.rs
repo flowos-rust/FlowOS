@@ -273,6 +273,7 @@ fn sync_thread_exited(caller_index: usize) {
 #[derive(Clone, Copy, PartialEq)]
 enum WaitTarget {
     Thread(usize),
+    File(usize),
     Sync(usize),
     /// A change-notification watch (win_files.rs).
     Change(usize),
@@ -284,6 +285,9 @@ fn wait_target(state: &State, handle: u64) -> Option<WaitTarget> {
     }
     if let Some(slot) = find_watch(state, handle) {
         return Some(WaitTarget::Change(slot));
+    }
+    if let Some(slot) = find_file(state, handle).filter(|&slot| state.files[slot].overlapped) {
+        return Some(WaitTarget::File(slot));
     }
     sync_object_of(state, handle).map(WaitTarget::Sync)
 }
@@ -297,6 +301,7 @@ fn wait_ready(
 ) -> bool {
     match target {
         WaitTarget::Thread(slot) => !state.threads[slot].running,
+        WaitTarget::File(slot) => state.files[slot].io_signalled,
         WaitTarget::Change(slot) => {
             let watch = &state.watches[slot];
             watch.used
@@ -441,7 +446,7 @@ fn wait_for_objects(
             }
             simulated[i] = match target {
                 WaitTarget::Sync(object) => (object, 1, true),
-                WaitTarget::Thread(_) | WaitTarget::Change(_) => {
+                WaitTarget::Thread(_) | WaitTarget::Change(_) | WaitTarget::File(_) => {
                     (usize::MAX, 0, false)
                 }
             };

@@ -19859,6 +19859,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 896 { return nt_cancel_io_file_ex(process, state, a[0], a[1], a[2]); }
     if operation == 897 { return nt_read_file(process, state, &a); }
     if operation == 898 { return nt_device_io_control_file(process, state, &a); }
+    if operation == 899 { return rtl_decompress_buffer_ex(process, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }
@@ -20444,6 +20445,7 @@ include!("win_overlapped.rs");
 include!("win_file_locks.rs");
 include!("win_named_pipe.rs");
 include!("win_volume_query.rs");
+include!("win_compression.rs");
 include!("win_apc.rs");
 include!("win_drag.rs");
 include!("win_files.rs");

@@ -115,6 +115,7 @@ mod gfx;
 mod arabic_font;
 mod account;
 mod archive;
+mod lznt1;
 mod screen_record;
 mod audio;
 mod browser;

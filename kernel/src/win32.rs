@@ -1593,8 +1593,8 @@ fn wide_char_to_multi_byte(process: usize, state: &mut State, a: &[u64; 12]) -> 
 // objects at once, no security attributes, no creation flags at all
 // (CREATE_SUSPENDED included), a requested stack over 256 KiB refused
 // and any smaller one given the whole 256 KiB, a start address only
-// inside the image's own executable sections, and no priorities,
-// suspension or forced termination.  Mutexes, events, semaphores,
+// inside the image's own executable sections, and no base-priority
+// changes, suspension or forced termination.  Mutexes, events, semaphores,
 // critical sections and WaitForMultipleObjects are real
 // (win_sync.rs), as are the interlocked words.
 
@@ -1614,6 +1614,24 @@ fn find_thread(state: &State, handle: u64) -> Option<usize> {
     state.threads.iter().enumerate().position(|(i, t)| {
         t.used && t.handle_open && thread_handle(i, t.generation) == handle
     })
+}
+
+fn thread_priority_boost(process: usize, state: &mut State, a: &[u64; 12], set: bool) -> u64 {
+    let thread = if a[0] == u64::MAX - 1 {
+        tasks::current_thread()
+    } else {
+        let Some(slot) = find_thread(state, a[0]) else {
+            return fail(state, ERROR_INVALID_HANDLE, 0);
+        };
+        Some(slot)
+    };
+    let Some(disabled) = tasks::thread_wake_boost(process, thread, set.then_some(a[1] as u32 != 0)) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    if !set && !copy_to_user(process, a[1], &u32::from(disabled).to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
 }
 
 fn create_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
@@ -20230,6 +20248,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         493 => cancel_file_io(process, state, a[0], 0, Some(caller())),
         494 => cancel_file_io(process, state, a[0], a[1], None),
         495 => global_memory_status_ex(process, state, a[0]),
+        496 => thread_priority_boost(process, state, &a, true),
+        497 => thread_priority_boost(process, state, &a, false),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

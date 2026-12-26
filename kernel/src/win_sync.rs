@@ -372,6 +372,11 @@ fn wait_acquire(target: WaitTarget) -> bool {
     }
 }
 
+fn same_object_wait(wait: WaitState, kind: u8, handles: &[u64], wait_all: bool, timeout: u32) -> bool {
+    wait.active && wait.kind == kind && wait.timeout == timeout && wait.wait_all == wait_all
+        && wait.handle_count == handles.len() && &wait.handles[..handles.len()] == handles
+}
+
 fn wait_deadline(
     state: &mut State,
     kind: u8,
@@ -389,10 +394,7 @@ fn wait_deadline(
     }
     let now = TICKS.load(Ordering::SeqCst);
     let wait = state.waits[me];
-    let same = wait.active && wait.kind == kind
-        && wait.timeout == timeout && wait.wait_all == wait_all
-        && wait.handle_count == handles.len()
-        && &wait.handles[..handles.len()] == handles;
+    let same = same_object_wait(wait, kind, handles, wait_all, timeout);
     if !same {
         let mut stored = [0u64; 16];
         stored[..handles.len()].copy_from_slice(handles);
@@ -436,6 +438,7 @@ fn wait_for_objects(
         }
     }
     let targets = &targets[..handles.len()];
+    let was_waiting = same_object_wait(state.waits[me], 3, handles, wait_all, timeout);
     if wait_all {
         let mut simulated = [(usize::MAX, 0i32, false); 16];
         let mut ready = true;
@@ -456,6 +459,7 @@ fn wait_for_objects(
             for &target in targets {
                 abandoned |= wait_acquire(target);
             }
+            if was_waiting { tasks::object_wait_completed(); }
             state.waits[me] = NO_WAIT;
             state.last_error = 0;
             return if abandoned { WAIT_ABANDONED } else { 0 };
@@ -464,6 +468,7 @@ fn wait_for_objects(
         for (i, &target) in targets.iter().enumerate() {
             if wait_ready(state, target, &[]) {
                 let abandoned = wait_acquire(target);
+                if was_waiting { tasks::object_wait_completed(); }
                 state.waits[me] = NO_WAIT;
                 state.last_error = 0;
                 return i as u64

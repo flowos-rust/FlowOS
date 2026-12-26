@@ -182,7 +182,7 @@ def build_kernel32_fixture(folder, name, source, imports, definitions=(), *, ntd
     code = binfile.read_bytes()
     # Each IMAGE_IMPORT_BY_NAME has a 2-byte hint, a NUL, and word alignment.
     name_bytes = sum((len(symbol) + 4) & ~1 for symbol in (*imports, *ntdll))
-    if (text_size not in (1024, 1536) or len(code) > text_size or len(imports) > 12 or len(ntdll) > 10
+    if (text_size not in (1024, 1536, 2560) or len(code) > text_size or len(imports) > 12 or len(ntdll) > 10
             or len(imports) + len(ntdll) > 14 or name_bytes > 1024 - 0x240):
         raise ValueError('fixture does not fit its bounded sections')
     header = bytearray(512)

@@ -247,6 +247,95 @@ fn drive_path_argument(
     normalize_drive(&raw[..n], &state.cwd[..state.cwd_len], out, allow_root)
 }
 
+/// Expand the real FAT names without changing the input's path form:
+/// relative paths stay relative, and DOS-root and verbatim prefixes stay
+/// as supplied. Components with no long spelling keep their input case.
+fn get_long_path_name_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let n = match wide_path_utf8(process, a[0], &mut raw) {
+        Ok(n) => n,
+        Err(error) => return fail(state, error, 0),
+    };
+    let raw = &raw[..n];
+    let sep = |b: u8| matches!(b, b'/' | b'\\');
+    let verbatim = raw.starts_with(b"\\\\?\\");
+    if !verbatim && raw.get(..2).is_some_and(|p| p.iter().copied().all(sep)) {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut prefix = if verbatim { 4 } else { 0 };
+    if raw.get(prefix + 1) == Some(&b':') { prefix += 2; }
+    let absolute = raw.get(prefix).copied().is_some_and(sep);
+    if absolute { prefix += 1; }
+    // Flow's normalized path grammar rejects double separators, dot
+    // components, UNC/devices and non-DOS verbatim forms. A single trailing
+    // separator denotes a directory; a bare root keeps its prefix.
+    let trailing = n > prefix && sep(raw[n - 1]);
+    let end = n - usize::from(trailing);
+    if n > prefix && sep(raw[prefix]) { return fail(state, ERROR_INVALID_NAME, 0); }
+    let mut path = [0u8; PATH_MAX];
+    let cwd = &state.cwd[..state.cwd_len];
+    let (drive, len) = match normalize_drive(&raw[..end], cwd, &mut path, true) {
+        Ok(path) => path,
+        Err(error) => return fail(state, error, 0),
+    };
+    if drive != DRIVE_C || !storage::flowdata_mounted() {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+
+    let mut name = [0u8; PATH_INPUT_MAX];
+    name[..prefix].copy_from_slice(&raw[..prefix]);
+    let mut written = prefix;
+    if end > prefix {
+        let mut at = if absolute || cwd.is_empty() { 0 } else { cwd.len() + 1 };
+        let mut input_at = prefix;
+        let path = &path[..len];
+        let mut components = raw[prefix..end].split(|&b| sep(b)).peekable();
+        while let Some(component) = components.next() {
+            at += component.len();
+            input_at += component.len();
+            let last = components.peek().is_none();
+            let Some(entry) = storage::path_entry_info(&path[..at]) else {
+                return fail(state, if last { ERROR_FILE_NOT_FOUND } else { ERROR_PATH_NOT_FOUND }, 0);
+            };
+            if (!last || trailing) && !entry.directory {
+                return fail(state, ERROR_PATH_NOT_FOUND, 0);
+            }
+            let long = &entry.name[..entry.name_len];
+            let short = &entry.short_name[..entry.short_len];
+            let spelling = if long == short { component } else { long };
+            let separator = !last || trailing;
+            if written + spelling.len() + usize::from(separator) >= name.len() {
+                return fail(state, ERROR_FILENAME_EXCED_RANGE, 0);
+            }
+            name[written..written + spelling.len()].copy_from_slice(spelling);
+            written += spelling.len();
+            if separator {
+                name[written] = raw[input_at];
+                written += 1;
+                input_at += 1;
+                at += 1;
+            }
+        }
+    } else if len != 0 && !storage::path_entry_info(&path[..len]).is_some_and(|entry| entry.directory) {
+        return fail(state, ERROR_PATH_NOT_FOUND, 0);
+    }
+    let Ok(text) = core::str::from_utf8(&name[..written]) else {
+        return fail(state, ERROR_NO_UNICODE_TRANSLATION, 0);
+    };
+    let mut wide = [0u8; PATH_INPUT_MAX * 2];
+    let mut units = 0;
+    for unit in text.encode_utf16() {
+        wide[2 * units..2 * units + 2].copy_from_slice(&unit.to_le_bytes());
+        units += 1;
+    }
+    if a[2] as u32 as usize <= units { return (units + 1) as u64; }
+    if !copy_to_user(process, a[1], &wide[..2 * (units + 1)]) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    units as u64
+}
+
 /// Existence, folder-ness and size on either drive.
 fn drive_path_info(drive: u8, path: &[u8]) -> Option<(bool, u64)> {
     if drive == DRIVE_D {

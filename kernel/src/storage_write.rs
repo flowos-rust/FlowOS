@@ -2485,6 +2485,7 @@ impl State {
             static mut HERE: [Entry; MAX_TREE + 1] = [Entry {
                 info: NO_FILE,
                 cluster: 0,
+                location: (0, 0),
                 short: [b' '; 11],
             }; MAX_TREE + 1];
             let here = unsafe { &mut *ptr::addr_of_mut!(HERE) };

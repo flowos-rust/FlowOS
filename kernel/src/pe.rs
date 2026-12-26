@@ -1208,6 +1208,8 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"GetOverlappedResult", 488, 4),
     (b"kernel32.dll", b"SetStdHandle", 489, 2),
     (b"kernel32.dll", b"SetFileCompletionNotificationModes", 490, 2),
+    (b"kernel32.dll", b"WaitForSingleObjectEx", 491, 3),
+    (b"kernel32.dll", b"QueueUserAPC", 492, 3),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2097,6 +2099,9 @@ global_asm!(
     FLOW_WIN32 488, 4
     FLOW_WIN32 489, 2
     FLOW_WIN32 490, 2
+    jmp flow_win32_alertable_wait
+    .balign 32
+    FLOW_WIN32 492, 3
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -2796,6 +2801,36 @@ global_asm!(
         mov rsi, [rsp + 8]
         add rsp, 160
         ret
+    flow_win32_alertable_wait:
+        # Win64: align the callback stack and leave its 32-byte home
+        # space. The next 128 bytes are our syscall argument block.
+        # Offsets +56 and +64/+72 are internal state/results only.
+        sub rsp, 184
+        mov [rsp + 160], rdi
+        mov [rsp + 168], rsi
+        mov [rsp + 32], rcx
+        mov [rsp + 40], rdx
+        mov [rsp + 48], r8
+        mov qword ptr [rsp + 56], 0
+    72: mov edi, 491
+        lea rsi, [rsp + 32]
+        mov eax, 7
+        int 0x80
+        cmp rax, 0x41504346      # RING3_APC
+        je 73f
+        cmp rax, 0x464c4f57      # RING3_WAIT
+        je 74f
+        mov rdi, [rsp + 160]
+        mov rsi, [rsp + 168]
+        add rsp, 184
+        ret
+    73: mov rcx, [rsp + 72]
+        call qword ptr [rsp + 64]
+        mov qword ptr [rsp + 56], 1
+        jmp 72b
+    74: mov eax, 3
+        int 0x80
+        jmp 72b
     flow_win32_dispatch:
         # Ask the kernel to validate the MSG and return the registered
         # WndProc, then call it here, in the EXE's own ring-3 context,

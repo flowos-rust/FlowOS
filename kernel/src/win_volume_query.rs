@@ -64,6 +64,41 @@ fn device_io_control(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     1
 }
 
+/// Synchronous GET_LENGTH_INFORMATION through the same metadata-only
+/// capability as Win32 DeviceIoControl. No raw device dispatch is granted.
+fn nt_device_io_control_file(process: usize, state: &State, a: &[u64; 12]) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_INVALID_DEVICE_REQUEST: u64 = 0xc000_0010;
+    const STATUS_BUFFER_TOO_SMALL: u64 = 0xc000_0023;
+    const STATUS_DEVICE_NOT_READY: u64 = 0xc000_00a3;
+    const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
+    if find_volume_handle(state, a[0]).is_none() {
+        return if find_file(state, a[0]).is_some() || find_named_pipe(process, a[0]).is_some() {
+            STATUS_INVALID_DEVICE_REQUEST
+        } else {
+            STATUS_INVALID_HANDLE
+        };
+    }
+    if a[1] != 0 || a[2] != 0 || a[3] != 0 { return STATUS_NOT_SUPPORTED; }
+    if a[5] as u32 != IOCTL_DISK_GET_LENGTH_INFO { return STATUS_INVALID_DEVICE_REQUEST; }
+    if a[6] != 0 || a[7] as u32 != 0 { return STATUS_INVALID_PARAMETER; }
+    let (iosb, output, output_size) = (a[4], a[8], a[9] as u32 as usize);
+    if output_size < 8 { return STATUS_BUFFER_TOO_SMALL; }
+    if !user_write_range(process, iosb, 16) || !user_write_range(process, output, output_size) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(iosb, 16, output, 8) { return STATUS_INVALID_PARAMETER; }
+    let Some(length) = query_volume_length() else { return STATUS_DEVICE_NOT_READY; };
+    // Synchronous errors do not complete through the caller's status block.
+    let mut result = [0u8; 16];
+    result[8..].copy_from_slice(&8u64.to_le_bytes());
+    let _ = copy_to_user(process, output, &length.to_le_bytes());
+    let _ = copy_to_user(process, iosb, &result);
+    0
+}
+
 /// The real FAT32 allocation geometry, reachable through a live C: disk
 /// file or metadata-only volume handle. No new raw or writable access.
 fn nt_query_volume_information_file(process: usize, state: &State, a: &[u64; 12]) -> u64 {

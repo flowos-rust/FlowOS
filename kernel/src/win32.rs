@@ -260,6 +260,7 @@ struct State {
     virtual_allocations: [Allocation; 128],
     heap_bitmap: [u64; HEAP_BITMAP_WORDS],
     heap_allocations: [Allocation; 256],
+    local_allocations: [Allocation; 64],
     gui: Gui,
     main_running: bool,
     next_thread_id: u32,
@@ -353,6 +354,7 @@ const EMPTY: State = State {
     virtual_allocations: [NO_ALLOCATION; 128],
     heap_bitmap: [0; HEAP_BITMAP_WORDS],
     heap_allocations: [NO_ALLOCATION; 256],
+    local_allocations: [NO_ALLOCATION; 64],
     gui: NO_GUI,
     main_running: false,
     next_thread_id: 104,
@@ -451,6 +453,7 @@ pub fn reset(slot: usize) {
     s.virtual_allocations = [NO_ALLOCATION; 128];
     s.heap_bitmap = [0; HEAP_BITMAP_WORDS];
     s.heap_allocations = [NO_ALLOCATION; 256];
+    s.local_allocations = [NO_ALLOCATION; 64];
     for i in 0..MAX_BITMAPS { release_gdi_surface(i); }
     let cursor = s.gui.cursor; s.gui = NO_GUI; s.gui.cursor = cursor;
     image_lists_clear(); // pictures never cross programs either
@@ -1157,6 +1160,41 @@ fn free_units(bitmap: &mut [u64], at: usize, units: usize) {
     for i in at..at + units {
         bitmap[i / 64] &= !(1u64 << (i % 64));
     }
+}
+
+// Fixed local blocks take real units from the process heap, but have a
+// separate ownership ledger: LocalFree cannot release HeapAlloc or
+// GlobalAlloc memory, nor can those APIs free a live LocalAlloc block.
+fn local_alloc(process: usize, state: &mut State, flags: u32, size: usize) -> u64 {
+    const LMEM_ZEROINIT: u32 = 0x40;
+    if flags & !LMEM_ZEROINIT != 0 {
+        return fail(state, ERROR_NOT_SUPPORTED, 0);
+    }
+    let Some(record) = state.local_allocations.iter().position(|r| !r.used) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let units = size.div_ceil(256).max(1);
+    let Some(at) = alloc_units(&mut state.heap_bitmap, state.arena_pages * 16, units) else {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let address = pe::HEAP_ARENA + (at * 256) as u64;
+    if flags & LMEM_ZEROINIT != 0 && !zero_user(process, address, units * 256) {
+        free_units(&mut state.heap_bitmap, at, units);
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    state.local_allocations[record] = Allocation { used: true, at, units, requested_bytes: size };
+    address
+}
+
+fn local_free(state: &mut State, address: u64) -> u64 {
+    if address == 0 { return 0; }
+    let Some(record) = state.local_allocations.iter().position(|r| {
+        r.used && pe::HEAP_ARENA + (r.at * 256) as u64 == address
+    }) else { return fail(state, ERROR_INVALID_HANDLE, address); };
+    let r = state.local_allocations[record];
+    free_units(&mut state.heap_bitmap, r.at, r.units);
+    state.local_allocations[record] = NO_ALLOCATION;
+    0
 }
 
 /// MEMORYSTATUSEX reports physical frame accounting and the caller's
@@ -19774,6 +19812,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 884 { return create_named_pipe(process, state, &a); }
     if operation == 885 { return connect_named_pipe(process, state, &a); }
     if operation == 886 { return open_process(state, &a); }
+    if operation == 887 { return local_alloc(process, state, a[0] as u32, a[1] as usize); }
+    if operation == 888 { return local_free(state, a[0]); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

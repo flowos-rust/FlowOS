@@ -638,6 +638,42 @@ fn storage_error(why: &str) -> u32 {
     }
 }
 
+fn standard_handle_address(selector: u32) -> Option<u64> {
+    let offset = match selector as i32 {
+        -10 => pe::PARAMS_STD_INPUT,
+        -11 => pe::PARAMS_STD_OUTPUT,
+        -12 => pe::PARAMS_STD_ERROR,
+        _ => return None,
+    };
+    // Use the loader's own process-local storage, not a kernel copy
+    // that can diverge from what the caller reads in its PEB. Do not
+    // follow a guest-writable pointer for a kernel-initiated write.
+    Some(pe::PEB_ADDR + pe::PEB_PARAMS_OFFSET + offset)
+}
+
+fn get_std_handle(process: usize, state: &mut State, selector: u32) -> u64 {
+    let Some(at) = standard_handle_address(selector) else {
+        return fail(state, ERROR_INVALID_PARAMETER, INVALID);
+    };
+    let mut raw = [0u8; 8];
+    if !copy_from_user(process, at, &mut raw) {
+        return fail(state, ERROR_NOACCESS, INVALID);
+    }
+    u64::from_le_bytes(raw)
+}
+
+fn set_std_handle(process: usize, state: &mut State, selector: u32, handle: u64) -> u64 {
+    let Some(at) = standard_handle_address(selector) else {
+        return fail(state, ERROR_INVALID_PARAMETER, 0);
+    };
+    // A standard handle slot does not own or validate the value. The
+    // actual I/O call still checks access, liveness and handle type.
+    if !copy_to_user(process, at, &handle.to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
+
 fn handle_value(slot: usize, generation: u32) -> u64 {
     0x1000 + ((generation as u64 & 0xffff) << 8) + (slot as u64 + 1) * 4
 }
@@ -19736,15 +19772,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         state.last_error = 0; return 1;
     }
     match operation {
-        1 => {
-            // GetStdHandle: stdout and stderr share the console.
-            if matches!(a[0] as u32, 0xffff_fff4 | 0xffff_fff5) {
-                state.last_error = 0;
-                STD_HANDLE
-            } else {
-                fail(state, ERROR_INVALID_PARAMETER, INVALID)
-            }
-        }
+        1 => get_std_handle(process, state, a[0] as u32),
         2 => {
             // WriteConsoleA(handle, text, chars, written, reserved)
             if a[0] != STD_HANDLE {
@@ -20149,6 +20177,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         486 => u64::from(matches!(a[0] as u32, CP_ASCII | CP_UTF8)), // IsValidCodePage
         487 => get_cp_info(process, state, a[0] as u32, a[1]),
         488 => get_overlapped_result(process, state, &a),
+        489 => set_std_handle(process, state, a[0] as u32, a[1]),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);

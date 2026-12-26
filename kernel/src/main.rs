@@ -3870,8 +3870,9 @@ mod procs {
         peb_put32(frame, PARAMS, 0x400); // MaximumLength
         peb_put32(frame, PARAMS + 4, 0x400); // Length
         peb_put64(frame, PARAMS + 0x10, pe::STD_HANDLE); // ConsoleHandle
-        peb_put64(frame, PARAMS + 0x28, pe::STD_HANDLE); // StandardOutput
-        peb_put64(frame, PARAMS + 0x30, pe::STD_HANDLE); // StandardError
+        peb_put64(frame, PARAMS + pe::PARAMS_STD_INPUT, 0); // no console input handle
+        peb_put64(frame, PARAMS + pe::PARAMS_STD_OUTPUT, pe::STD_HANDLE);
+        peb_put64(frame, PARAMS + pe::PARAMS_STD_ERROR, pe::STD_HANDLE);
         let cwd = peb_wide(frame, STRINGS, b"C:\\");
         peb_unicode(frame, PARAMS + 0x38, peb + STRINGS, cwd); // CurrentDirectory
         let dll_path = peb_wide(frame, STRINGS + 0x20, b"");

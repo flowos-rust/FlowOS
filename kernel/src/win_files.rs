@@ -625,6 +625,44 @@ fn get_file_attributes_ex(process: usize, state: &mut State, a: &[u64; 12], wide
     1
 }
 
+/// Win32 specifies logical size on a filesystem with neither compression
+/// nor sparse files. The physical allocation belongs to FileStandardInfo.
+fn get_compressed_file_size_w(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const INVALID_FILE_SIZE: u64 = u32::MAX as u64;
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let n = match wide_path_utf8(process, a[0], &mut raw) {
+        Ok(n) => n,
+        Err(error) => return fail(state, error, INVALID_FILE_SIZE),
+    };
+    let raw = &raw[..n];
+    if raw.get(..2).is_some_and(|prefix| prefix.iter().all(|b| matches!(b, b'/' | b'\\')))
+        && !raw.starts_with(br"\\?\")
+    {
+        return fail(state, ERROR_NOT_SUPPORTED, INVALID_FILE_SIZE);
+    }
+    let mut path = [0u8; PATH_MAX];
+    let (drive, len) = match normalize_drive(raw, &state.cwd[..state.cwd_len], &mut path, true) {
+        Ok(result) => result,
+        Err(error) => return fail(state, error, INVALID_FILE_SIZE),
+    };
+    if drive != DRIVE_C || !storage::flowdata_mounted() {
+        return fail(state, ERROR_NOT_SUPPORTED, INVALID_FILE_SIZE);
+    }
+    if len == 0 { return fail(state, ERROR_ACCESS_DENIED, INVALID_FILE_SIZE); }
+    let Some(info) = storage::path_entry_info(&path[..len]) else {
+        let error = if let Some(i) = path[..len].iter().rposition(|&b| b == b'/') {
+            if storage::path_info(&path[..i]).is_some_and(|(dir, _)| dir) {
+                ERROR_FILE_NOT_FOUND
+            } else { ERROR_PATH_NOT_FOUND }
+        } else { ERROR_FILE_NOT_FOUND };
+        return fail(state, error, INVALID_FILE_SIZE);
+    };
+    if info.directory { return fail(state, ERROR_ACCESS_DENIED, INVALID_FILE_SIZE); }
+    if !put_dword(process, a[1], 0) { return fail(state, ERROR_NOACCESS, INVALID_FILE_SIZE); }
+    state.last_error = 0; // 0xFFFF_FFFF can also be a valid size
+    u64::from(info.size)
+}
+
 /// Set FAT creation/access/write metadata through a live handle that was
 /// granted FILE_WRITE_ATTRIBUTES. Convert the whole request before writing.
 fn set_file_time(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {

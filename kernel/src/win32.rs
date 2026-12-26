@@ -20019,6 +20019,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 917 { return set_file_time(process, state, &a); }
     if operation == 918 { return get_file_information_by_handle(process, state, &a); }
     if operation == 919 { return find_first_ex_w(process, state, &a); }
+    if operation == 920 { return get_compressed_file_size_w(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

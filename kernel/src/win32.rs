@@ -265,6 +265,7 @@ struct State {
     /// Index 0 is the main thread, 1.. the extra-thread slots.
     last_errors: [u32; PE_THREADS + 1],
     waits: [WaitState; PE_THREADS + 1],
+    apcs: [ApcQueue; PE_THREADS + 1],
     next_address_wait_order: u64,
     /// The loaded images, for module handles and GetProcAddress:
     /// FLOWDATA paths as loaded, every DLL the loader mapped (in
@@ -354,6 +355,7 @@ const EMPTY: State = State {
     threads: [NO_THREAD; PE_THREADS],
     last_errors: [0; PE_THREADS + 1],
     waits: [NO_WAIT; PE_THREADS + 1],
+    apcs: [NO_APCS; PE_THREADS + 1],
     next_address_wait_order: 0,
     exe_path: [0; 64],
     exe_path_len: 0,
@@ -450,6 +452,7 @@ pub fn reset(slot: usize) {
     s.threads = [NO_THREAD; PE_THREADS];
     s.last_errors = [0; PE_THREADS + 1];
     s.waits = [NO_WAIT; PE_THREADS + 1];
+    s.apcs = [NO_APCS; PE_THREADS + 1];
     s.next_address_wait_order = 0;
     s.exe_path_len = 0;
     s.dlls = [pe::NO_DLL; pe::MAX_DLLS];
@@ -1611,6 +1614,7 @@ fn create_thread(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     reset_teb(process, slot, id);
     state.last_errors[slot + 1] = 0;
     state.waits[slot + 1] = NO_WAIT;
+    state.apcs[slot + 1] = NO_APCS;
     state.threads[slot] = Thread {
         used: true,
         running: true,
@@ -1727,6 +1731,7 @@ pub fn thread_exited(process: usize, code: u32) -> Option<u32> {
     let state = state();
     sync_thread_exited(caller());
     cancel_overlapped_on_thread_exit(process, state, caller());
+    state.apcs[caller()] = NO_APCS;
     match tasks::current_thread() {
         Some(slot) => {
             let id = state.threads[slot].id;
@@ -20185,6 +20190,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         488 => get_overlapped_result(process, state, &a),
         489 => set_std_handle(process, state, a[0] as u32, a[1]),
         490 => set_file_completion_modes(state, a[0], a[1] as u8),
+        491 => wait_for_single_object_ex(process, state, args_at, &a),
+        492 => queue_user_apc(process, state, &a),
         77 => { // GetFileSizeEx(handle, LARGE_INTEGER*)
             let Some(slot) = find_file(state, a[0]) else {
                 return fail(state, ERROR_INVALID_HANDLE, 0);
@@ -20230,6 +20237,7 @@ include!("win_geometry.rs");
 include!("win_loader.rs");
 include!("win_sync.rs");
 include!("win_overlapped.rs");
+include!("win_apc.rs");
 include!("win_drag.rs");
 include!("win_files.rs");
 

@@ -19860,6 +19860,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 897 { return nt_read_file(process, state, &a); }
     if operation == 898 { return nt_device_io_control_file(process, state, &a); }
     if operation == 899 { return rtl_decompress_buffer_ex(process, &a); }
+    if operation == 900 { return nt_write_file(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

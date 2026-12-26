@@ -18557,6 +18557,60 @@ fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
     0 // STATUS_SUCCESS; Win32 last error untouched
 }
 
+/// The public type name of a live object owned by this caller. This doesn't
+/// advertise ObjectBasicInformation, global tables, or undocumented counts.
+fn nt_query_object(process: usize, state: &State, a: &[u64; 12]) -> u64 {
+    const STATUS_INVALID_INFO_CLASS: u64 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const HEADER: usize = 104; // x64 UNICODE_STRING + public reserved ULONG[22]
+    if a[1] as u32 != 2 { return STATUS_INVALID_INFO_CLASS; }
+    let handle = a[0];
+    let name: &[u8] = if let Some(slot) = sync_object_of(state, handle) {
+        match sync_table()[slot].kind {
+            SYNC_MUTEX => b"Mutant",
+            SYNC_EVENT => b"Event",
+            SYNC_SEMAPHORE => b"Semaphore",
+            _ => return STATUS_INVALID_HANDLE,
+        }
+    } else if find_file(state, handle).is_some() || find_volume_handle(state, handle).is_some()
+        || find_named_pipe(process, handle).is_some()
+    {
+        b"File"
+    } else if find_thread(state, handle).is_some() || find_child(state, handle, true).is_some() {
+        b"Thread"
+    } else if find_child(state, handle, false).is_some() {
+        b"Process"
+    } else {
+        return STATUS_INVALID_HANDLE;
+    };
+
+    let name_bytes = name.len() * 2;
+    let string_bytes = name_bytes + 2; // including the terminator
+    let total = HEADER + string_bytes;
+    let length = (total as u32).to_le_bytes();
+    let (output, capacity, returned) = (a[2], a[3] as u32 as usize, a[4]);
+    if returned != 0 && !user_write_range(process, returned, 4) { return STATUS_ACCESS_VIOLATION; }
+    if returned != 0 && io_ranges_overlap(output, capacity.min(total) as u64, returned, 4) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if capacity < total {
+        if returned != 0 { let _ = copy_to_user(process, returned, &length); }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if !user_write_range(process, output, total) { return STATUS_ACCESS_VIOLATION; }
+    let mut buffer = [0u8; HEADER + 20]; // longest handled name: Semaphore + NUL
+    buffer[..2].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    buffer[2..4].copy_from_slice(&(string_bytes as u16).to_le_bytes());
+    buffer[8..16].copy_from_slice(&(output + HEADER as u64).to_le_bytes());
+    for (i, &ch) in name.iter().enumerate() { buffer[HEADER + i * 2] = ch; }
+    let _ = copy_to_user(process, output, &buffer[..total]);
+    if returned != 0 { let _ = copy_to_user(process, returned, &length); }
+    0
+}
+
 /// Convert the NTSTATUS values Flow emits and common native file/status
 /// codes. Unknown table entries have the documented Windows fallback;
 /// no HRESULT, errno or arbitrary low word is guessed to be an error.
@@ -19861,6 +19915,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 898 { return nt_device_io_control_file(process, state, &a); }
     if operation == 899 { return rtl_decompress_buffer_ex(process, &a); }
     if operation == 900 { return nt_write_file(process, state, &a); }
+    if operation == 901 { return nt_query_object(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

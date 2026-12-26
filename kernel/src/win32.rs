@@ -18611,6 +18611,45 @@ fn nt_query_object(process: usize, state: &State, a: &[u64; 12]) -> u64 {
     0
 }
 
+/// The RTC-backed SystemTimeOfDayInformation class only. These are clock
+/// readings, not a source of randomness. No process or kernel tables are exposed.
+fn nt_query_system_information(process: usize, a: &[u64; 12]) -> u64 {
+    const STATUS_INVALID_INFO_CLASS: u64 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_DEVICE_NOT_READY: u64 = 0xc000_00a3;
+    const SIZE: usize = 48;
+    if a[0] as u32 != 3 { return STATUS_INVALID_INFO_CLASS; }
+    let (output, len, returned) = (a[1], a[2] as u32 as usize, a[3]);
+    if returned != 0 && !user_write_range(process, returned, 4) { return STATUS_ACCESS_VIOLATION; }
+    if len > SIZE {
+        if returned != 0 { let _ = copy_to_user(process, returned, &0u32.to_le_bytes()); }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if len != 0 {
+        if !user_write_range(process, output, len) { return STATUS_ACCESS_VIOLATION; }
+        if returned != 0 && io_ranges_overlap(output, len as u64, returned, 4) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(boot) = crate::rtc::boot_time().and_then(rtc_date_filetime) else {
+            return STATUS_DEVICE_NOT_READY;
+        };
+        let Some(current) = crate::rtc::now().and_then(rtc_date_filetime) else {
+            return STATUS_DEVICE_NOT_READY;
+        };
+        let mut raw = [0u8; SIZE];
+        raw[..8].copy_from_slice(&boot.to_le_bytes());
+        raw[8..16].copy_from_slice(&current.to_le_bytes());
+        // The same no-DST UTC profile as GetSystemTime/GetLocalTime. No
+        // discontinuity offsets are added: Flow has no suspend/resume or
+        // kernel time-setting path. The RTC is read as supplied by firmware.
+        let _ = copy_to_user(process, output, &raw[..len]);
+    }
+    if returned != 0 { let _ = copy_to_user(process, returned, &(len as u32).to_le_bytes()); }
+    0
+}
+
 /// Convert the NTSTATUS values Flow emits and common native file/status
 /// codes. Unknown table entries have the documented Windows fallback;
 /// no HRESULT, errno or arbitrary low word is guessed to be an error.
@@ -19059,24 +19098,25 @@ fn filetime_convert(process: usize, state: &mut State, operation: u64, input: u6
     1
 }
 
-fn system_time_as_filetime() -> u64 {
-    // The RTC is whatever the firmware clock says (UTC in QEMU);
-    // there is no timezone database and none is pretended, the same
-    // honesty as the desktop clock.  No RTC at all falls back to a
-    // fixed 2026 epoch plus uptime, never to zero.
-    let seconds = match crate::rtc::now() {
-        Some(t) => {
-            filetime_days(t.year as i64, t.month as i64, t.day as i64) * 86_400
-                + t.hour as i64 * 3600
-                + t.minute as i64 * 60
-                + t.second as i64
-        }
-        None => {
-            filetime_days(2026, 1, 1) * 86_400 + (TICKS.load(Ordering::SeqCst) / 100) as i64
-        }
-    };
-    (seconds.max(0) as u64) * 10_000_000
+fn rtc_date_filetime(t: crate::rtc::DateTime) -> Option<u64> {
+    let mut raw = [0u8; 16];
+    for (index, value) in [t.year, t.month as u16, 0, t.day as u16, t.hour as u16,
+        t.minute as u16, t.second as u16, 0].into_iter().enumerate()
+    {
+        raw[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    encode_systemtime(raw)
 }
+
+fn system_time_as_filetime() -> u64 {
+    // The existing Win32 void clock has a fallback; the native status-returning
+    // query can report this case without inventing a boot or wall timestamp.
+    crate::rtc::now().and_then(rtc_date_filetime).unwrap_or_else(|| {
+        let seconds = filetime_days(2026, 1, 1) as u64 * 86_400 + TICKS.load(Ordering::SeqCst) / 100;
+        seconds * FILETIME_TICKS_PER_SECOND
+    })
+}
+
 
 
 // ---- listing and managing files, the way ordinary programs do ---------------
@@ -19916,6 +19956,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 899 { return rtl_decompress_buffer_ex(process, &a); }
     if operation == 900 { return nt_write_file(process, state, &a); }
     if operation == 901 { return nt_query_object(process, state, &a); }
+    if operation == 902 { return nt_query_system_information(process, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

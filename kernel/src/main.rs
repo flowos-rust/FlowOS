@@ -5029,6 +5029,7 @@ impl Buf {
 // ---- kernel ---------------------------------------------------------------------
 
 fn kernel_main(info: BootInfo) -> ! {
+    rtc::capture_boot();
     // The boot page the author chose on 2026-12-17 (mockup 3, the
     // night glass card) replaces the splash he had removed on
     // 2026-12-14.  Its orange bar shows these real stages and

@@ -32,6 +32,10 @@ const CURRENT_PROCESS_HANDLE: u64 = u64::MAX;
 const MAX_FILE: usize = storage::MAX_STREAM_FILE; // 32 MiB, streamed
 const FILE_CHUNK: usize = 64 * 1024;
 const HANDLES: usize = 4;
+// Derive every allocator bitmap from the loader's actual arena cap;
+// an increase in its pool budget must not outgrow the backing map.
+const VIRTUAL_BITMAP_WORDS: usize = (pe::VIRTUAL_PAGES as usize).div_ceil(64);
+const HEAP_BITMAP_WORDS: usize = (pe::HEAP_PAGES as usize * (PAGE as usize / 256)).div_ceil(64);
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -249,14 +253,12 @@ struct State {
     files: [File; HANDLES],
     overlapped_reads: [OverlappedRead; IO_SLOTS],
     next_io_order: u64,
-    /// This program's arena size in pages (main.rs arena_pages):
-    /// a quarter of its pool, 16384 pages = 64 MiB at most.  The
-    /// bitmaps are sized for that ceiling; allocations never
-    /// pass the real size.
+    /// This program's arena size in pages (main.rs arena_pages),
+    /// bounded by both bitmap capacities.
     arena_pages: usize,
-    virtual_bitmap: [u64; 256], // 16384 pages = 64 MiB ceiling
+    virtual_bitmap: [u64; VIRTUAL_BITMAP_WORDS],
     virtual_allocations: [Allocation; 128],
-    heap_bitmap: [u64; 4096], // 262144 units of 256 bytes = 64 MiB
+    heap_bitmap: [u64; HEAP_BITMAP_WORDS],
     heap_allocations: [Allocation; 256],
     gui: Gui,
     main_running: bool,
@@ -345,9 +347,9 @@ const EMPTY: State = State {
     overlapped_reads: [NO_OVERLAPPED_READ; IO_SLOTS],
     next_io_order: 0,
     arena_pages: 0,
-    virtual_bitmap: [0; 256],
+    virtual_bitmap: [0; VIRTUAL_BITMAP_WORDS],
     virtual_allocations: [NO_ALLOCATION; 128],
-    heap_bitmap: [0; 4096],
+    heap_bitmap: [0; HEAP_BITMAP_WORDS],
     heap_allocations: [NO_ALLOCATION; 256],
     gui: NO_GUI,
     main_running: false,
@@ -439,9 +441,9 @@ pub fn reset(slot: usize) {
     s.themes = [NO_THEME; 8];
     for f in &mut s.files { f.used = false; f.size = 0; f.position = 0; f.path_len = 0; }
     s.arena_pages = 0;
-    s.virtual_bitmap = [0; 256];
+    s.virtual_bitmap = [0; VIRTUAL_BITMAP_WORDS];
     s.virtual_allocations = [NO_ALLOCATION; 128];
-    s.heap_bitmap = [0; 4096];
+    s.heap_bitmap = [0; HEAP_BITMAP_WORDS];
     s.heap_allocations = [NO_ALLOCATION; 256];
     for i in 0..MAX_BITMAPS { release_gdi_surface(i); }
     let cursor = s.gui.cursor; s.gui = NO_GUI; s.gui.cursor = cursor;
@@ -19952,7 +19954,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         }
         13 => {
             // VirtualAlloc: NULL address, committed read/write NX
-            // pages from this program's arena (64 MiB ceiling).
+            // pages from this program's arena.
             // No other protection or reservation semantics.
             let pages = (a[1] as usize).div_ceil(PAGE as usize);
             if a[0] != 0 || a[1] == 0 || a[2] as u32 & !0x3000 != 0 || a[2] as u32 & 0x1000 == 0 || a[3] as u32 != 4 {

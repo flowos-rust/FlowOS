@@ -988,7 +988,7 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
         return named_pipe_io(process, state, a, which, false);
     }
     if a[4] != 0 {
-        return submit_overlapped_read(process, state, a);
+        return submit_overlapped_read(process, state, a, 0);
     }
     let Some(slot) = find_file(state, a[0]) else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
@@ -19805,6 +19805,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 888 { return local_free(state, a[0]); }
     if operation == 889 { return device_io_control(process, state, &a); }
     if (890..=891).contains(&operation) { return file_call(process, state, operation, &a); }
+    if operation == 892 { return read_file_ex(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

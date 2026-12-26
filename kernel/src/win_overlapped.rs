@@ -45,18 +45,28 @@ struct OverlappedRead {
     error: u32, // ERROR_IO_PENDING or an actual terminal result
     event: Option<usize>, // pinned sync object until terminal completion
     issuer: usize,
+    completion: u64, // nonzero for ReadFileEx; pinned APC capacity until completion
     order: u64,
 }
 const NO_OVERLAPPED_READ: OverlappedRead = OverlappedRead {
     handle: 0, at: 0, buffer: 0, offset: 0, wanted: 0, transferred: 0,
-    error: 0, event: None, issuer: 0, order: 0,
+    error: 0, event: None, issuer: 0, completion: 0, order: 0,
 };
 
 fn io_ranges_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     n != 0 && m != 0 && a < b.saturating_add(m) && b < a.saturating_add(n)
 }
 
-fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+fn read_file_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    let callback = a[4];
+    if !pe_executable(process, callback) { return fail(state, ERROR_INVALID_PARAMETER, 0); }
+    let mut request = *a;
+    request[4] = a[3]; // OVERLAPPED moves to the common ReadFile argument layout
+    request[3] = 0; // ReadFileEx has no synchronous byte-count output
+    submit_overlapped_read(process, state, &request, callback)
+}
+
+fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12], completion: u64) -> u64 {
     let Some(file) = find_file(state, a[0]) else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
     };
@@ -65,6 +75,10 @@ fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u
     }
     if a[4] == 0 {
         return fail(state, ERROR_INVALID_PARAMETER, 0);
+    }
+    let issuer = caller();
+    if completion != 0 && state.apcs[issuer].full() {
+        return fail(state, ERROR_NOT_ENOUGH_MEMORY, 0);
     }
     let wanted = a[2] as u32 as usize;
     if wanted > MAX_OVERLAPPED_READ {
@@ -81,6 +95,9 @@ fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u
     }
     if io_ranges_overlap(at, OVERLAPPED_BYTES, a[1], wanted as u64)
         || (a[3] != 0 && io_ranges_overlap(at, OVERLAPPED_BYTES, a[3], 4))
+        || pending_completion_overlap(state, at, OVERLAPPED_BYTES)
+        || pending_completion_overlap(state, a[1], wanted as u64)
+        || (a[3] != 0 && pending_completion_overlap(state, a[3], 4))
         || state.overlapped_reads.iter().any(|r| r.error == ERROR_IO_PENDING && (
             io_ranges_overlap(r.at, OVERLAPPED_BYTES, at, OVERLAPPED_BYTES)
                 || io_ranges_overlap(r.at, OVERLAPPED_BYTES, a[1], wanted as u64)
@@ -93,7 +110,8 @@ fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u
         return fail(state, ERROR_INVALID_PARAMETER, 0);
     }
     let event_handle = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-    let event = if event_handle == 0 {
+    // ReadFileEx never interprets hEvent, even if nonzero or invalid.
+    let event = if completion != 0 || event_handle == 0 {
         None
     } else {
         let Some(object) = sync_object_of(state, event_handle) else {
@@ -123,15 +141,19 @@ fn submit_overlapped_read(process: usize, state: &mut State, a: &[u64; 12]) -> u
         obj.refs += 1;
         obj.signalled = false;
     }
-    state.files[file].io_signalled = false;
+    if completion != 0 {
+        state.apcs[issuer].io_reserved += 1;
+    } else {
+        state.files[file].io_signalled = false;
+    }
     state.next_io_order = state.next_io_order.saturating_add(1);
     state.overlapped_reads[index] = OverlappedRead {
         handle: a[0], at, buffer: a[1],
         offset: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
         wanted, transferred: 0, error: ERROR_IO_PENDING, event,
-        issuer: caller(), order: state.next_io_order,
+        issuer, completion, order: state.next_io_order,
     };
-    fail(state, ERROR_IO_PENDING, 0)
+    if completion == 0 { fail(state, ERROR_IO_PENDING, 0) } else { state.last_error = 0; 1 }
 }
 
 fn get_overlapped_result(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
@@ -153,7 +175,7 @@ fn get_overlapped_result(process: usize, state: &mut State, a: &[u64; 12]) -> u6
         ERROR_IO_PENDING if a[3] as u32 != 0 => {
             // With no explicit event, waiting requires the file event.
             // The caller opted out of that signal; refuse rather than hang.
-            if r.event.is_none() && state.files[file].io_skip_file_event {
+            if r.completion != 0 || (r.event.is_none() && state.files[file].io_skip_file_event) {
                 fail(state, ERROR_NOT_SUPPORTED, 0)
             } else {
                 RING3_WAIT
@@ -196,7 +218,10 @@ fn finish_overlapped_read(process: usize, state: &mut State, index: usize, error
     raw[8..].copy_from_slice(&(r.transferred as u64).to_le_bytes());
     r.error = if copy_to_user(process, r.at, &raw) { error } else { ERROR_NOACCESS };
     release_io_event(r.event.take(), true);
-    if let Some(slot) = file {
+    let terminal = *r;
+    if terminal.completion != 0 {
+        queue_read_completion(state, terminal);
+    } else if let Some(slot) = file {
         if !state.files[slot].io_skip_file_event { state.files[slot].io_signalled = true; }
     }
 }
@@ -213,7 +238,7 @@ fn cancel_file_io(process: usize, state: &mut State, handle: u64, at: u64, issue
         {
             // The desktop worker and syscalls are serialized. No chunk
             // is still in flight. Preserve any bytes already delivered,
-            // publish STATUS_CANCELLED, and use normal completion signals.
+            // publish STATUS_CANCELLED, and use the selected completion path.
             finish_overlapped_read(process, state, index, ERROR_OPERATION_ABORTED);
             found = true;
         }
@@ -239,6 +264,8 @@ fn cancel_overlapped_on_thread_exit(process: usize, state: &mut State, thread: u
     for index in 0..IO_SLOTS {
         let r = state.overlapped_reads[index];
         if r.error == ERROR_IO_PENDING && r.issuer == thread {
+            // thread_exited clears this thread's APC queue after marking
+            // terminal I/O. No callback can survive in a reused thread slot.
             finish_overlapped_read(process, state, index, ERROR_OPERATION_ABORTED);
         }
     }

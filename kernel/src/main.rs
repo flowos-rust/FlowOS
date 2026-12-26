@@ -2382,8 +2382,8 @@ mod paging {
 //
 // Four ring-0 tasks -- the UI loop, two counters and idle -- plus the
 // user processes below and two EXEs' bounded extra threads,
-// switched preemptively by the PIT interrupt itself, one tick each,
-// round-robin. Every entry carries its CR3 and kernel stack, so a
+// switched preemptively by the PIT interrupt itself, normally one tick
+// each in round-robin order. Every entry carries its CR3 and kernel stack, so a
 // switch is also an address-space switch and a TSS RSP0 update.
 // Kernel tasks share the kernel tables; processes bring their own,
 // and an EXE's threads share that EXE's CR3 while keeping private
@@ -2569,6 +2569,7 @@ mod tasks {
         alive: bool,
         user: Option<usize>,
         thread: Option<usize>,
+        wake_boost: WakeBoost,
         /// PIT ticks charged while this entry was the interrupted
         /// one, and times the scheduler switched to it.  A tick is
         /// 10 ms of scheduled time, not a cycle counter: idle's hlt
@@ -2577,6 +2578,16 @@ mod tasks {
         ticks: u64,
         runs: u64,
     }
+
+    /// A PE thread gets at most one extra PIT slice per round after
+    /// a pending object wait is satisfied. Yielding gives it up.
+    #[derive(Clone, Copy)]
+    struct WakeBoost {
+        disabled: bool,
+        pending: bool,
+        extra: bool,
+    }
+    const NORMAL_BOOST: WakeBoost = WakeBoost { disabled: false, pending: false, extra: false };
 
     /// One scheduler entry as the desktop may see it: no context,
     /// CR3 or stack address leaves this module.
@@ -2605,6 +2616,7 @@ mod tasks {
         alive: false,
         user: None,
         thread: None,
+        wake_boost: NORMAL_BOOST,
         ticks: 0,
         runs: 0,
     };
@@ -2659,6 +2671,26 @@ mod tasks {
         }
     }
 
+    /// Find the already validated PE handle's scheduler entry. These
+    /// operations run inside the Win32 interrupt gate on one CPU.
+    pub fn thread_wake_boost(process: usize, thread: Option<usize>, disable: Option<bool>) -> Option<bool> {
+        let entry = unsafe { (&mut ENTRIES[..COUNT]).iter_mut().find(|entry| {
+            entry.user == Some(process) && entry.thread == thread
+        }) }?;
+        if let Some(value) = disable {
+            entry.wake_boost.disabled = value;
+            if value { entry.wake_boost.pending = false; }
+        }
+        Some(entry.wake_boost.disabled)
+    }
+
+    pub fn object_wait_completed() {
+        let boost = unsafe { &mut (*ptr::addr_of_mut!(ENTRIES))[CURRENT].wake_boost };
+        if !boost.disabled && !boost.extra {
+            boost.pending = true;
+        }
+    }
+
     /// Called from the timer interrupt with interrupts off, which is
     /// the only lock a single CPU needs here.
     pub fn schedule(interrupted: u64) -> u64 {
@@ -2667,7 +2699,15 @@ mod tasks {
         }
         unsafe {
             ENTRIES[CURRENT].context = interrupted;
-            ENTRIES[CURRENT].ticks += 1;
+            let entry = &mut (*ptr::addr_of_mut!(ENTRIES))[CURRENT];
+            entry.ticks += 1;
+            if entry.wake_boost.pending && !entry.wake_boost.extra {
+                entry.wake_boost.pending = false;
+                entry.wake_boost.extra = true;
+                // Continue the same saved context and address space.
+                return interrupted;
+            }
+            entry.wake_boost.extra = false;
         }
         switch_to(pick_next())
     }
@@ -2710,7 +2750,12 @@ mod tasks {
     }
 
     pub fn yield_current(context: u64) -> u64 {
-        unsafe { ENTRIES[CURRENT].context = context };
+        unsafe {
+            let entry = &mut (*ptr::addr_of_mut!(ENTRIES))[CURRENT];
+            entry.context = context;
+            entry.wake_boost.pending = false;
+            entry.wake_boost.extra = false;
+        }
         switch_to(pick_next())
     }
 
@@ -2819,6 +2864,7 @@ mod tasks {
                 alive: true,
                 user: None,
                 thread: None,
+                wake_boost: NORMAL_BOOST,
                 ticks: 0,
                 runs: 0,
             };
@@ -2834,6 +2880,7 @@ mod tasks {
                     alive: true,
                     user: None,
                     thread: None,
+                    wake_boost: NORMAL_BOOST,
                     ticks: 0,
                     runs: 0,
                 };
@@ -2877,6 +2924,7 @@ mod tasks {
                 alive,
                 user: Some(process),
                 thread,
+                wake_boost: NORMAL_BOOST,
                 ticks: 0,
                 runs: 0,
             };
@@ -2946,6 +2994,7 @@ mod tasks {
                     // accounting starts at zero, never inherited.
                     entry.ticks = 0;
                     entry.runs = 0;
+                    entry.wake_boost = NORMAL_BOOST;
                     if FLOW_FPU_CURRENT != 0 {
                         (*ptr::addr_of_mut!(FPU_STATES))[index] = *ptr::addr_of!(FPU_CLEAN);
                     }

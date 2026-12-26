@@ -1290,6 +1290,127 @@ fn sh_get_file_info(process: usize, state: &mut State, a: &[u64; 12], wide: bool
     }
 }
 
+// Native open of an existing synchronous, non-alertable FLOWDATA file.
+// Validate counted x64 structures before opening or publishing either output.
+fn nt_open_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    const ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const INVALID_PARAMETER: u64 = 0xc000_000d;
+    const ACCESS_DENIED: u64 = 0xc000_0022;
+    const OBJECT_NAME_INVALID: u64 = 0xc000_0033;
+    const OBJECT_NAME_NOT_FOUND: u64 = 0xc000_0034;
+    const OBJECT_PATH_NOT_FOUND: u64 = 0xc000_003a;
+    const SHARING_VIOLATION: u64 = 0xc000_0043;
+    const INSUFFICIENT_RESOURCES: u64 = 0xc000_009a;
+    const FILE_IS_A_DIRECTORY: u64 = 0xc000_00ba;
+    const NOT_SUPPORTED: u64 = 0xc000_00bb;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const GENERIC_READ_WRITE: u32 = 0xc000_0000;
+    const DATA_RIGHTS: u32 = 0x0000_0007;
+    const FILE_OPENED: u64 = 1;
+
+    let (out, iosb) = (a[0], a[3]);
+    if !user_write_range(process, out, 8) || !user_write_range(process, iosb, 16) {
+        return ACCESS_VIOLATION;
+    }
+    if io_ranges_overlap(out, 8, iosb, 16) { return INVALID_PARAMETER; }
+    let desired = a[1] as u32;
+    let share = a[4] as u32;
+    if desired & (SYNCHRONIZE | GENERIC_READ_WRITE) == 0
+        || share & !u32::from(storage::FLOW_SHARE_ALL) != 0
+    {
+        return INVALID_PARAMETER;
+    }
+    if desired & !(SYNCHRONIZE | GENERIC_READ_WRITE | DATA_RIGHTS) != 0
+        || desired & (GENERIC_READ_WRITE | DATA_RIGHTS) == 0
+        || !matches!(a[5] as u32, 0x20 | 0x60)
+        || !storage::flowdata_mounted()
+    {
+        return NOT_SUPPORTED;
+    }
+    let u32_at = |b: &[u8], at| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let u64_at = |b: &[u8], at| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let mut attrs = [0u8; 48];
+    if !copy_from_user(process, a[2], &mut attrs) { return ACCESS_VIOLATION; }
+    if u32_at(&attrs, 0) != 48 { return INVALID_PARAMETER; }
+    // C: uses case-insensitive FAT lookup; no inheritance, root handle,
+    // alternate namespaces, or security descriptor/SQOS is implemented.
+    if u64_at(&attrs, 8) != 0 || u32_at(&attrs, 24) != 0x40
+        || u64_at(&attrs, 32) != 0 || u64_at(&attrs, 40) != 0
+    {
+        return NOT_SUPPORTED;
+    }
+    let mut name = [0u8; 16];
+    if !copy_from_user(process, u64_at(&attrs, 16), &mut name) { return ACCESS_VIOLATION; }
+    let bytes = u16::from_le_bytes([name[0], name[1]]) as usize;
+    let capacity = u16::from_le_bytes([name[2], name[3]]) as usize;
+    let mut utf16 = [0u8; PATH_INPUT_MAX * 2];
+    if bytes == 0 || bytes > utf16.len() || bytes > capacity || (bytes | capacity) & 1 != 0 {
+        return OBJECT_NAME_INVALID;
+    }
+    if !copy_from_user(process, u64_at(&name, 8), &mut utf16[..bytes]) {
+        return ACCESS_VIOLATION;
+    }
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let (mut i, mut n) = (0, 0);
+    while i < bytes / 2 {
+        let Some(scalar) = decode_utf16(&utf16, bytes / 2, &mut i) else {
+            return OBJECT_NAME_INVALID;
+        };
+        if scalar == 0 { return OBJECT_NAME_INVALID; }
+        let mut tmp = [0; 4];
+        let len = encode_utf8_scalar(scalar, &mut tmp);
+        if n + len >= raw.len() { return OBJECT_NAME_INVALID; }
+        raw[n..n + len].copy_from_slice(&tmp[..len]);
+        n += len;
+    }
+    let Some(dos) = raw[..n].strip_prefix(br"\??\") else { return OBJECT_NAME_INVALID; };
+    if dos.len() < 3 || !dos[..3].eq_ignore_ascii_case(br"C:\") { return NOT_SUPPORTED; }
+    if dos.len() == 3 { return FILE_IS_A_DIRECTORY; }
+    if dos.get(3) == Some(&b'\\') || dos.contains(&b'/') { return OBJECT_NAME_INVALID; }
+    let mut path = [0; PATH_MAX];
+    let Ok((DRIVE_C, len)) = normalize_drive(dos, &[], &mut path, false) else {
+        return OBJECT_NAME_INVALID;
+    };
+    match storage::path_info(&path[..len]) {
+        Some((true, _)) => return FILE_IS_A_DIRECTORY,
+        None => {
+            if let Some(split) = path[..len].iter().rposition(|&b| b == b'/') {
+                if !storage::path_info(&path[..split]).is_some_and(|(dir, _)| dir) {
+                    return OBJECT_PATH_NOT_FOUND;
+                }
+            }
+            return OBJECT_NAME_NOT_FOUND;
+        }
+        _ => {}
+    }
+    let mut open_args = [0u64; 12];
+    let mut data_access = desired & (GENERIC_READ_WRITE | DATA_RIGHTS);
+    // FILE_APPEND_DATA only forces append when no ordinary write right
+    // is granted. Do not let a combined native mask become append-only.
+    if data_access & 0x4000_0002 != 0 { data_access &= !4; }
+    open_args[1] = u64::from(data_access);
+    open_args[2] = u64::from(share);
+    open_args[4] = 3; // OPEN_EXISTING; never creates or truncates.
+    let saved_error = state.last_error;
+    let handle = open_regular_file(process, state, &open_args, DRIVE_C, path, len);
+    let error = state.last_error;
+    state.last_error = saved_error;
+    if handle == INVALID {
+        return match error {
+            ERROR_SHARING_VIOLATION => SHARING_VIOLATION,
+            ERROR_FILE_NOT_FOUND => OBJECT_NAME_NOT_FOUND,
+            ERROR_NOT_ENOUGH_MEMORY => INSUFFICIENT_RESOURCES,
+            ERROR_NOT_SUPPORTED => NOT_SUPPORTED,
+            _ => ACCESS_DENIED,
+        };
+    }
+    let mut status = [0u8; 16];
+    status[8..].copy_from_slice(&FILE_OPENED.to_le_bytes());
+    let _ = copy_to_user(process, out, &handle.to_le_bytes());
+    let _ = copy_to_user(process, iosb, &status);
+    0
+}
+
 const NT_USE_FILE_POINTER: i64 = -2;
 const NT_WRITE_TO_END: i64 = -1;
 

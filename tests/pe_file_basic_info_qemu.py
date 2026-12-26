@@ -75,7 +75,7 @@ _start:
     time 24,0
     mov $12,%ebp
     movq $-1,(%r12)
-    query 1                    # class intentionally outside the subset
+    query 2                    # class intentionally outside the subset
     err 50
     query 0,0,39
     err 122

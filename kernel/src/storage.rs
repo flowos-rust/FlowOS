@@ -1341,6 +1341,57 @@ pub fn path_entry_info(path: &[u8]) -> Option<FileInfo> {
     Some(unsafe { (*ptr::addr_of!(STATE)).as_ref()? }.lookup(path)?.info)
 }
 
+/// The actual FAT allocation, not the logical EOF rounded to a cluster.
+/// Refuse invalid or expensive chains instead of guessing: this runs
+/// synchronously with interrupts off and must bound both CPU and disk work.
+pub(crate) fn flowdata_regular_file_sizes(path: &[u8]) -> Result<(u64, u64), &'static str> {
+    if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
+        return Err("not a regular file");
+    }
+    let state = unsafe { (*ptr::addr_of!(STATE)).as_ref() }.ok_or("not a regular file")?;
+    let entry = state.lookup(path).filter(|e| state.fat.flowdata && !e.info.directory)
+        .ok_or("not a regular file")?;
+    let eof = u64::from(entry.info.size);
+    let mut cluster = entry.cluster;
+    if cluster == 0 {
+        return if eof == 0 { Ok((0, 0)) } else { Err("invalid FAT chain") };
+    }
+    let cluster_bytes = state.fat.sectors_per_cluster * SECTOR;
+    let mut previous_sector = u64::MAX;
+    let mut sector_visits = 0;
+    // Brent cycle detection performs no extra disk reads.
+    let mut checkpoint = cluster;
+    let mut span = 1;
+    let mut distance = 0;
+    for count in 1..=state.fat.clusters.min(128 * 1024) {
+        let sector = u64::from(cluster) * 4 / SECTOR;
+        if cluster < 2 || cluster - 2 >= state.fat.clusters || cluster >= 0x0fff_fff0
+            || sector >= state.fat.fat_size
+        {
+            return Err("invalid FAT chain");
+        }
+        if sector != previous_sector {
+            sector_visits += 1;
+            if sector_visits > 1024 { return Err("FAT query bound"); }
+            previous_sector = sector;
+        }
+        let next = state.fat_value(cluster).ok_or("could not read FAT")?;
+        if next >= 0x0fff_fff8 {
+            let allocation = u64::from(count) * cluster_bytes;
+            return if eof <= allocation { Ok((allocation, eof)) } else { Err("invalid FAT chain") };
+        }
+        distance += 1;
+        if next == checkpoint { return Err("invalid FAT chain"); }
+        if distance == span {
+            checkpoint = next;
+            span *= 2;
+            distance = 0;
+        }
+        cluster = next;
+    }
+    if state.fat.clusters > 128 * 1024 { Err("FAT query bound") } else { Err("invalid FAT chain") }
+}
+
 pub fn file_range_id(path: &[u8]) -> Option<FileRangeId> {
     if is_account_path(path) || is_trash_path(path) || root_place_protected(path, false) {
         return None;

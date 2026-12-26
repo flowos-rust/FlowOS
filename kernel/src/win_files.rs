@@ -299,31 +299,52 @@ fn fat_entry_filetimes(info: &storage::FileInfo) -> [u64; 3] {
     [created, fat_filetime(info.accessed_date, 0), fat_filetime(info.modified_date, info.modified_time)]
 }
 
-/// FileBasicInfo for a live FLOWDATA regular file. FAT has no metadata
-/// change timestamp, so ChangeTime is zero. No other class is provided.
+/// FileBasicInfo and FileStandardInfo for live FLOWDATA regular files.
+/// FAT has no separate metadata change timestamp or hard links. Flow
+/// does not accept deletion of open entries, so DeletePending is false.
 fn get_file_information_by_handle_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     let Some(slot) = find_file(state, a[0]) else {
         return fail(state, ERROR_INVALID_HANDLE, 0);
     };
-    if a[1] as u32 != 0 || state.files[slot].drive != DRIVE_C || !storage::flowdata_mounted() {
+    let class = a[1] as u32;
+    let len = match class {
+        0 => 40, // FILE_BASIC_INFO with x64 padding
+        1 => 24, // FILE_STANDARD_INFO with x64 padding
+        _ => return fail(state, ERROR_NOT_SUPPORTED, 0),
+    };
+    if state.files[slot].drive != DRIVE_C || !storage::flowdata_mounted() {
         return fail(state, ERROR_NOT_SUPPORTED, 0);
     }
-    let mut result = [0u8; 40]; // FILE_BASIC_INFO, including x64 padding
-    if (a[3] as u32) < result.len() as u32 {
+    let mut result = [0u8; 40];
+    if (a[3] as u32) < len as u32 {
         return fail(state, ERROR_INSUFFICIENT_BUFFER, 0);
     }
-    if !user_write_range(process, a[2], result.len()) {
+    if !user_write_range(process, a[2], len) {
         return fail(state, ERROR_NOACCESS, 0);
     }
     let file = &state.files[slot];
-    let Some(info) = storage::path_entry_info(&file.path[..file.path_len]).filter(|e| !e.directory) else {
-        return fail(state, ERROR_ACCESS_DENIED, 0);
-    };
-    for (chunk, time) in result[..24].chunks_exact_mut(8).zip(fat_entry_filetimes(&info)) {
-        chunk.copy_from_slice(&time.to_le_bytes());
+    let path = &file.path[..file.path_len];
+    if class == 0 {
+        let Some(info) = storage::path_entry_info(path).filter(|e| !e.directory) else {
+            return fail(state, ERROR_ACCESS_DENIED, 0);
+        };
+        for (chunk, time) in result[..24].chunks_exact_mut(8).zip(fat_entry_filetimes(&info)) {
+            chunk.copy_from_slice(&time.to_le_bytes());
+        }
+        result[32..36].copy_from_slice(&windows_fat_attributes(info.attributes).to_le_bytes());
+    } else {
+        let (allocation, eof) = match storage::flowdata_regular_file_sizes(path) {
+            Ok(sizes) => sizes,
+            Err("not a regular file") => return fail(state, ERROR_ACCESS_DENIED, 0),
+            Err("FAT query bound") => return fail(state, ERROR_NOT_SUPPORTED, 0),
+            Err("invalid FAT chain") => return fail(state, 1392, 0), // ERROR_FILE_CORRUPT
+            Err(_) => return fail(state, ERROR_GEN_FAILURE, 0),
+        };
+        result[..8].copy_from_slice(&allocation.to_le_bytes());
+        result[8..16].copy_from_slice(&eof.to_le_bytes());
+        result[16..20].copy_from_slice(&1u32.to_le_bytes());
     }
-    result[32..36].copy_from_slice(&windows_fat_attributes(info.attributes).to_le_bytes());
-    if !copy_to_user(process, a[2], &result) { return fail(state, ERROR_NOACCESS, 0); }
+    if !copy_to_user(process, a[2], &result[..len]) { return fail(state, ERROR_NOACCESS, 0); }
     state.last_error = 0;
     1
 }

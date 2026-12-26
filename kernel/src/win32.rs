@@ -19856,6 +19856,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 893 { return sleep_ex(process, state, args_at, &a); }
     if operation == 894 { return rtl_nt_status_to_dos_error(process, a[0] as u32); }
     if operation == 895 { return nt_query_volume_information_file(process, state, &a); }
+    if operation == 896 { return nt_cancel_io_file_ex(process, state, a[0], a[1], a[2]); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

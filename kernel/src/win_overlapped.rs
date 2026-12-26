@@ -226,10 +226,7 @@ fn finish_overlapped_read(process: usize, state: &mut State, index: usize, error
     }
 }
 
-fn cancel_file_io(process: usize, state: &mut State, handle: u64, at: u64, issuer: Option<usize>) -> u64 {
-    if find_file(state, handle).is_none() {
-        return fail(state, ERROR_INVALID_HANDLE, 0);
-    }
+fn cancel_pending_reads(process: usize, state: &mut State, handle: u64, at: u64, issuer: Option<usize>) -> bool {
     let mut found = false;
     for index in 0..IO_SLOTS {
         let r = state.overlapped_reads[index];
@@ -243,9 +240,46 @@ fn cancel_file_io(process: usize, state: &mut State, handle: u64, at: u64, issue
             found = true;
         }
     }
+    found
+}
+
+fn cancel_file_io(process: usize, state: &mut State, handle: u64, at: u64, issuer: Option<usize>) -> u64 {
+    if find_file(state, handle).is_none() {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    }
+    let found = cancel_pending_reads(process, state, handle, at, issuer);
     // CancelIo is a per-thread cancellation request even if that thread
     // has no pending I/O. CancelIoEx reports whether it found a request.
     if issuer.is_none() && !found { fail(state, ERROR_NOT_FOUND, 0) } else { 1 }
+}
+
+/// The request IOSB is an identity, not an input structure to dereference.
+/// The separate output IOSB reports the cancellation, not the canceled read.
+fn nt_cancel_io_file_ex(process: usize, state: &mut State, handle: u64, at: u64, out: u64) -> u64 {
+    const STATUS_ACCESS_VIOLATION: u64 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u64 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u64 = 0xc000_000d;
+    const STATUS_NOT_FOUND: u64 = 0xc000_0225;
+    const IOSB: u64 = 16;
+    if !user_write_range(process, out, IOSB as usize) { return STATUS_ACCESS_VIOLATION; }
+    if find_file(state, handle).is_none() && find_volume_handle(state, handle).is_none() {
+        return STATUS_INVALID_HANDLE;
+    }
+    if (at != 0 && io_ranges_overlap(at, IOSB, out, IOSB))
+        || pending_completion_overlap(state, out, IOSB)
+        || state.overlapped_reads.iter().any(|r| r.error == ERROR_IO_PENDING
+            && (io_ranges_overlap(r.at, OVERLAPPED_BYTES, out, IOSB)
+                || io_ranges_overlap(r.buffer, r.wanted as u64, out, IOSB)))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let status = if cancel_pending_reads(process, state, handle, at, None) { 0 } else { STATUS_NOT_FOUND };
+    let mut result = [0u8; IOSB as usize];
+    result[..8].copy_from_slice(&status.to_le_bytes());
+    // The write range was checked before any cancellation. The requests
+    // and all their guest ranges remain owned by this process in this call.
+    let _ = copy_to_user(process, out, &result);
+    status
 }
 
 fn close_overlapped_file(process: usize, state: &mut State, handle: u64) {

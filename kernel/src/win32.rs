@@ -435,6 +435,7 @@ pub fn reset(slot: usize) {
     }
     state().next_io_order = 0;
     release_file_locks(pe_process(slot), None);
+    reset_named_pipes(pe_process(slot));
     sync_reset_process(slot);
     drag_reset_process(slot);
     // In place, never by copying EMPTY: the control text alone
@@ -703,14 +704,25 @@ fn find_file(state: &State, handle: u64) -> Option<usize> {
 }
 
 fn create_file(process: usize, state: &mut State, a: &[u64; 12], wide: bool) -> u64 {
-    // CreateFileA and CreateFileW are one guarded file; only the
-    // path's proof differs (wide_path, below).
+    // Proof and normalization are separate: local named pipes are
+    // not FLOWDATA files and must never reach the FAT path resolver.
+    let mut raw = [0u8; PATH_INPUT_MAX];
+    let n = match if wide {
+        wide_path_utf8(process, a[0], &mut raw)
+    } else {
+        user_path(process, a[0], &mut raw).ok_or(ERROR_NOACCESS)
+    } {
+        Ok(n) => n,
+        Err(e) => return fail(state, e, INVALID),
+    };
+    if local_pipe_path(&raw[..n]) {
+        return open_named_pipe(process, state, a, &raw[..n]);
+    }
     let mut path = [0u8; PATH_MAX];
-    let (drive, path_len) =
-        match drive_path_argument(process, state, a[0], wide, false, &mut path) {
-            Ok(v) => v,
-            Err(e) => return fail(state, e, INVALID),
-        };
+    let (drive, path_len) = match normalize_drive(&raw[..n], &state.cwd[..state.cwd_len], &mut path, false) {
+        Ok(v) => v,
+        Err(e) => return fail(state, e, INVALID),
+    };
     let access = a[1] as u32;
     let readable = access & 0x8000_0001 != 0;
     let append = access & 4 != 0;
@@ -960,6 +972,9 @@ fn set_file_pointer_ex(process: usize, state: &mut State, a: &[u64; 12]) -> u64 
 }
 
 fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if let Some(which) = find_named_pipe(process, a[0]) {
+        return named_pipe_io(process, state, a, which, false);
+    }
     if a[4] != 0 {
         return submit_overlapped_read(process, state, a);
     }
@@ -1025,6 +1040,9 @@ fn read_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
 }
 
 fn write_file(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
+    if let Some(which) = find_named_pipe(process, a[0]) {
+        return named_pipe_io(process, state, a, which, true);
+    }
     if a[4] != 0 {
         return fail(state, ERROR_NOT_SUPPORTED, 0);
     }
@@ -19753,6 +19771,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (217..=249).contains(&operation) || (282..=296).contains(&operation) {
         return gdi_call(process, state, operation, &wide);
     }
+    if operation == 884 { return create_named_pipe(process, state, &a); }
+    if operation == 885 { return connect_named_pipe(process, state, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }
@@ -19911,7 +19931,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
                 state.last_error = 0;
                 return 1;
             }
-            if close_child(state, a[0]) || sync_close_handle(state, a[0]) {
+            if close_child(state, a[0]) || sync_close_handle(state, a[0]) || close_named_pipe(process, a[0]) {
                 state.last_error = 0;
                 return 1;
             }
@@ -20252,6 +20272,8 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
         468 => { // GetFileType(handle)
             if a[0] == STD_HANDLE {
                 2 // FILE_TYPE_CHAR: Flow's stdout/stderr console
+            } else if find_named_pipe(process, a[0]).is_some() {
+                3 // FILE_TYPE_PIPE: local byte stream
             } else if find_file(state, a[0]).is_some() {
                 1 // FILE_TYPE_DISK: a live file slot owned by this process
             } else {
@@ -20330,6 +20352,7 @@ include!("win_sync.rs");
 include!("win_process.rs");
 include!("win_overlapped.rs");
 include!("win_file_locks.rs");
+include!("win_named_pipe.rs");
 include!("win_apc.rs");
 include!("win_drag.rs");
 include!("win_files.rs");

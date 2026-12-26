@@ -244,6 +244,20 @@ fn named_pipe_io(process: usize, state: &mut State, a: &[u64; 12], which: (usize
     1
 }
 
+// The live server end is the source of the guest PID, even from the client.
+// Do not infer identity from the caller, pipe name, or a recycled process slot.
+fn named_pipe_server_process_id(process: usize, state: &mut State, handle: u64, out: u64) -> u64 {
+    let Some((i, _)) = find_named_pipe(process, handle) else {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    };
+    let Some(server) = pipes()[i].ends[0] else { return fail(state, PIPE_BROKEN, 0); };
+    let Some(slot) = pe_slot(server.process) else { return fail(state, ERROR_NOT_SUPPORTED, 0); };
+    if !copy_to_user(process, out, &pe_pid(slot).to_le_bytes()) {
+        return fail(state, ERROR_NOACCESS, 0);
+    }
+    1
+}
+
 // Byte-mode peek snapshots the real receive buffer without consuming it.
 fn peek_named_pipe(process: usize, state: &mut State, a: &[u64; 12]) -> u64 {
     const ERROR_BAD_PIPE: u32 = 230;

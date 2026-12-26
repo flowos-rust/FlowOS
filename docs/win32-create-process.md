@@ -9,3 +9,11 @@ Parent-owned process and primary-thread handles can be waited on and queried wit
 The offline source-only `tests/pe_create_process_qemu.py` fixture checks a real child in a different address space, command line propagation, primary-thread exit before process exit, refusal while both slots are occupied, distinct handles and retained exit status after slot reuse, and invalid inputs.
 
 [Microsoft CreateProcessW reference](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+
+## Opening a live guest process
+
+`OpenProcess` returns an independent, non-inheritable handle to the current guest or another live PE guest. A handle can request `SYNCHRONIZE`, `PROCESS_QUERY_INFORMATION`, or `PROCESS_QUERY_LIMITED_INFORMATION`. A wait needs synchronize access; `GetProcessId` and `GetExitCodeProcess` need query access. Closing one handle does not invalidate other handles to the same process. An already-open handle retains the original process's exit code after that slot and numeric PID are reused. An inactive slot, an unsupported PID, or the system idle PID cannot be opened.
+
+Flow does not grant rights to modify another program, read or write its memory, terminate it, inherit handles, or target the kernel or native tasks through this API. The process handles share the existing eight-record table with `CreateProcessW`. `tests/pe_open_process_qemu.py` checks access denial, real peer exit/wait, independent handles, closure, and a reused PID across two guest launches.
+
+[Microsoft OpenProcess reference](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess)

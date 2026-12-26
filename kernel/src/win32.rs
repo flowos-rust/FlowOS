@@ -18557,6 +18557,53 @@ fn nt_query_information_process(process: usize, a: &[u64; 12]) -> u64 {
     0 // STATUS_SUCCESS; Win32 last error untouched
 }
 
+/// Convert the NTSTATUS values Flow emits and common native file/status
+/// codes. Unknown table entries have the documented Windows fallback;
+/// no HRESULT, errno or arbitrary low word is guessed to be an error.
+fn rtl_nt_status_to_dos_error(process: usize, original: u32) -> u64 {
+    // LastStatusValue belongs to this thread and is separate from the
+    // Win32 LastErrorValue. Store the original before normalization.
+    copy_to_user(process, pe::teb_address(caller()) + pe::TEB_LAST_STATUS, &original.to_le_bytes());
+    if original == 0 || original & 0x2000_0000 != 0 { return original as u64; }
+    let status = if original & 0xf000_0000 == 0xd000_0000 { original & !0x1000_0000 } else { original };
+    if matches!(status >> 16, 0x8007 | 0xc007 | 0xc001) { return u64::from(status & 0xffff); }
+    u64::from(match status {
+        0x0000_0102 => 1460, // STATUS_TIMEOUT -> ERROR_TIMEOUT
+        0x0000_0103 => ERROR_IO_PENDING,
+        0x8000_0005 => 234, // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
+        0x8000_0006 => ERROR_NO_MORE_FILES,
+        0xc000_0001 => ERROR_GEN_FAILURE,
+        0xc000_0002 => 1, // STATUS_NOT_IMPLEMENTED -> ERROR_INVALID_FUNCTION
+        0xc000_0003 | 0xc000_000d => ERROR_INVALID_PARAMETER,
+        0xc000_0004 => 24, // STATUS_INFO_LENGTH_MISMATCH -> ERROR_BAD_LENGTH
+        0xc000_0005 => ERROR_NOACCESS,
+        0xc000_0008 | 0xc000_0024 => ERROR_INVALID_HANDLE,
+        0xc000_000f | 0xc000_0034 => ERROR_FILE_NOT_FOUND,
+        0xc000_0011 => ERROR_HANDLE_EOF,
+        0xc000_0017 => ERROR_NOT_ENOUGH_MEMORY,
+        0xc000_0022 | 0xc000_00ba | 0xc000_0121 => ERROR_ACCESS_DENIED,
+        0xc000_0023 => ERROR_INSUFFICIENT_BUFFER,
+        0xc000_0033 => ERROR_INVALID_NAME,
+        0xc000_0035 => ERROR_ALREADY_EXISTS,
+        0xc000_003a => ERROR_PATH_NOT_FOUND,
+        0xc000_0043 => 32, // STATUS_SHARING_VIOLATION -> ERROR_SHARING_VIOLATION
+        0xc000_0054 | 0xc000_0055 => ERROR_LOCK_VIOLATION,
+        0xc000_007f => 112, // STATUS_DISK_FULL -> ERROR_DISK_FULL
+        0xc000_009a => 1450, // STATUS_INSUFFICIENT_RESOURCES -> ERROR_NO_SYSTEM_RESOURCES
+        0xc000_00a2 => ERROR_WRITE_PROTECT,
+        0xc000_00a3 => 21, // STATUS_DEVICE_NOT_READY -> ERROR_NOT_READY
+        0xc000_00b0 => 233, // STATUS_PIPE_DISCONNECTED -> ERROR_PIPE_NOT_CONNECTED
+        0xc000_00b1 => 232, // STATUS_PIPE_CLOSING -> ERROR_NO_DATA
+        0xc000_00bb => ERROR_NOT_SUPPORTED,
+        0xc000_0101 => 145, // STATUS_DIRECTORY_NOT_EMPTY -> ERROR_DIR_NOT_EMPTY
+        0xc000_0103 => 267, // STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY
+        0xc000_0120 => ERROR_OPERATION_ABORTED,
+        0xc000_014b => 109, // STATUS_PIPE_BROKEN -> ERROR_BROKEN_PIPE
+        0xc000_0185 => 1117, // STATUS_IO_DEVICE_ERROR -> ERROR_IO_DEVICE
+        _ => 317, // ERROR_MR_MID_NOT_FOUND
+    })
+}
+
 /// BCryptPrimitives!ProcessPrng(PBYTE, SIZE_T) -> BOOL.
 /// Microsoft documents success for a valid request. Flow has no
 /// Windows per-processor generator: it supports requests up to 4096
@@ -19807,6 +19854,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if (890..=891).contains(&operation) { return file_call(process, state, operation, &a); }
     if operation == 892 { return read_file_ex(process, state, &a); }
     if operation == 893 { return sleep_ex(process, state, args_at, &a); }
+    if operation == 894 { return rtl_nt_status_to_dos_error(process, a[0] as u32); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }

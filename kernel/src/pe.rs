@@ -190,6 +190,7 @@ pub const PEB_MAX_MODULES: usize = 40;
 /// `gs:[0x30]` is the TEB and `gs:[0x60]` the PEB in ring 3.
 pub const TEB_BASE: u64 = 0x0000_6000_0004_0000;
 pub const TEB_STRIDE: u64 = 0x2000;
+pub const TEB_LAST_STATUS: u64 = 0x1250;
 pub fn teb_address(index: usize) -> u64 {
     TEB_BASE + index as u64 * TEB_STRIDE
 }
@@ -1223,6 +1224,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"SetFileAttributesA", 891, 2),
     (b"kernel32.dll", b"ReadFileEx", 892, 5),
     (b"kernel32.dll", b"SleepEx", 893, 2),
+    (b"ntdll.dll", b"RtlNtStatusToDosError", 894, 1),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2136,6 +2138,7 @@ global_asm!(
     mov r11d, 893
     jmp flow_win32_alertable_wait
     .balign 32
+    FLOW_WIN32 894, 1
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3

@@ -1210,6 +1210,8 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"SetFileCompletionNotificationModes", 490, 2),
     (b"kernel32.dll", b"WaitForSingleObjectEx", 491, 3),
     (b"kernel32.dll", b"QueueUserAPC", 492, 3),
+    (b"kernel32.dll", b"CancelIo", 493, 1),
+    (b"kernel32.dll", b"CancelIoEx", 494, 2),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2102,6 +2104,8 @@ global_asm!(
     jmp flow_win32_alertable_wait
     .balign 32
     FLOW_WIN32 492, 3
+    FLOW_WIN32 493, 1
+    FLOW_WIN32 494, 2
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3

@@ -14,6 +14,7 @@ const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_IO_INCOMPLETE: u32 = 996;
 const ERROR_IO_PENDING: u32 = 997;
+const ERROR_NOT_FOUND: u32 = 1168;
 const IO_STATUS_PENDING: u64 = 0x103;
 const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 1;
 const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 2;
@@ -197,6 +198,28 @@ fn finish_overlapped_read(process: usize, state: &mut State, index: usize, error
     if let Some(slot) = file {
         if !state.files[slot].io_skip_file_event { state.files[slot].io_signalled = true; }
     }
+}
+
+fn cancel_file_io(process: usize, state: &mut State, handle: u64, at: u64, issuer: Option<usize>) -> u64 {
+    if find_file(state, handle).is_none() {
+        return fail(state, ERROR_INVALID_HANDLE, 0);
+    }
+    let mut found = false;
+    for index in 0..IO_SLOTS {
+        let r = state.overlapped_reads[index];
+        if r.handle == handle && r.error == ERROR_IO_PENDING
+            && (at == 0 || at == r.at) && issuer.is_none_or(|thread| thread == r.issuer)
+        {
+            // The desktop worker and syscalls are serialized. No chunk
+            // is still in flight. Preserve any bytes already delivered,
+            // publish STATUS_CANCELLED, and use normal completion signals.
+            finish_overlapped_read(process, state, index, ERROR_OPERATION_ABORTED);
+            found = true;
+        }
+    }
+    // CancelIo is a per-thread cancellation request even if that thread
+    // has no pending I/O. CancelIoEx reports whether it found a request.
+    if issuer.is_none() && !found { fail(state, ERROR_NOT_FOUND, 0) } else { 1 }
 }
 
 fn close_overlapped_file(process: usize, state: &mut State, handle: u64) {

@@ -739,3 +739,10 @@ fn jpeg_header(bytes:&[u8],width:usize,height:usize,components:usize)->R<()>{
     }
     Err(IMAGE_UNSUPPORTED)
 }
+
+/// Bounded vector-only page renderer. Unlike the text preview, this repaints
+/// actual PDF coordinates, colors and winding. Never advertise a partly
+/// rendered page: every content operator must belong to the supported subset.
+#[path="pdf_vector.rs"]
+mod vector;
+pub use vector::page_vector;

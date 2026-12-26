@@ -3855,8 +3855,12 @@ mod procs {
             let names = NAMES + i as u64 * 0x100;
             let units = peb_wide(frame, names, &m.full[..m.full_len]);
             peb_unicode(frame, at + 0x48, peb + names, units); // FullDllName
-            let base_units = peb_wide(frame, names + 0xc0, &m.full[m.name_at..m.full_len]);
-            peb_unicode(frame, at + 0x58, peb + names + 0xc0, base_units); // BaseDllName
+            // Point to the existing NUL-terminated suffix; the full
+            // string and its basename need no overlapping second copy.
+            peb_unicode(
+                frame, at + 0x58, peb + names + 2 * m.name_at as u64,
+                units - m.name_at,
+            ); // BaseDllName
             peb_put16(frame, at + 0x6c, 0xffff); // LoadCount: pinned
         }
 

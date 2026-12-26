@@ -1,7 +1,7 @@
 //! Files: tabs, two panes, instant search and a Space preview.
 //!
 //! USB is a separate, bounded read-only FAT browser with small text previews
-//! and an explicit single-file copy to C: (64 KiB, binary safe).
+//! and an explicit single-file copy to C: (512 KiB, binary safe).
 //! Each other pane sits on C: (FLOWDATA, writable) or D: (NTFS,
 //! read-only, C:/D: chips in the pane header when an NTFS
 //! volume mounted; the D: title shows D:/... and the volume
@@ -86,7 +86,7 @@
 //! say so instead of quietly using the last row touched.
 //!
 //! The guards did not move for the new shape.  Writing is FLOWDATA
-//! only, inside its GPT partition, 64 KiB a file, new names
+//! only, inside its GPT partition, bounded by the guarded writer, new names
 //! plain 8.3 or long/Arabic LFN up to 128 bytes, no `.` or
 //! `..`, and EXE/EFI/DLL code and the
 //! account verifier are never copied, moved, renamed, deleted or
@@ -146,7 +146,7 @@ const FX_USB_PARTIAL: &str = "USB listing limited to 32 entries; more may exist.
 const FX_USB_ERROR: &str = "USB folder could not be read; go Back or retry USB.";
 const FX_USB_DIR: &str = "Press Enter or double-click to browse this USB folder.";
 const FX_USB_PREVIEW: &str = "USB preview supports text files up to 2048 bytes.";
-const FX_USB_COPY: &str = "USB Copy > supports one file up to 64 KiB, into C: only.";
+const FX_USB_COPY: &str = "USB Copy > supports one file up to 512 KiB, into C: only.";
 const FX_USB_COPY_READ_ERROR: &str = "USB file read failed; nothing copied. Refresh USB or retry.";
 const FX_USB_COPIED: &str = "USB file copied to C: and verified; USB unchanged.";
 const FX_USB_COLLISION: &str = "USB copy destination exists or is protected; nothing replaced.";
@@ -171,7 +171,7 @@ fn fx_status_ar(en: &str) -> Option<&'static str> {
         FX_USB_ERROR => "تعذرت قراءة مجلد USB؛ ارجع للخلف أو أعد المحاولة.",
         FX_USB_DIR => "اضغط Enter أو انقر مرتين لتصفح مجلد USB.",
         FX_USB_PREVIEW => "معاينة نصوص USB حتى 2048 بايت.",
-        FX_USB_COPY => "انسخ ملفاً واحداً حتى 64 كيلوبايت من USB إلى C: فقط.",
+        FX_USB_COPY => "انسخ ملفاً واحداً حتى 512 كيلوبايت من USB إلى C: فقط.",
         FX_USB_COPY_READ_ERROR => "تعذرت قراءة ملف USB؛ لم يُنسخ شيء. حدّث USB أو أعد المحاولة.",
         FX_USB_COPIED => "تم النسخ إلى C: والتحقق منه، دون تغيير USB.",
         FX_USB_COLLISION => "وجهة النسخ موجودة أو محمية؛ لم يُستبدل شيء.",
@@ -1293,6 +1293,24 @@ impl Desktop {
                 return;
             }
         }
+        // Strict vector-only rendering. All content operators must be
+        // understood before presenting pixels; unsupported pages fall back
+        // to the existing labelled text extraction mode.
+        let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PDF_PREVIEW_PIXELS) };
+        if let Ok(result) = pdf_preview::page_vector(data,page,content,pixels) {
+            if let Ok((dw,dh)) = result.dimensions {
+                self.fx_pdf_image_dims=(dw,dh);
+                self.fx_pdf_count=result.count;
+                self.fx_pdf_at=page;
+                self.fx_preview_note="Vector page (filled paths, read-only). F: fit page / width.";
+                serial::write(b"files: PDF vector page ");
+                serial::num((page+1) as u64); serial::write(b"/");
+                serial::num(result.count as u64); serial::write(b" fitted=");
+                serial::num(dw as u64);serial::write(b"x"); serial::num(dh as u64);
+                serial::write(b"\n");
+                return;
+            }
+        }
         let heading = b"PDF text operators (ASCII only)\n\n";
         self.preview[..heading.len()].copy_from_slice(heading);
         match pdf_preview::page_text(data,page,content,&mut self.preview[heading.len()..]) {
@@ -1773,7 +1791,7 @@ impl Desktop {
         );
     }
 
-    /// Explicit Copy > only, one file up to 64 KiB. Re-resolve the
+    /// Explicit Copy > only, one file up to 512 KiB. Re-resolve the
     /// source path on USB with IRQs enabled, fully read before the
     /// guarded FLOWDATA writer is entered. Never pass the USB path
     /// to the C: writer. Its NewFile door rejects aliases and any
@@ -1782,7 +1800,7 @@ impl Desktop {
         if source.drive!=USB_DRIVE || dest.drive!=0 || entry.directory || entry.truncated
             || entry.size>usb::fat::MAX_COPY as u64 || Self::fx_protected(&entry) {
             self.files_status=FX_USB_COPY;
-            serial::write(b"files: USB copy limited to one unprotected file up to 64 KiB\n");
+            serial::write(b"files: USB copy limited to one unprotected file up to 512 KiB\n");
             return;
         }
         let name=&entry.name[..entry.name_len];
@@ -1799,7 +1817,7 @@ impl Desktop {
         // Only the desktop task owns these buffers. Fully validate the
         // source with interrupts enabled before entering the disk lock.
         static mut DATA:[u8;usb::fat::MAX_COPY]=[0;usb::fat::MAX_COPY];
-        static mut CHECK:[u8;usb::fat::MAX_COPY]=[0;usb::fat::MAX_COPY];
+        static mut CHECK:[u8;64*1024]=[0;64*1024];
         let data=unsafe{&mut *ptr::addr_of_mut!(DATA)};
         let count=match usb::copy_storage(&src[..ns],entry.size as usize,data) {
             Ok(n) if n as u64==entry.size=>n,
@@ -1811,10 +1829,20 @@ impl Desktop {
             storage::write_new_file(&dst[..nd],&data[..count])?;
             let check=unsafe{&mut *ptr::addr_of_mut!(CHECK)};
             // Zero-length files still need an existing entry.
-            if storage::path_info(&dst[..nd])!=Some((false,count as u32))
-                || (count>0 && (storage::read_file(&dst[..nd],&mut check[..count])!=Some(count)
-                    || check[..count]!=data[..count])) {
+            if storage::path_info(&dst[..nd])!=Some((false,count as u32)) {
                 return Err("USB copy written but read-back was not verified.");
+            }
+            // Keep the whole source snapshot for the guarded new-file
+            // writer, but verify the destination in bounded 64 KiB
+            // windows rather than allocating a second 512 KiB buffer.
+            let mut at=0usize;
+            while at<count {
+                let n=(count-at).min(check.len());
+                if storage::read_file_at(&dst[..nd],at,&mut check[..n])!=Some(n)
+                    || check[..n]!=data[at..at+n] {
+                    return Err("USB copy written but read-back was not verified.");
+                }
+                at+=n;
             }
             Ok(())
         });

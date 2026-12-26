@@ -1568,7 +1568,7 @@ fn with_storage<T>(copy: bool, f: impl FnOnce(&mut fat::Bounded<UsbReader<'_>>) 
     let mut storage = x.storage.take().ok_or("no read-only USB disk available")?;
     let (result, failed) = {
         let mut reader = UsbReader {
-            x, storage: &mut storage, deadline: TICKS.load(Ordering::SeqCst) + if copy { 1200 } else { 400 }, failed: false,
+            x, storage: &mut storage, deadline: TICKS.load(Ordering::SeqCst) + if copy { 3000 } else { 400 }, failed: false,
         };
         let result = if copy { f(&mut fat::Bounded::for_copy(&mut reader)) }
             else { f(&mut fat::Bounded::new(&mut reader)) };
@@ -1607,9 +1607,9 @@ pub fn preview_storage(name: &[u8]) -> Result<fat::Preview, fat::Error> {
 }
 
 /// Explicit Files Copy >; unlike preview, allows one validated binary
-/// file up to 64 KiB. A failed read never reaches the destination writer.
+/// file up to 512 KiB. A failed read never reaches the destination writer.
 pub fn copy_storage(name:&[u8], expected:usize, out:&mut [u8])->Result<usize,fat::Error>{
-    if expected>fat::MAX_COPY || expected>out.len(){return Err("USB copy exceeds 64 KiB bound");}
+    if expected>fat::MAX_COPY || expected>out.len(){return Err("USB copy exceeds 512 KiB bound");}
     with_storage(true, |r|{
         let volume=fat::Volume::open(r)?;
         let count=volume.copy_file(r,name,expected,out)?;

@@ -11,14 +11,14 @@ pub const SECTOR: usize = 512;
 pub const MAX_FILES: usize = 32;
 pub const MAX_PREVIEW: usize = 2048;
 /// Explicit one-file copy-out; this does not raise the preview limit.
-pub const MAX_COPY: usize = 64 * 1024;
+pub const MAX_COPY: usize = 512 * 1024;
 pub const MAX_NAME: usize = 128;
 pub const MAX_PATH: usize = 384;
 const MAX_DEPTH: usize = 8;
 const MAX_ROOT_SECTORS: usize = 64;
 const MAX_ROOT_CLUSTERS: usize = 64;
 const MAX_SECTOR_READS: usize = 192;
-const MAX_COPY_SECTOR_READS: usize = 512;
+const MAX_COPY_SECTOR_READS: usize = 4096;
 
 pub type Error = &'static str;
 pub trait Reader {
@@ -35,8 +35,8 @@ impl<'a, R> Bounded<'a, R> {
     pub fn new(reader: &'a mut R) -> Self {
         Self { reader, remaining: MAX_SECTOR_READS }
     }
-    /// Separate finite budget for explicit whole-file copy: 128 data
-    /// sectors + up to 128 FAT reads, plus bounded partition/path lookup.
+    /// Separate finite budget for explicit whole-file copy: 1024 data
+    /// sectors + up to 1024 FAT reads, plus bounded partition/path lookup.
     pub fn for_copy(reader: &'a mut R) -> Self {
         Self { reader, remaining: MAX_COPY_SECTOR_READS }
     }
@@ -494,7 +494,7 @@ impl Volume {
     /// sizes, oversized input/output, or any incomplete/invalid chain.
     /// The caller must not publish the buffer unless this returns Ok.
     pub fn copy_file<R: Reader>(&self,r:&mut R,path:&[u8],expected:usize,out:&mut [u8])->Result<usize,Error>{
-        if expected>MAX_COPY || expected>out.len(){return Err("USB copy exceeds 64 KiB bound");}
+        if expected>MAX_COPY || expected>out.len(){return Err("USB copy exceeds 512 KiB bound");}
         let e=self.file_entry(r,path)?;
         if e.size as usize != expected {return Err("USB selected file size changed");}
         self.read_entry(r,e,out)
@@ -705,7 +705,7 @@ mod tests {
             assert_eq!(&l.entries[0].name[..l.entries[0].name_len],b"SAFE~1.TXT");
         }
     }
-    // 128 one-sector clusters, every link fragmented; the last FAT
+    // 1024 one-sector clusters, every link fragmented; the last FAT
     // entry is in a different FAT sector. Includes all byte values.
     fn large_binary(d:&mut Disk){
         fat16(d,0);
@@ -723,7 +723,7 @@ mod tests {
     #[test] fn binary_copy_max_fragmented_and_preview_still_bounded(){
         let mut d=Disk::new(10000); large_binary(&mut d);
         let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
-        let mut out=[0x6du8;MAX_COPY];
+        let mut out=vec![0x6du8;MAX_COPY];
         assert!(v.preview(&mut Bounded::new(&mut d),b"BIGFILE.BIN").is_err());
         assert_eq!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY,&mut out),Ok(MAX_COPY));
         for (i,&byte) in out.iter().enumerate(){assert_eq!(byte,((i/SECTOR)*29+(i%SECTOR)*71) as u8);}
@@ -733,11 +733,11 @@ mod tests {
     #[test] fn copy_refuses_stale_size_bad_bounds_and_corrupt_chain(){
         let mut d=Disk::new(10000); large_binary(&mut d);
         let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
-        let mut out=[0xa5u8;MAX_COPY];
+        let mut out=vec![0xa5u8;MAX_COPY];
         assert!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY-1,&mut out).is_err());
         assert!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY+1,&mut out).is_err());
         assert!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY,&mut out[..512]).is_err());
-        assert_eq!(out,[0xa5u8;MAX_COPY]);
+        assert_eq!(out,vec![0xa5u8;MAX_COPY]);
         // Corruption after many successful reads must not return Ok.
         let last=2+2*(MAX_COPY/SECTOR-1); let pos=last*2;
         put16(d.sector(1+(pos/SECTOR) as u64),pos%SECTOR,2);
@@ -746,6 +746,28 @@ mod tests {
         assert!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY,&mut out).is_err());
         put32(d.sector(41),28,(MAX_COPY+1) as u32);
         assert!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY,&mut out).is_err());
+    }
+    #[test] fn copy_refuses_late_media_io_failure_and_early_cycle(){
+        let mut d=Disk::new(10000); large_binary(&mut d);
+        let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
+        // A read error after at least 75% of the source was transferred
+        // must not be reported as a successful full file. The UI only
+        // enters the destination writer after a successful copy_file.
+        struct Fault<'a>{disk:&'a mut Disk, fail_lba:u64}
+        impl Reader for Fault<'_>{
+            fn sectors(&self)->u64{self.disk.sectors()}
+            fn read_sector(&mut self,lba:u64,out:&mut [u8;SECTOR])->Result<(),Error>{
+                if lba==self.fail_lba {return Err("test medium removed");}
+                self.disk.read_sector(lba,out)
+            }
+        }
+        let mut out=vec![0xa5;MAX_COPY];
+        let fail_lba=43+(MAX_COPY/SECTOR*3/4*2) as u64;
+        let mut fault=Fault{disk:&mut d,fail_lba};
+        assert_eq!(v.copy_file(&mut Bounded::for_copy(&mut fault),b"BIGFILE.BIN",MAX_COPY,&mut out),Err("test medium removed"));
+        // First three clusters form a cycle instead of a continuation.
+        put16(d.sector(1),12,2);
+        assert_eq!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BIGFILE.BIN",MAX_COPY,&mut out),Err("cyclic or excessive FAT file chain"));
     }
     #[test] fn copy_fat32_fragmented_partial_final_sector(){
         let mut d=Disk::new(70000); fat32(&mut d,0);
@@ -758,7 +780,7 @@ mod tests {
             d.sector(632+u64::from(cluster-2)).fill((i*63) as u8);
         }
         let v=Volume::open(&mut Bounded::new(&mut d)).unwrap();
-        let mut out=[0xaa;MAX_COPY];
+        let mut out=vec![0xaa;MAX_COPY];
         assert_eq!(v.copy_file(&mut Bounded::for_copy(&mut d),b"BINARY.BIN",size,&mut out),Ok(size));
         for (i,&byte) in out[..size].iter().enumerate(){assert_eq!(byte,(i/SECTOR*63) as u8);}
         assert_eq!(out[size],0xaa);

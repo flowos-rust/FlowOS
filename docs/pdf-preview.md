@@ -27,3 +27,32 @@ Previous first-page version guest QEMU verification: Files Preview of a valid in
 The native parser has a separate `page_jpeg` API. It recognizes only a checked full-page baseline JPEG XObject (RGB/Gray 8-bit, exact one `q cm /Name Do Q` command, origin MediaBox, no additional drawing or custom crop, rotation, mask, Decode, annotations or transparency). It returns the page count and the original bounded JPEG byte slice, with width/height verified against the baseline SOF0 header. Limits: 512 KiB per JPEG stream, at most 4096 per dimension and 4,000,000 source pixels, no extra document-sized heap buffers. The actual decoder must still validate the image and dimensions before drawing. The desktop uses a separate bounded document JPEG decoder (source up to 2048×2600, fitted RGB up to 1024×1024, scratch ≤208896 bytes) and checks declared/source dimensions before drawing. Browser/photo/MJPEG source limits remain unchanged. Actual QEMU test renders two independent 1654×2339 JPEG pages, OCR-verified markers and page counters, page/width fit, both page boundaries, and unchanged original trial.
 
 The parser host suite includes PNG-independent Pillow JPEG fixtures, exact byte-range checks, page order, and malformed/revision rejection tests. With an optional explicitly authorized local file (`FLOW_PDF_IMAGE_REFERENCE=/path/to/your.pdf`), the suite compares image byte slices against pypdf without publishing, copying or printing PDF contents. The six-page locally supplied reference passed all six image-slice comparisons and all six pages rendered and navigated forward/backward in the native guest viewer with both boundaries checked (local only); the reference itself is never bundled. This does not claim that the full PdfCraft application or an unrestricted PDF renderer is functional.
+
+## Filled vector pages (bounded native renderer)
+
+A separate native path renders a whole supported vector-only page into a
+768-pixel bounding box. It honors PDF page origin/size, affine `cm` matrices,
+`q`/`Q` save/restore, DeviceGray/RGB fill colors, `m l h re` straight-edge
+subpaths, `f/F` nonzero and `f*` even-odd winding, implicit closure, and
+`n` path reset. The real PDF operator program is parsed and scan-converted
+at pixel centers, clipped at the page boundaries. Fit page/width, scrolling
+and the existing multi-page navigation apply. All drawing is read-only.
+
+This is not a general renderer: unsupported strokes, curves, text drawing,
+images, clipping operators, custom color spaces, annotation, transparency,
+rotation/crop (except no-ops), and unknown operators reject the entire vector
+result. The existing explicitly labelled text preview remains the fallback.
+The empty initial text object emitted by ReportLab (font/leading setup only)
+is supported; no text is rasterized. No preview is labelled a vector page
+unless every content operation was handled successfully. Limits: 16 saved
+graphics states, 128 path edges, 128 fills, 16,384 tokens and eight million
+pixel writes per page, to bound CPU and memory use.
+
+Tests: `python3 tests/pdf_vector_host.py` constructs two actual compressed
+ReportLab pages, compares raster pixels against independent Poppler
+(orientation, winding hole, affine-transformed polygon, rectangle and gray
+fill), exercises malformed and over-budget content, and mutates 250 documents.
+The existing `tests/pdf_preview_qemu.py` additionally accepts `--vector` for
+native Files navigation over the same independent fixture; it checks rendered
+colored areas, the white hole and visible page counter, both navigation
+boundaries, and unchanged disk hashes.

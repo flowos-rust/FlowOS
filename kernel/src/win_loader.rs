@@ -355,13 +355,13 @@ fn rebuild_peb(process: usize, state: &State) {
             put_u64(process, at + 8, text);
         };
         unicode(process, at + 0x48, names, m.full_len);
-        let base_name = &m.full[m.name_at..m.full_len];
-        let mut wide = [0u8; 202];
-        for (j, &b) in base_name.iter().enumerate() {
-            wide[j * 2] = b;
-        }
-        copy_to_user(process, names + 0xc0, &wide[..(base_name.len() + 1) * 2]);
-        unicode(process, at + 0x58, names + 0xc0, base_name.len());
+        // BaseDllName is the NUL-terminated suffix of FullDllName.
+        // A separate copy at +0xc0 overwrote long paths and spilled
+        // names over 31 UTF-16 units into the next module's slot.
+        unicode(
+            process, at + 0x58, names + 2 * m.name_at as u64,
+            m.full_len - m.name_at,
+        );
         copy_to_user(process, at + 0x6c, &0xffffu16.to_le_bytes());
     }
 }
@@ -423,7 +423,7 @@ fn load_by_name(
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
     }
     let plain = basename(name);
-    if !plain_dll_name_check(plain) {
+    if !pe::plain_dll_name(plain) {
         return fail(state, ERROR_MOD_NOT_FOUND, 0);
     }
     let result = {
@@ -518,20 +518,6 @@ fn load_by_name(
             fail(state, ERROR_MOD_NOT_FOUND, 0)
         }
     }
-}
-
-fn plain_dll_name_check(name: &[u8]) -> bool {
-    // The loader's own rule, repeated for the early refusal: one
-    // plain 8.3 .DLL name, no path.
-    let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
-        return false;
-    };
-    dot >= 1
-        && dot <= 8
-        && name[dot + 1..].eq_ignore_ascii_case(b"dll")
-        && name[..dot]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// FreeLibrary: reference count down; at zero (and not pinned)

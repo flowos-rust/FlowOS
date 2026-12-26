@@ -4015,16 +4015,17 @@ fn export_address(m: &Mapped, wanted: &[u8]) -> Result<u64, Error> {
         .ok_or_else(|| Error::named("unsupported DLL import '", wanted, "': not exported"))
 }
 
-/// A DLL name the loader will even look for: one plain 8.3 `.DLL`
-/// component.  A path, a traversal, a drive or a long name in an
-/// import table is refused before the disk is asked anything.
-fn plain_dll_name(name: &[u8]) -> bool {
+/// One plain ASCII .DLL basename, capped at 63 bytes (the PE
+/// descriptor, queue and wide-name buffer reserve byte 64 for NUL).
+/// No paths, traversal, drive selectors, whitespace or extra dots.
+/// FAT looks up the same bounded spelling as other FLOWDATA reads.
+pub(super) fn plain_dll_name(name: &[u8]) -> bool {
     let Some(dot) = name.iter().position(|&b| b == b'.') else {
         return false;
     };
     let (stem, ext) = (&name[..dot], &name[dot + 1..]);
     !stem.is_empty()
-        && stem.len() <= 8
+        && stem.len() <= 59
         && ext.eq_ignore_ascii_case(b"DLL")
         && stem
             .iter()
@@ -4044,7 +4045,7 @@ fn read_dll(
         return Err(Error::named(
             "unsupported DLL '",
             name,
-            "': one plain 8.3 .DLL name only",
+            "': one plain .DLL basename (1-59 stem bytes) only",
         ));
     }
     let mut candidates = [[0u8; 96]; 2];
@@ -4052,12 +4053,15 @@ fn read_dll(
     let mut count = 0;
     if let Some(slash) = exe_path.iter().rposition(|&b| b == b'/') {
         let n = slash + 1 + name.len();
-        if n <= 96 {
-            candidates[0][..slash + 1].copy_from_slice(&exe_path[..slash + 1]);
-            candidates[0][slash + 1..n].copy_from_slice(name);
-            lens[0] = n;
-            count = 1;
+        if n > candidates[0].len() {
+            // Do not silently skip the preferred directory and load a
+            // different root DLL just because its joined path is long.
+            return Err(Error::named("DLL path exceeds 96 bytes: ", name, ""));
         }
+        candidates[0][..slash + 1].copy_from_slice(&exe_path[..slash + 1]);
+        candidates[0][slash + 1..n].copy_from_slice(name);
+        lens[0] = n;
+        count = 1;
     }
     candidates[count][..name.len()].copy_from_slice(name);
     lens[count] = name.len();
@@ -4101,6 +4105,11 @@ fn dll_slot(
     count: &mut usize,
     name: &[u8],
 ) -> Result<usize, Error> {
+    if !plain_dll_name(name) {
+        return Err(Error::named(
+            "unsupported DLL '", name, "': one plain .DLL basename (1-59 stem bytes) only",
+        ));
+    }
     for i in 0..*count {
         if names[i][..lens[i]].eq_ignore_ascii_case(name) {
             return Ok(i);
@@ -4310,7 +4319,7 @@ fn collect_delay(
             return Err(Error::named(
                 "unsupported delay DLL '",
                 &dll[..dll_len],
-                "': one plain 8.3 .DLL name only",
+                "': one plain .DLL basename (1-59 stem bytes) only",
             ));
         }
         for i in 0..1025u64 {
@@ -4856,6 +4865,12 @@ pub fn load_runtime_graph(
          -> Option<usize> {
             (0..count).find(|&i| names[i][..lens[i]].eq_ignore_ascii_case(name))
         };
+        if !plain_dll_name(root_name) {
+            return Err((Error::named(
+                "unsupported DLL '", root_name,
+                "': one plain .DLL basename (1-59 stem bytes) only",
+            ), 0));
+        }
         queue_names[0][..root_name.len()].copy_from_slice(root_name);
         queue_lens[0] = root_name.len();
         count = 1;

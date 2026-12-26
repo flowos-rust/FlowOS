@@ -121,6 +121,43 @@ def screenshot(q, out, label, page, tesseract, words=WORDS):
     print(f"{label}: visible caption {words[page]}, counter {page}/{len(words)}", flush=True)
 
 
+def vector_screenshot(q,out,label,page,tesseract):
+    from PIL import Image
+    from pdf_vector_fixture import COLORS
+    target=out/(label+".ppm");q.shot(target)
+    png=out/(label+".png");im=Image.open(target).convert("RGB");im.save(png)
+    wanted=set(COLORS[:2] if page==1 else COLORS[2:])
+    forbidden=set(COLORS[2:] if page==1 else COLORS[:2])
+    bounds={}
+    for color in wanted|forbidden:
+        coords=[(i%im.width,i//im.width) for i,p in enumerate(im.getdata())
+                if max(abs(a-b) for a,b in zip(p,color))<=1]
+        if color in wanted:
+            assert len(coords)>400,(label,color,len(coords))
+            bounds[color]=(min(x for x,y in coords),min(y for x,y in coords),
+                           max(x for x,y in coords),max(y for x,y in coords))
+        else:
+            assert len(coords)<20,(label,color,len(coords))
+    first,second=COLORS[:2] if page==1 else COLORS[2:]
+    top,lower=bounds[first],bounds[second]
+    assert top[3]<lower[1],(label,top,lower)
+    # Derive the displayed page transform from the filled upper rectangle
+    # and ring extent. Then sample the actual hole and painted rectangle.
+    scale=(top[2]-top[0]+1)/220
+    ox=top[0]-10*scale;oy=top[1]-10*scale
+    def sample(x,y):
+        return im.getpixel((round(ox+x*scale),round(oy+y*scale)))
+    assert max(abs(a-b) for a,b in zip(sample(50,50),first))<=1
+    assert sample(180,50)==(255,255,255),sample(180,50)
+    assert max(abs(a-b) for a,b in zip(sample(180,180),second))<=1
+    scaled=out/(label+"-ocr.png")
+    im.resize((im.width*2,im.height*2),Image.Resampling.NEAREST).save(scaled)
+    result=subprocess.run([str(tesseract),str(scaled),"stdout","--psm","11"],
+                           check=True,capture_output=True,text=True,timeout=30)
+    (out/(label+".ocr.txt")).write_text(result.stdout)
+    assert re.search(rf"(?<!\d){page}\s*[/|]\s*2(?!\d)",result.stdout),(label,result.stdout)
+    print(f"{label}: real painted PDF colors, ring hole and counter {page}/2",flush=True)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for arg in ("qemu","firmware","code","vars","trial","out"):
@@ -130,8 +167,9 @@ def main():
     kind=ap.add_mutually_exclusive_group()
     kind.add_argument("--reportlab",action="store_true",help="Use a genuine two-page ReportLab ASCII85+Flate PDF")
     kind.add_argument("--scanned",action="store_true",help="Use two full-page 1654x2339 baseline JPEG XObjects")
+    kind.add_argument("--vector",action="store_true",help="Use independent ReportLab filled vector paths")
     a = ap.parse_args()
-    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if a.reportlab else WORDS
+    words=SCAN_WORDS if a.scanned else REPORTLAB_WORDS if (a.reportlab or a.vector) else WORDS
     page_count=len(words)
     trial = regular(a.trial)
     a.out.mkdir(parents=True,exist_ok=False)
@@ -146,7 +184,10 @@ def main():
     if b[71:82] != b"FLOWDATA   " or b[510:512] != b"\x55\xaa":
         raise ValueError("Expected fixed FLOWDATA FAT32 layout; no fixture inserted")
     pdf = out/NAME
-    if a.scanned:
+    if a.vector:
+        from pdf_vector_fixture import make_vector_pdf
+        make_vector_pdf(pdf)
+    elif a.scanned:
         scanned_fixture(pdf)
     elif a.reportlab:
         reportlab_fixture(pdf)
@@ -191,7 +232,11 @@ def main():
             q.key("spc")
             visits=Counter()
             def event_for(page):
+                if a.vector:return f"files: PDF vector page {page}/{page_count} fitted=768x768"
                 return (f"files: PDF JPEG page {page}/{page_count} source=1654x2339 fitted=" if a.scanned else f"files: PDF page {page}/{page_count} shown=")
+            def show(label,page):
+                if a.vector:vector_screenshot(q,out,label,page,a.tesseract)
+                else:screenshot(q,out,label,page,a.tesseract,words)
             def verify(page,label):
                 event=event_for(page)
                 wait_new(serial,event,visits[page],timeout=90 if a.scanned else 20)
@@ -200,20 +245,20 @@ def main():
                 if a.scanned and sum(visits.values())==1:
                     q.shot(out/"00-fit-page.ppm")
                     q.key("f");time.sleep(2)
-                screenshot(q,out,label,page,a.tesseract,words)
+                show(label,page)
             verify(1,"01-first")
             for page in range(2,page_count+1):
                 q.key("right")
                 verify(page,"02-next" if page<page_count else "03-last")
             q.key("right"); time.sleep(2)
             assert serial.read_text(errors="replace").count(event_for(page_count))==1
-            screenshot(q,out,"04-last-boundary",page_count,a.tesseract,words)
+            show("04-last-boundary",page_count)
             for page in range(page_count-1,0,-1):
                 q.key("left")
                 verify(page,"05-prev" if page>1 else "06-first-again")
             q.key("left"); time.sleep(2)
             assert serial.read_text(errors="replace").count(event_for(1))==2
-            screenshot(q,out,"07-first-boundary",1,a.tesseract,words)
+            show("07-first-boundary",1)
             q.key("esc")
             time.sleep(1)
             q.shot(out/"08-closed.ppm")

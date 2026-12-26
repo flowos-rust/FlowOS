@@ -41,7 +41,7 @@ guard, and HID completion events for other slots are handled by the
 synchronous consumer during bulk reads. Each explicit filesystem
 listing or preview operation has a 400 tick (~4 seconds) deadline and a
 192-sector read budget. Explicit single-file copy has its own bounded
-1200 tick (~12 seconds) deadline and 512-sector read budget. A disconnected or changed port, transport failure or
+3000 tick (~30 seconds) deadline and 4096-sector read budget. A disconnected or changed port, transport failure or
 inconsistent transfer quarantines the storage slot until reboot; its
 DMA page is never reused after a failed transaction.
 
@@ -52,19 +52,22 @@ directory listing. Space or Enter previews text files up to 2048 bytes
 as sanitized ASCII, with no rich rendering or execution. Enter or double
 click enters a folder; Back/Backspace returns to the parent. The root USB
 chip reopens the root. Explicit **Copy >** from USB to C: copies one
-file up to 64 KiB (including binary files) with its unchanged bytes and full name,
+file up to 512 KiB (including binary files) with its unchanged bytes and full name,
 provided the existing guarded FLOWDATA writer accepts the destination.
 Read the entire validated USB file first, refusing a changed size, invalid
 chain or failed read, then recheck the destination under the disk lock,
 create with the NewFile door (never overwrite), and exactly compare the
-size and every byte read back. Copy is not enabled for folders, protected
-code, files over 64 KiB, bulk selection, clipboard or drag/drop. All edit, rename, create, delete,
+size and every byte read back in 64 KiB windows. The snapshot buffer is
+512 KiB and the read-back buffer is 64 KiB; source read/chain validation
+finishes before any destination write. The existing guarded writer
+keeps its own 2 MiB bound; this raises neither that bound nor preview limits. Copy is not enabled for folders, protected
+code, files over 512 KiB, bulk selection, clipboard or drag/drop. All edit, rename, create, delete,
 trash, move, archive, clipboard, program launch, drag/drop and transfers
 into USB still refuse. C: and D: are not aliases for USB. If USB is
 unavailable or the FAT parser refuses, go Back or switch drives.
 This is **not a writable USB mount** or USB disk install target.
 AHCI/NVMe mount and guarded-write behavior is unchanged. Arbitrarily
-large/deep directories, files over 64 KiB, names beyond the stated
+large/deep directories, files over 512 KiB, names beyond the stated
 limits, FAT12, exFAT, NTFS, multiple devices, hotplug, hubs, UAS,
 superspeed and physical-device validation remain unsupported/unverified.
 
@@ -107,8 +110,8 @@ hashes, copies to C:/DOCUMENTS, checks duplicate refusal, then extracts the
 actual copied file and compares bytes after guest shutdown.
 For the bounded binary copy test, use `tests/usb_binary_copy_qemu.py`
 with the same QEMU/firmware/vars/trial/output arguments, but no `--usb`:
-it creates its own disposable FAT16 fixture with a 64 KiB binary file,
-a protected name and a 65537-byte file, and verifies both refusals and
+it creates its own disposable FAT16 fixture with a 512 KiB binary file,
+a deliberately corrupt linked file, a protected name and a 524289-byte file, and verifies refusals and
 byte-identical copy of the allowed file. The original USB/trial remain
 unchanged; only a disposable trial copy is writable.
 
@@ -193,3 +196,35 @@ The source USB and original trial SHA-256 remained unchanged:
 and `83f7501c7ef3557c5a7a8875da080b2d4304f1db0428e5aad48eac532da3418b`.
 Physical media, writable USB, hotplug, bulk copy and files over 64 KiB
 remain unverified/unsupported.
+
+## 512 KiB copy-out expansion
+
+The current USB Copy > limit is eight times the original 64 KiB.
+Fifteen FAT host tests now pass, including a 512 KiB FAT16 file
+fragmented into 1024 single-sector clusters, a late simulated transport
+failure after three quarters of its bytes, a cycle at the third cluster
+and the original length/bound/preview cases. Five BOT tests and the
+locked release kernel build passed. Source bytes are fully read into a
+512 KiB desktop-only buffer before the destination writer runs. The
+existing guarded NewFile door refuses replacement and commits the
+validated source; every byte is then compared off C: in 64 KiB windows.
+The read budget remains finite (4096 sectors), with a 30-second USB
+copy deadline; listing and preview bounds are unchanged.
+
+Actual offline QEMU q35/TCG (768 MiB) Files Copy > of
+`A-BINARY-DATA-LONG.BIN` from a disposable, read-only 16 MiB FAT16
+USB image into C:/DOCUMENTS copied all 524,288 bytes, flushed, and
+verified. Independently extracted output equaled the generated payload
+with SHA-256
+`d1c1ff828d3b6303db3e51e7e145aead6fadc841648db789f103089c8144b652`.
+A repeated copy was refused; the 128 KiB `BADCHAIN.BIN` fixture with a
+cyclic final FAT link was refused after source validation, and the
+protected `CODE.EXE` and 524,289-byte `ZZZ-OVERSIZE.BIN` refused. None
+of those three files appeared on C:. The source USB image SHA-256
+`b71a016924d91d043134b9f6a86f25ff65c8b0b2165f493b022084b659c08d78`
+and original trial SHA-256
+`f0b8d151998f9d2ea6ef80d72683ee7cce0363fc598ca45691f7d6249e01e8f7`
+remained identical before and after. The guest wrote only a disposable
+copy of the trial. Physical media, writable USB, hotplug, bulk copy and
+files larger than 512 KiB remain unsupported/unverified. This is not
+a speed benchmark or an unbounded streaming feature.

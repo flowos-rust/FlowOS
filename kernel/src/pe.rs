@@ -1222,6 +1222,7 @@ pub const FUNCTIONS: &[(&[u8], &[u8], u32, u32)] = &[
     (b"kernel32.dll", b"SetFileAttributesW", 890, 2),
     (b"kernel32.dll", b"SetFileAttributesA", 891, 2),
     (b"kernel32.dll", b"ReadFileEx", 892, 5),
+    (b"kernel32.dll", b"SleepEx", 893, 2),
 ];
 
 /// COM method trampolines, after the FUNCTIONS entries in the same
@@ -2111,6 +2112,7 @@ global_asm!(
     FLOW_WIN32 488, 4
     FLOW_WIN32 489, 2
     FLOW_WIN32 490, 2
+    mov r11d, 491
     jmp flow_win32_alertable_wait
     .balign 32
     FLOW_WIN32 492, 3
@@ -2131,6 +2133,9 @@ global_asm!(
     FLOW_WIN32 890, 2
     FLOW_WIN32 891, 2
     FLOW_WIN32 892, 5
+    mov r11d, 893
+    jmp flow_win32_alertable_wait
+    .balign 32
     # COM methods, in COM_METHODS order.  A vtable call is the same
     # Windows x64 call as an import, with `this` in RCX.
     FLOW_WIN32 100, 3
@@ -2847,11 +2852,12 @@ global_asm!(
         sub rsp, 184
         mov [rsp + 160], rdi
         mov [rsp + 168], rsi
+        mov [rsp + 176], r11d   # operation survives callbacks and yields
         mov [rsp + 32], rcx
         mov [rsp + 40], rdx
         mov [rsp + 48], r8
         mov qword ptr [rsp + 56], 0
-    72: mov edi, 491
+    72: mov edi, [rsp + 176]
         lea rsi, [rsp + 32]
         mov eax, 7
         int 0x80

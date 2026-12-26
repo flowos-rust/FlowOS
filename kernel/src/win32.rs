@@ -19806,6 +19806,7 @@ fn call_inner(process: usize, operation: u64, args_at: u64) -> u64 {
     if operation == 889 { return device_io_control(process, state, &a); }
     if (890..=891).contains(&operation) { return file_call(process, state, operation, &a); }
     if operation == 892 { return read_file_ex(process, state, &a); }
+    if operation == 893 { return sleep_ex(process, state, args_at, &a); }
     if (882..=883).contains(&operation) {
         return file_byte_lock(process, state, &a, operation == 883);
     }
